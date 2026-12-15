@@ -4,11 +4,20 @@ export const FIXED_DT = 1 / 60;
 const DRAFT = 0.45;
 const PROBE_LEN = 2.3;
 const PROBE_BEAM = 1.15;
+export const SURGE_MAX = 100;
+export const SURGE_DURATION = 2.6;
 
 export interface BoatInput {
   /** -1 = left, +1 = right */
   steer: number;
   boost: boolean;
+  /** 0..1 manual throttle; defaults to 1 (full throttle, used by bots/self-check). */
+  throttle?: number;
+  brake?: boolean;
+  /** Edge-triggered boost press, used for the perfect-launch window. */
+  boostPressed?: boolean;
+  /** Edge-triggered extreme boost request (consumes a full surge meter). */
+  extreme?: boolean;
 }
 
 export interface BoatState {
@@ -25,11 +34,17 @@ export interface BoatState {
   steer: number;
   airborne: boolean;
   airTime: number;
+  /** Set when a perfect launch pop has already fired this jump. */
+  airPopped: boolean;
   /** Seconds left in wipeout; > 0 locks input. */
   wipeout: number;
   invuln: number;
   boostMeter: number;
   boosting: boolean;
+  /** Extreme boost meter 0..SURGE_MAX, charged by tricks and airtime. */
+  surge: number;
+  /** Seconds left in extreme boost; > 0 means active. */
+  surgeTimer: number;
   upset: number;
   time: number;
 }
@@ -46,6 +61,8 @@ export interface BoatEvents {
   wipedOut?: boolean;
   recovered?: boolean;
   splashed?: number;
+  perfectLaunch?: boolean;
+  extremeStarted?: boolean;
 }
 
 export function createBoat(x: number, z: number, y: number, yaw: number): BoatState {
@@ -61,10 +78,13 @@ export function createBoat(x: number, z: number, y: number, yaw: number): BoatSt
     steer: 0,
     airborne: false,
     airTime: 0,
+    airPopped: false,
     wipeout: 0,
     invuln: 0,
     boostMeter: 60,
     boosting: false,
+    surge: 0,
+    surgeTimer: 0,
     upset: 0,
     time: 0,
   };
@@ -83,6 +103,8 @@ function startWipeout(state: BoatState, events: BoatEvents): void {
   state.upset = 0;
   state.airborne = false;
   state.airTime = 0;
+  state.airPopped = false;
+  state.surgeTimer = 0;
   state.speed *= 0.35;
   events.wipedOut = true;
 }
@@ -116,6 +138,7 @@ export function stepBoat(
       state.speed = 6;
       state.airborne = false;
       state.airTime = 0;
+      state.airPopped = false;
       state.upset = 0;
       state.invuln = 1.1;
       events.recovered = true;
@@ -123,11 +146,23 @@ export function stepBoat(
     return events;
   }
 
+  const throttle = clamp(input.throttle ?? 1, 0, 1);
+  const brake = !!input.brake;
+
+  if (input.extreme && state.surge >= SURGE_MAX - 0.5 && state.surgeTimer <= 0) {
+    state.surge = 0;
+    state.surgeTimer = SURGE_DURATION;
+    events.extremeStarted = true;
+  }
+  const extreme = state.surgeTimer > 0;
+  if (extreme) state.surgeTimer = Math.max(0, state.surgeTimer - dt);
+  else state.surge = Math.min(SURGE_MAX, state.surge + 1.0 * dt);
+
   const targetSteer = clamp(input.steer, -1, 1);
   state.steer += clamp(targetSteer - state.steer, -6 * dt, 6 * dt);
   const steer = state.steer;
 
-  const wantBoost = input.boost && state.boostMeter > 0.5;
+  const wantBoost = input.boost && !brake && !extreme && state.boostMeter > 0.5;
   state.boosting = wantBoost;
   if (wantBoost) state.boostMeter = Math.max(0, state.boostMeter - 26 * dt);
   else state.boostMeter = Math.min(100, state.boostMeter + 5 * dt);
@@ -167,9 +202,18 @@ export function stepBoat(
     // Wave slope pushes the boat downhill and lets it surf a face.
     state.speed += G * (center.nx * fx + center.nz * fz) * 0.85 * dt;
 
+    // Carve: steering with the downhill slope keeps speed; steering against it bleeds it.
+    const lateralSlope = center.nx * rx + center.nz * rz;
+    if (Math.abs(steer) > 0.1) {
+      const carve = steer * lateralSlope > 0.015;
+      if (carve) state.speed += 1.3 * Math.abs(steer) * (0.3 + speedFactor) * dt;
+      else state.speed -= (1.0 + 2.4 * speedFactor) * Math.abs(steer) * dt;
+    }
+
     if (state.y - targetY > 0.3 && state.vy > 0.1) {
       state.airborne = true;
       state.airTime = 0;
+      state.airPopped = false;
     }
 
     const pitchTarget = Math.atan2(bow.y - stern.y, PROBE_LEN * 2);
@@ -185,13 +229,27 @@ export function stepBoat(
       return events;
     }
 
-    const throttle = 9.0 + (state.boosting ? 9.5 : 0);
-    state.speed +=
-      (throttle - 0.021 * state.speed * Math.abs(state.speed) - 0.12 * state.speed) * dt;
+    if (brake) {
+      state.speed -= Math.sign(state.speed) * Math.min(Math.abs(state.speed), 14 * dt);
+      state.speed *= Math.exp(-1.2 * dt);
+    } else {
+      const thrust = throttle * 9.0 + (state.boosting ? 9.5 : 0) + (extreme ? 24 : 0);
+      const linearDrag = extreme ? 0.06 : 0.12;
+      state.speed +=
+        (thrust - 0.021 * state.speed * Math.abs(state.speed) - linearDrag * state.speed) * dt;
+    }
   } else {
     state.airTime += dt;
     state.vy -= G * 0.85 * dt;
     state.y += state.vy * dt;
+
+    if (input.boostPressed && !extreme && !state.airPopped && state.airTime <= 0.3) {
+      state.airPopped = true;
+      state.speed += 3.6;
+      state.vy += 1.1;
+      state.surge = Math.min(SURGE_MAX, state.surge + 14);
+      events.perfectLaunch = true;
+    }
 
     const pitchTarget = clamp(state.vy * 0.03, -0.35, 0.32) + (state.boosting ? -0.08 : 0);
     const rollTarget = steer * 0.35;
@@ -205,6 +263,7 @@ export function stepBoat(
       state.y = waterY + draft;
       state.airborne = false;
       state.airTime = 0;
+      state.airPopped = false;
       // Surface height change along the heading (+ = descending ahead).
       const slope = center.nx * fx + center.nz * fz;
       const downhill = slope > 0.04;
@@ -227,10 +286,14 @@ export function stepBoat(
       events.splashed = clamp(impact / 8, 0.3, 1.5);
       if (airTime > 0.35) {
         state.boostMeter = Math.min(100, state.boostMeter + (perfect ? 26 : 16));
+        state.surge = Math.min(SURGE_MAX, state.surge + (perfect ? 28 : 18));
+      } else {
+        state.surge = Math.min(SURGE_MAX, state.surge + 5);
       }
     }
 
-    state.speed += ((state.boosting ? 2.0 : 0) - 0.02 * state.speed) * dt;
+    state.speed +=
+      ((state.boosting ? 2.0 : 0) + (extreme ? 8 : 0) - (brake ? 6 : 0) - 0.02 * state.speed) * dt;
   }
 
   state.speed = Math.max(-4, state.speed);

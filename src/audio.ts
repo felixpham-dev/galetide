@@ -117,7 +117,14 @@ export class GameAudio {
     this.engineGain = engineGain;
   }
 
-  update(storm: number, speed: number, boosting: boolean, airborne: boolean, dt: number): void {
+  update(
+    storm: number,
+    speed: number,
+    boosting: boolean,
+    airborne: boolean,
+    extreme: boolean,
+    dt: number,
+  ): void {
     const ctx = this.ctx;
     if (!ctx || !this.oceanGain || !this.windGain || !this.rainGain || !this.engineGain) return;
     this.time += dt;
@@ -127,15 +134,59 @@ export class GameAudio {
     this.oceanGain.gain.setTargetAtTime(ocean, t, 0.25);
 
     const speedN = Math.min(Math.abs(speed) / 26, 1);
-    const wind = (0.05 + storm * 0.16 + speedN * 0.22) * (airborne ? 1.3 : 1);
+    const wind = (0.05 + storm * 0.16 + speedN * 0.22) * (airborne ? 1.3 : 1) * (extreme ? 1.7 : 1);
     this.windGain.gain.setTargetAtTime(wind, t, 0.18);
     if (this.windFilter) {
-      this.windFilter.frequency.setTargetAtTime(380 + speedN * 900 + storm * 260, t, 0.15);
+      this.windFilter.frequency.setTargetAtTime(
+        380 + speedN * 900 + storm * 260 + (extreme ? 700 : 0),
+        t,
+        0.15,
+      );
     }
     this.rainGain.gain.setTargetAtTime(Math.max(0, storm - 0.25) * 0.2, t, 0.3);
-    this.engineGain.gain.setTargetAtTime(airborne ? 0.02 : 0.045 + speedN * 0.05 + (boosting ? 0.04 : 0), t, 0.08);
-    if (this.engineOsc) this.engineOsc.frequency.setTargetAtTime(42 + speedN * 58 + (boosting ? 18 : 0), t, 0.1);
-    if (this.engineFilter) this.engineFilter.frequency.setTargetAtTime(180 + speedN * 340 + (boosting ? 220 : 0), t, 0.1);
+    this.engineGain.gain.setTargetAtTime(
+      airborne ? 0.02 : 0.045 + speedN * 0.05 + (boosting ? 0.04 : 0) + (extreme ? 0.06 : 0),
+      t,
+      0.08,
+    );
+    if (this.engineOsc) {
+      this.engineOsc.frequency.setTargetAtTime(
+        42 + speedN * 58 + (boosting ? 18 : 0) + (extreme ? 34 : 0),
+        t,
+        0.1,
+      );
+    }
+    if (this.engineFilter) {
+      this.engineFilter.frequency.setTargetAtTime(
+        180 + speedN * 340 + (boosting ? 220 : 0) + (extreme ? 520 : 0),
+        t,
+        0.1,
+      );
+    }
+  }
+
+  surge(): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(160, t);
+    osc.frequency.exponentialRampToValueAtTime(620, t + 0.45);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 1200;
+    gain.gain.setValueAtTime(0.0005, t);
+    gain.gain.exponentialRampToValueAtTime(0.18, t + 0.06);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    osc.start(t);
+    osc.stop(t + 0.65);
+    this.burst(0.5, 'highpass', 900, 0.14, 0.8);
   }
 
   private burst(

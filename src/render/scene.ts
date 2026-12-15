@@ -420,16 +420,21 @@ export class GameView {
     this.camTarget.y += (boat.y + 1.1 - this.camTarget.y) * kTgt;
     this.camTarget.z += (boat.z + fz * 9 - this.camTarget.z) * kTgt;
 
+    const extreme = boat.surgeTimer > 0;
     this.shake = Math.max(0, this.shake - dt * 2.4);
     const sh = this.shake * this.shake;
-    const boostJit = boat.boosting ? 0.05 : 0;
+    const boostJit = extreme ? 0.075 : boat.boosting ? 0.05 : 0;
     this.camera.position.set(
       this.camPos.x + (Math.random() - 0.5) * (sh * 0.8 + boostJit),
       this.camPos.y + (Math.random() - 0.5) * (sh * 0.6 + boostJit),
       this.camPos.z + (Math.random() - 0.5) * (sh * 0.8 + boostJit),
     );
     this.camera.fov +=
-      (62 + (boat.boosting ? 14 : 0) + Math.min(speed * 0.16, 4) - this.camera.fov) * kPos;
+      (62 +
+        (extreme ? 21 : boat.boosting ? 14 : 0) +
+        Math.min(speed * 0.16, 4) -
+        this.camera.fov) *
+      kPos;
     this.camera.updateProjectionMatrix();
     this.camera.lookAt(
       this.camTarget.x + (Math.random() - 0.5) * sh * 0.3,
@@ -471,7 +476,13 @@ export class GameView {
     this.boat.group.rotation.y = boat.yaw;
     this.boat.group.rotation.x = -boat.pitch;
     this.boat.group.rotation.z = boat.roll;
-    this.boat.boostGlow.visible = boat.boosting && boat.wipeout <= 0;
+    this.boat.boostGlow.visible = (boat.boosting || extreme) && boat.wipeout <= 0;
+    if (this.boat.boostGlow.visible) {
+      const glowMat = this.boat.boostGlow.material as THREE.MeshBasicMaterial;
+      glowMat.color.setHex(extreme ? 0x9ff3ff : 0xff8a3d);
+      const gs = extreme ? 2.3 : boat.boosting ? 1.2 : 1;
+      this.boat.boostGlow.scale.set(gs, gs * 0.6, gs * 1.9);
+    }
 
     if (ghostSample) {
       this.ghost.group.visible = true;
@@ -498,7 +509,7 @@ export class GameView {
 
     // Wake foam and rooster tail while moving on water.
     if (boat.wipeout <= 0 && !boat.airborne && speed > 3) {
-      const rate = 18 + speed * 1.6 + (boat.boosting ? 24 : 0);
+      const rate = 18 + speed * 1.6 + (boat.boosting ? 24 : 0) + (extreme ? 42 : 0);
       this.wakeAccum += rate * dt;
       const rx = -Math.cos(boat.yaw);
       const rz = Math.sin(boat.yaw);

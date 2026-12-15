@@ -131,7 +131,14 @@ body {
   gap: 20px;
 }
 
-.boost {
+.meters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.boost,
+.surge {
   width: 240px;
   padding: 10px 14px;
   background: var(--glass);
@@ -140,7 +147,8 @@ body {
   backdrop-filter: blur(10px);
 }
 
-.boost .bar {
+.boost .bar,
+.surge .bar {
   margin-top: 6px;
   height: 8px;
   border-radius: 99px;
@@ -154,6 +162,46 @@ body {
   border-radius: 99px;
   background: linear-gradient(90deg, var(--accent), var(--warm));
   transition: width 0.08s linear;
+}
+
+#hud-surge {
+  height: 100%;
+  width: 0%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #ff8a3d, #ffe08a);
+  transition: width 0.08s linear;
+}
+
+.surge .label em {
+  font-style: normal;
+  color: var(--muted);
+  letter-spacing: 0.08em;
+}
+
+.surge.ready {
+  border-color: rgba(255, 224, 138, 0.75);
+  box-shadow: 0 0 22px rgba(255, 190, 90, 0.28);
+}
+
+.surge.ready #hud-surge-state {
+  color: #ffe08a;
+}
+
+.surge.active {
+  border-color: rgba(159, 243, 255, 0.85);
+  box-shadow: 0 0 26px rgba(111, 227, 242, 0.45);
+}
+
+.surge.active #hud-surge {
+  background: linear-gradient(90deg, #9ff3ff, #ffffff);
+}
+
+.surge.active #hud-surge-state {
+  color: #9ff3ff;
+}
+
+#hud-combo.active {
+  color: var(--warm);
 }
 
 .tag {
@@ -423,13 +471,36 @@ button:active {
   gap: 12px;
 }
 
-#touch .touch-boost {
-  width: 96px;
-  font-size: 13px;
+#touch .touch-right {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+#touch .touch-boost,
+#touch .touch-gas,
+#touch .touch-extreme {
+  width: 74px;
+  height: 56px;
+  font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.1em;
+}
+
+#touch .touch-boost {
   color: var(--warm);
   border-color: rgba(255, 138, 61, 0.4);
+}
+
+#touch .touch-gas {
+  color: var(--accent);
+  border-color: rgba(111, 227, 242, 0.45);
+  height: 66px;
+}
+
+#touch .touch-extreme {
+  color: #ffe08a;
+  border-color: rgba(255, 224, 138, 0.5);
 }
 
 @media (pointer: coarse) {
@@ -439,7 +510,8 @@ button:active {
   .hud-bottom {
     bottom: 102px;
   }
-  .boost {
+  .boost,
+  .surge {
     width: 180px;
   }
 }

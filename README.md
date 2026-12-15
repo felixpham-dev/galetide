@@ -6,14 +6,20 @@ A 60–90 second storm boat-racing game on a procedural Gerstner ocean. No asset
 
 ## Play
 
+- **W / ↑** — throttle · **S / ↓** — brake
 - **A / D** or **← / →** — steer
-- **Shift / W / ↑** — boost (drains the boost bar; clean air refills it)
-- **R** — restart run · **Enter / Space** — start / race again
+- **Shift** — boost (drains the boost bar; clean air refills it)
+- **Space** — extreme boost (needs a full SURGE meter)
+- **R** — restart run · **Enter** — start / race again
 
 Ride the swell, launch off crests, and thread all 12 gates before the storm peaks.
 
 - **Amber crest gates** (3 per course) only count if you fly through the hoop high above the water; white rings are standard, small white rings are narrow.
+- **Perfect launch**: tap boost within a beat of leaving a crest for a speed/height pop and surge charge.
+- **Carve**: steering with the downhill wave slope keeps speed; steering against it bleeds speed. Braking scrubs speed hard.
 - Landing on the **downhill face** of a wave gives a **PERFECT LANDING** bonus; landing uphill costs speed.
+- **Combo** multiplier (up to x3.0) grows with airtime, perfect landings, tight gate lines and crest gates; it decays if you coast and resets on a missed gate or wipeout.
+- **SURGE**: charges from air, tight lines, gates and time. At 100% press **Space** for 2.6 s of extreme boost (top speed, FOV punch, cyan thruster glow).
 - A **rival ghost** always races beside you (your best, a friend's shared ghost, or a par run) with live split deltas at every gate.
 - Three scripted storm beats: **SQUALL LINE**, **ROGUE SET**, **TEMPEST**.
 - Your best run is saved locally; **Copy Ghost Link** shares a seed + compressed ghost in the URL fragment so friends can race you.

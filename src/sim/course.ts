@@ -68,18 +68,24 @@ export function stormTargetFor(gateIndex: number, total: number): number {
 
 export type GateResult = 'pass' | 'miss' | null;
 
+export interface GateCrossing {
+  result: 'pass' | 'miss';
+  /** Distance from gate center to the crossing point in the gate plane. */
+  lateral: number;
+}
+
 /** Lowest hull height that counts as flying through a crest gate's hoop. */
 export function crestThreshold(gate: Gate): number {
   return gate.y - gate.radius + 0.5;
 }
 
-/** Tests the segment prev -> cur against the gate plane (only the first crossing counts). */
-export function gateTest(
+/** Tests the segment prev -> cur against the gate plane and reports lateral offset. */
+export function gateCrossing(
   gate: Gate,
   prev: { x: number; z: number },
   cur: { x: number; z: number },
   boatY = Infinity,
-): GateResult {
+): GateCrossing | null {
   const fx = Math.sin(gate.yaw);
   const fz = Math.cos(gate.yaw);
   const s0 = (prev.x - gate.x) * fx + (prev.z - gate.z) * fz;
@@ -89,7 +95,17 @@ export function gateTest(
   const ix = prev.x + (cur.x - prev.x) * t;
   const iz = prev.z + (cur.z - prev.z) * t;
   const lateral = Math.hypot(ix - gate.x, iz - gate.z);
-  if (lateral > gate.radius + 1.5) return 'miss';
-  if (gate.kind === 'crest' && boatY < crestThreshold(gate)) return 'miss';
-  return 'pass';
+  if (lateral > gate.radius + 1.5) return { result: 'miss', lateral };
+  if (gate.kind === 'crest' && boatY < crestThreshold(gate)) return { result: 'miss', lateral };
+  return { result: 'pass', lateral };
+}
+
+/** Tests the segment prev -> cur against the gate plane (only the first crossing counts). */
+export function gateTest(
+  gate: Gate,
+  prev: { x: number; z: number },
+  cur: { x: number; z: number },
+  boatY = Infinity,
+): GateResult {
+  return gateCrossing(gate, prev, cur, boatY)?.result ?? null;
 }

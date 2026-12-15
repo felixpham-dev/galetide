@@ -2,8 +2,8 @@ import './styles.css';
 import { GameView } from './render/scene.ts';
 import { dailySeed } from './sim/rng.ts';
 import { makeWaveSet, sampleWave, type WaveSet } from './sim/waves.ts';
-import { makeCourse, gateTest, stormTargetFor, type Course } from './sim/course.ts';
-import { createBoat, stepBoat, FIXED_DT, type BoatState } from './sim/boat.ts';
+import { makeCourse, gateCrossing, stormTargetFor, type Course } from './sim/course.ts';
+import { createBoat, stepBoat, FIXED_DT, SURGE_DURATION, type BoatState } from './sim/boat.ts';
 import {
   GHOST_HZ,
   ghostAt,
@@ -31,7 +31,11 @@ const hudGate = $('hud-gate');
 const hudSplit = $('hud-split');
 const hudStorm = $('hud-storm');
 const hudScore = $('hud-score');
+const hudCombo = $('hud-combo');
 const hudBoost = $('hud-boost');
+const hudSurge = $('hud-surge');
+const hudSurgeState = $('hud-surge-state');
+const surgeBox = $('surge-box');
 const ghostTag = $('ghost-tag');
 const toastEl = $('toast');
 const menuInfo = $('menu-info');
@@ -94,8 +98,12 @@ let ghostSampleTimer = 0;
 let lastGhostCode: string | null = null;
 let lastDuration = 0;
 let lastScore = 0;
+let comboMult = 1;
+let comboTimer = 0;
+let prevBoost = false;
+let pendingExtreme = false;
 const keys = new Set<string>();
-const touch = { left: false, right: false, boost: false };
+const touch = { left: false, right: false, boost: false, gas: false };
 
 function fmtTime(t: number): string {
   const cs = Math.max(0, Math.floor(t * 100));
@@ -168,6 +176,17 @@ function setPhase(next: 'menu' | 'racing' | 'results'): void {
   }
 }
 
+function addCombo(amount: number): void {
+  comboMult = Math.min(3, comboMult + amount);
+  comboTimer = 4;
+}
+
+function award(base: number): number {
+  const pts = Math.round(base * comboMult);
+  score += pts;
+  return pts;
+}
+
 function setSplitDisplay(delta: number | null): void {
   hudSplit.classList.remove('ahead', 'behind');
   if (delta === null) {
@@ -195,6 +214,10 @@ function startRace(): void {
   lastGhostCode = null;
   lastDuration = 0;
   lastScore = 0;
+  comboMult = 1;
+  comboTimer = 0;
+  prevBoost = false;
+  pendingExtreme = false;
   shareBtn.disabled = true;
   shareStatus.textContent = '';
   toastTimer = 0;
@@ -280,24 +303,35 @@ function step(dt: number): void {
   }
   const ampScale = (0.62 + 0.73 * storm) * rogueFactor;
 
+  if (comboTimer > 0) comboTimer -= dt;
+  else if (comboMult > 1) comboMult = Math.max(1, comboMult - dt * 0.5);
+
   const steer =
     (keys.has('KeyD') || keys.has('ArrowRight') || touch.right ? 1 : 0) -
     (keys.has('KeyA') || keys.has('ArrowLeft') || touch.left ? 1 : 0);
-  const boost =
-    keys.has('ShiftLeft') ||
-    keys.has('ShiftRight') ||
-    keys.has('KeyW') ||
-    keys.has('ArrowUp') ||
-    keys.has('Space') ||
-    touch.boost;
+  const gas = keys.has('KeyW') || keys.has('ArrowUp') || touch.gas;
+  const brake = keys.has('KeyS') || keys.has('ArrowDown');
+  const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || touch.boost;
+  const boostPressed = boost && !prevBoost;
+  prevBoost = boost;
+  const extreme = pendingExtreme;
+  pendingExtreme = false;
 
   const prev = { x: boat.x, z: boat.z };
-  const events = stepBoat(boat, { steer, boost }, waves, raceTime, ampScale, dt);
+  const events = stepBoat(
+    boat,
+    { steer, throttle: gas ? 1 : 0, brake, boost, boostPressed, extreme },
+    waves,
+    raceTime,
+    ampScale,
+    dt,
+  );
 
   if (gateIndex < course.gates.length) {
     const gate = course.gates[gateIndex];
-    const res = gateTest(gate, prev, boat, boat.y);
-    if (res) {
+    const cross = gateCrossing(gate, prev, boat, boat.y);
+    if (cross) {
+      const res = cross.result;
       const prevGateIndex = gateIndex;
       view.setGateVisual(gateIndex, res === 'pass' ? 'passed' : 'missed');
       const rivalSplit = rivalSplits[gateIndex];
@@ -307,19 +341,32 @@ function step(dt: number): void {
         gatePassed++;
         const base =
           gate.kind === 'crest' ? 150 : gate.kind === 'narrow' ? 120 : 100;
-        score += base;
+        award(base);
+        const nearMiss = cross.lateral > gate.radius - 1.9;
+        if (nearMiss) {
+          award(25);
+          addCombo(0.25);
+        } else if (gate.kind === 'crest') {
+          addCombo(0.35);
+        } else {
+          addCombo(0.12);
+        }
         boat.boostMeter = Math.min(100, boat.boostMeter + 12);
+        boat.surge = Math.min(100, boat.surge + (gate.kind === 'crest' ? 16 : 5));
         audio.gate();
         if (delta !== null) setSplitDisplay(delta);
         const label =
           gate.kind === 'crest' ? 'CREST GATE' : gate.kind === 'narrow' ? 'NARROW GATE' : 'GATE';
         const cls = delta === null ? undefined : delta <= 0 ? 'ahead' : 'behind';
+        const tight = nearMiss ? ' · TIGHT' : '';
         showToast(
-          delta !== null ? `${label} ${fmtDelta(delta)}` : `${label} CLEAR`,
+          delta !== null ? `${label} ${fmtDelta(delta)}${tight}` : `${label} CLEAR${tight}`,
           cls,
         );
       } else {
         gateMissed++;
+        comboMult = 1;
+        comboTimer = 0;
         if (delta !== null) setSplitDisplay(delta);
         showToast(gate.kind === 'crest' ? 'TOO LOW' : 'MISSED GATE', 'behind');
       }
@@ -355,14 +402,32 @@ function step(dt: number): void {
     ghostSamples.push(sampleBoat());
   }
 
+  if (events.extremeStarted) {
+    audio.surge();
+    view.addShake(0.5);
+    showToast('EXTREME BOOST', 'perfect');
+  }
+  if (events.perfectLaunch) {
+    const pts = award(70);
+    addCombo(0.35);
+    audio.splash(4);
+    view.addShake(0.25);
+    showToast(`PERFECT LAUNCH +${pts}`, 'perfect');
+  }
+
   if (events.landed) {
     const { impact, airTime, clean, perfect } = events.landed;
     if (clean) {
       airTotal += airTime;
       if (airTime > 0.3) {
-        const pts = Math.round(airTime * 80) + (perfect ? 40 : 0);
-        score += pts;
-        showToast(perfect ? `PERFECT LANDING +${pts}` : `BIG AIR +${pts}`, perfect ? 'perfect' : undefined);
+        const pts = award(Math.round(airTime * 80) + (perfect ? 40 : 0));
+        addCombo(perfect ? 0.45 : 0.25);
+        showToast(
+          perfect ? `PERFECT LANDING +${pts}` : `BIG AIR +${pts}`,
+          perfect ? 'perfect' : undefined,
+        );
+      } else if (airTime > 0) {
+        addCombo(0.05);
       }
       if (events.splashed) {
         view.splashAt(boat.x, boat.y - 0.3, boat.z, 26, events.splashed);
@@ -370,12 +435,16 @@ function step(dt: number): void {
       }
       view.addShake(Math.min(0.6, impact * 0.05));
     } else {
+      comboMult = 1;
+      comboTimer = 0;
       view.splashAt(boat.x, boat.y, boat.z, 50, 1.4);
       view.addShake(0.9);
       audio.wipeout();
       showToast('WIPEOUT');
     }
   } else if (events.wipedOut) {
+    comboMult = 1;
+    comboTimer = 0;
     view.splashAt(boat.x, boat.y, boat.z, 50, 1.4);
     view.addShake(0.9);
     audio.wipeout();
@@ -388,7 +457,20 @@ function updateHud(): void {
   hudGate.textContent = `${gateIndex} / ${course.gates.length}`;
   hudStorm.textContent = storm < 0.33 ? 'CALM' : storm < 0.66 ? 'SQUALL' : 'TEMPEST';
   hudScore.textContent = String(score);
+  hudCombo.textContent = `x${comboMult.toFixed(1)}`;
+  hudCombo.classList.toggle('active', comboMult > 1.05);
   hudBoost.style.width = `${Math.max(0, Math.min(100, boat.boostMeter))}%`;
+  const extreme = boat.surgeTimer > 0;
+  const ready = !extreme && boat.surge >= 99.5;
+  surgeBox.classList.toggle('active', extreme);
+  surgeBox.classList.toggle('ready', ready);
+  const surgePct = extreme ? (boat.surgeTimer / SURGE_DURATION) * 100 : boat.surge;
+  hudSurge.style.width = `${Math.max(0, Math.min(100, surgePct))}%`;
+  hudSurgeState.textContent = extreme
+    ? 'ACTIVE'
+    : ready
+      ? 'READY — SPACE'
+      : `${Math.floor(boat.surge)}%`;
 }
 
 function updateLightning(dt: number): void {
@@ -412,7 +494,10 @@ function bindInput(): void {
     if (e.repeat) return;
     if (e.code === 'KeyR') {
       if (phase !== 'menu') startRace();
-    } else if (e.code === 'Enter' || e.code === 'Space') {
+    } else if (e.code === 'Space') {
+      if (phase === 'racing') pendingExtreme = true;
+      else startRace();
+    } else if (e.code === 'Enter') {
       if (phase !== 'racing') startRace();
     }
   });
@@ -446,9 +531,14 @@ function bindInput(): void {
       if (act === 'left') touch.left = on;
       else if (act === 'right') touch.right = on;
       else if (act === 'boost') touch.boost = on;
+      else if (act === 'gas') touch.gas = on;
     };
     btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      if (act === 'extreme') {
+        if (phase === 'racing') pendingExtreme = true;
+        return;
+      }
       set(true);
       btn.setPointerCapture?.(e.pointerId);
     });
@@ -507,7 +597,9 @@ async function init(): Promise<void> {
       viewTime = raceTime;
       updateHud();
       const spd = Math.abs(boat.speed);
-      const fxOpacity = (boat.boosting ? 0.55 : 0) + Math.max(0, Math.min(0.45, (spd - 18) / 14));
+      const fxOpacity = boat.surgeTimer > 0
+        ? 0.9
+        : (boat.boosting ? 0.55 : 0) + Math.max(0, Math.min(0.45, (spd - 18) / 14));
       speedFx.style.opacity = fxOpacity.toFixed(2);
       droplets.style.opacity = storm > 0.35 ? Math.min(0.85, (storm - 0.35) * 1.1).toFixed(2) : '0';
     } else {
@@ -545,6 +637,7 @@ async function init(): Promise<void> {
         phase === 'racing' ? boat.speed : 0,
         phase === 'racing' && boat.boosting,
         phase === 'racing' && boat.airborne,
+        phase === 'racing' && boat.surgeTimer > 0,
         dt,
       );
     }

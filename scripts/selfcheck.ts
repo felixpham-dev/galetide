@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mulberry32, hashSeed, dailySeed } from '../src/sim/rng.ts';
 import { makeWaveSet, sampleWave, WAVE_COUNT, G, type WaveSet } from '../src/sim/waves.ts';
-import { makeCourse, gateTest, stormTargetFor, GATE_COUNT } from '../src/sim/course.ts';
+import { makeCourse, gateTest, gateCrossing, stormTargetFor, GATE_COUNT } from '../src/sim/course.ts';
 import { createBoat, stepBoat, FIXED_DT, type BoatState } from '../src/sim/boat.ts';
 import {
   packGhost,
@@ -97,6 +97,15 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     'gate miss when far off-center',
   );
   ok(gateTest(g, through, behind) === null, 'gate ignores reverse crossing');
+  const nearX = -fz * 5.2;
+  const nearZ = fx * 5.2;
+  const near = gateCrossing(
+    g,
+    { x: behind.x + nearX, z: behind.z + nearZ },
+    { x: through.x + nearX, z: through.z + nearZ },
+  );
+  ok(near !== null && near.result === 'pass', 'near-miss crossing passes');
+  if (near) approx(near.lateral, 5.2, 0.01, 'crossing reports lateral offset');
 
   ok(c1.gates[3].kind === 'crest' && c1.gates[7].kind === 'crest', 'crest gates placed');
   ok(c1.gates[1].kind === 'narrow' && c1.gates[1].radius < g.radius, 'narrow gates placed');
@@ -194,6 +203,65 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     if (sawLanding) break;
   }
   ok(sawLanding, 'sim produces a landing');
+
+  // Manual throttle: no throttle means no acceleration; brake sheds speed.
+  const b6 = createBoat(0, 0, 0.45, Math.PI);
+  for (let i = 0; i < 120; i++) {
+    stepBoat(b6, { steer: 0, boost: false, throttle: 0 }, waves, i * FIXED_DT, 0.62, FIXED_DT);
+  }
+  ok(Math.abs(b6.speed) < 0.5, `zero throttle coasts (${b6.speed.toFixed(2)})`);
+  const b7 = createBoat(0, 0, 0.45, Math.PI);
+  for (let i = 0; i < 240; i++) {
+    stepBoat(b7, { steer: 0, boost: false }, waves, i * FIXED_DT, 0.62, FIXED_DT);
+  }
+  const preBrake = b7.speed;
+  for (let i = 0; i < 45; i++) {
+    stepBoat(b7, { steer: 0, boost: false, brake: true }, waves, (240 + i) * FIXED_DT, 0.62, FIXED_DT);
+  }
+  ok(b7.speed < preBrake * 0.5, `brake sheds speed (${preBrake.toFixed(1)} → ${b7.speed.toFixed(1)})`);
+
+  // Extreme boost triggers from a full surge meter and outruns normal throttle.
+  const b8 = createBoat(0, 0, 0.45, Math.PI);
+  const b9 = createBoat(0, 0, 0.45, Math.PI);
+  b8.surge = 100;
+  const exEv = stepBoat(b8, { steer: 0, boost: false, extreme: true }, waves, 0, 0.62, FIXED_DT);
+  ok(exEv.extremeStarted === true, 'extreme boost starts when surge full');
+  ok(b8.surge === 0 && b8.surgeTimer > 0, 'extreme consumes surge and runs timer');
+  for (let i = 0; i < 90; i++) {
+    stepBoat(b8, { steer: 0, boost: false }, waves, i * FIXED_DT, 0.62, FIXED_DT);
+    stepBoat(b9, { steer: 0, boost: false }, waves, i * FIXED_DT, 0.62, FIXED_DT);
+  }
+  ok(b8.speed > b9.speed * 1.15, `extreme boost is faster (${b8.speed.toFixed(1)} vs ${b9.speed.toFixed(1)})`);
+  const b10 = createBoat(0, 0, 0.45, Math.PI);
+  b10.surge = 60;
+  const noEx = stepBoat(b10, { steer: 0, boost: false, extreme: true }, waves, 0, 0.62, FIXED_DT);
+  ok(noEx.extremeStarted === undefined && b10.surge >= 60, 'extreme needs full meter');
+
+  // Perfect launch: boost press shortly after leaving the water pops the boat.
+  const b11 = createBoat(0, 0, 10, Math.PI);
+  b11.airborne = true;
+  b11.speed = 14;
+  const surgeBefore = b11.surge;
+  const popEv = stepBoat(
+    b11,
+    { steer: 0, boost: false, boostPressed: true, throttle: 1 },
+    waves,
+    0,
+    0.62,
+    FIXED_DT,
+  );
+  ok(popEv.perfectLaunch === true, 'perfect launch fires on early air boost press');
+  ok(b11.surge > surgeBefore, 'perfect launch charges surge');
+  ok(b11.airPopped === true, 'perfect launch only fires once per jump');
+  const popAgain = stepBoat(
+    b11,
+    { steer: 0, boost: false, boostPressed: true, throttle: 1 },
+    waves,
+    0,
+    0.62,
+    FIXED_DT,
+  );
+  ok(popAgain.perfectLaunch === undefined, 'perfect launch cannot repeat in same jump');
 }
 
 // --- ghost ---
