@@ -35,7 +35,14 @@ export interface BoatState {
 }
 
 export interface BoatEvents {
-  landed?: { impact: number; airTime: number; clean: boolean };
+  landed?: {
+    impact: number;
+    airTime: number;
+    clean: boolean;
+    /** Wave slope along heading at touchdown; > 0 means downhill/descending ahead. */
+    slope: number;
+    perfect: boolean;
+  };
   wipedOut?: boolean;
   recovered?: boolean;
   splashed?: number;
@@ -198,20 +205,29 @@ export function stepBoat(
       state.y = waterY + draft;
       state.airborne = false;
       state.airTime = 0;
+      // Surface height change along the heading (+ = descending ahead).
+      const slope = center.nx * fx + center.nz * fz;
+      const downhill = slope > 0.04;
+      const uphill = slope < -0.05;
       const hard =
         impact > 11.5 || Math.abs(state.pitch) > 0.85 || Math.abs(state.roll) > 0.95;
       if (hard) {
         state.vy = 0;
-        events.landed = { impact, airTime, clean: false };
+        events.landed = { impact, airTime, clean: false, slope, perfect: false };
         startWipeout(state, events);
         return events;
       }
       state.vy = Math.max(0, state.vy * 0.15);
-      const loss = clamp((impact - 3.5) / 10, 0, 0.45);
+      const baseLoss = clamp((impact - 3.5) / 10, 0, 0.45);
+      const loss = clamp(baseLoss * (uphill ? 1.6 : downhill ? 0.4 : 1), 0, 0.6);
       state.speed *= 1 - loss;
-      events.landed = { impact, airTime, clean: true };
+      const perfect = downhill && impact < 9.5;
+      if (perfect) state.speed *= 1.06;
+      events.landed = { impact, airTime, clean: true, slope, perfect };
       events.splashed = clamp(impact / 8, 0.3, 1.5);
-      if (airTime > 0.35) state.boostMeter = Math.min(100, state.boostMeter + 16);
+      if (airTime > 0.35) {
+        state.boostMeter = Math.min(100, state.boostMeter + (perfect ? 26 : 16));
+      }
     }
 
     state.speed += ((state.boosting ? 2.0 : 0) - 0.02 * state.speed) * dt;

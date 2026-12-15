@@ -10,7 +10,13 @@ A 60–90 second storm boat-racing game on a procedural Gerstner ocean. No asset
 - **Shift / W / ↑** — boost (drains the boost bar; clean air refills it)
 - **R** — restart run · **Enter / Space** — start / race again
 
-Ride the swell, launch off crests for air bonus, and thread all 12 gates before the storm peaks. Your best run is saved locally; **Copy Ghost Link** shares a seed + compressed ghost in the URL fragment so friends can race you.
+Ride the swell, launch off crests, and thread all 12 gates before the storm peaks.
+
+- **Amber crest gates** (3 per course) only count if you fly through the hoop high above the water; white rings are standard, small white rings are narrow.
+- Landing on the **downhill face** of a wave gives a **PERFECT LANDING** bonus; landing uphill costs speed.
+- A **rival ghost** always races beside you (your best, a friend's shared ghost, or a par run) with live split deltas at every gate.
+- Three scripted storm beats: **SQUALL LINE**, **ROGUE SET**, **TEMPEST**.
+- Your best run is saved locally; **Copy Ghost Link** shares a seed + compressed ghost in the URL fragment so friends can race you.
 
 ## Develop
 

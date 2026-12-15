@@ -2,16 +2,18 @@ import './styles.css';
 import { GameView } from './render/scene.ts';
 import { dailySeed } from './sim/rng.ts';
 import { makeWaveSet, sampleWave, type WaveSet } from './sim/waves.ts';
-import { makeCourse, gateTest, type Course } from './sim/course.ts';
+import { makeCourse, gateTest, stormTargetFor, type Course } from './sim/course.ts';
 import { createBoat, stepBoat, FIXED_DT, type BoatState } from './sim/boat.ts';
 import {
   GHOST_HZ,
   ghostAt,
+  ghostGateSplits,
   encodeGhost,
   decodeGhost,
   type Ghost,
   type GhostSample,
 } from './sim/ghost.ts';
+import { makeParGhost } from './sim/par.ts';
 import { GameAudio } from './audio.ts';
 
 function $(id: string): HTMLElement {
@@ -26,6 +28,7 @@ const menu = $('menu');
 const results = $('results');
 const hudTime = $('hud-time');
 const hudGate = $('hud-gate');
+const hudSplit = $('hud-split');
 const hudStorm = $('hud-storm');
 const hudScore = $('hud-score');
 const hudBoost = $('hud-boost');
@@ -40,6 +43,8 @@ const resScore = $('res-score');
 const newBestEl = $('new-best');
 const shareBtn = $('share-btn') as HTMLButtonElement;
 const shareStatus = $('share-status');
+const speedFx = $('speedfx');
+const droplets = $('droplets');
 
 interface BestRecord {
   time: number;
@@ -56,6 +61,7 @@ const bestKey = `galetide.best.${seed}`;
 
 const waves: WaveSet = makeWaveSet(seed);
 const course: Course = makeCourse(seed);
+const parGhost: Ghost = makeParGhost(waves, course);
 const view = new GameView(canvas, waves);
 view.setCourse(course);
 const audio = new GameAudio();
@@ -76,10 +82,13 @@ let gateMissed = 0;
 let airTotal = 0;
 let score = 0;
 let storm = 0;
+let rogueTimer = 0;
 let flash = 0;
 let lightningTimer = 5;
 let toastTimer = 0;
 let activeGhost: Ghost | null = null;
+let rivalSplits: (number | null)[] = [];
+let rivalLabel = '';
 let ghostSamples: GhostSample[] = [];
 let ghostSampleTimer = 0;
 let lastGhostCode: string | null = null;
@@ -94,6 +103,11 @@ function fmtTime(t: number): string {
   const s = Math.floor((cs % 6000) / 100);
   const c = cs % 100;
   return `${m}:${String(s).padStart(2, '0')}.${String(c).padStart(2, '0')}`;
+}
+
+function fmtDelta(d: number): string {
+  const sign = d <= 0 ? '−' : '+';
+  return `${sign}${Math.abs(d).toFixed(2)}s`;
 }
 
 function sampleBoat(): GhostSample {
@@ -135,8 +149,10 @@ function updateMenuInfo(): void {
   menuInfo.textContent = parts.join('  ·  ');
 }
 
-function showToast(text: string): void {
+function showToast(text: string, cls?: 'ahead' | 'behind' | 'perfect'): void {
   toastEl.textContent = text;
+  toastEl.classList.remove('ahead', 'behind', 'perfect');
+  if (cls) toastEl.classList.add(cls);
   toastEl.classList.add('show');
   toastTimer = 1.5;
 }
@@ -146,6 +162,20 @@ function setPhase(next: 'menu' | 'racing' | 'results'): void {
   menu.hidden = next !== 'menu';
   results.hidden = next !== 'results';
   hud.hidden = next !== 'racing';
+  if (next !== 'racing') {
+    speedFx.style.opacity = '0';
+    droplets.style.opacity = '0';
+  }
+}
+
+function setSplitDisplay(delta: number | null): void {
+  hudSplit.classList.remove('ahead', 'behind');
+  if (delta === null) {
+    hudSplit.textContent = '—';
+    return;
+  }
+  hudSplit.textContent = fmtDelta(delta);
+  hudSplit.classList.add(delta <= 0 ? 'ahead' : 'behind');
 }
 
 function startRace(): void {
@@ -157,6 +187,7 @@ function startRace(): void {
   airTotal = 0;
   score = 0;
   storm = 0;
+  rogueTimer = 0;
   flash = 0;
   lightningTimer = 4 + Math.random() * 3;
   ghostSamples = [];
@@ -167,23 +198,30 @@ function startRace(): void {
   shareBtn.disabled = true;
   shareStatus.textContent = '';
   toastTimer = 0;
-  toastEl.classList.remove('show');
+  toastEl.classList.remove('show', 'ahead', 'behind', 'perfect');
+  setSplitDisplay(null);
 
   const startWave = sampleWave(waves, 0, 0, 0, 0.62);
   boat = createBoat(0, 0, startWave.y + 0.45, Math.PI);
   ghostSamples.push(sampleBoat());
-  activeGhost = friendGhost ?? localGhost;
+
+  if (friendGhost) {
+    activeGhost = friendGhost;
+    rivalLabel = `Racing friend's ghost · ${fmtTime(friendGhost.duration)}`;
+  } else if (localGhost) {
+    activeGhost = localGhost;
+    rivalLabel = `Racing your best · ${fmtTime(localGhost.duration)}`;
+  } else {
+    activeGhost = parGhost;
+    rivalLabel = `Racing rival par · ${fmtTime(parGhost.duration)}`;
+  }
+  rivalSplits = ghostGateSplits(activeGhost, course.gates);
+
   view.resetCamera(boat);
   for (let i = 0; i < course.gates.length; i++) view.setGateVisual(i, 'pending');
 
-  if (activeGhost) {
-    ghostTag.textContent = friendGhost
-      ? `Racing friend's ghost · ${fmtTime(friendGhost.duration)}`
-      : `Racing your best ghost · ${fmtTime(activeGhost.duration)}`;
-    ghostTag.hidden = false;
-  } else {
-    ghostTag.hidden = true;
-  }
+  ghostTag.textContent = rivalLabel;
+  ghostTag.hidden = false;
 
   setPhase('racing');
   audio.start();
@@ -231,9 +269,16 @@ function finishRace(): void {
 
 function step(dt: number): void {
   raceTime += dt;
-  const stormTarget = Math.min(1, gateIndex / Math.max(1, course.gates.length - 1));
-  storm += (stormTarget - storm) * Math.min(1, dt * 1.6);
-  const ampScale = 0.62 + 0.73 * storm;
+  const stormTarget = stormTargetFor(gateIndex, course.gates.length);
+  storm += (stormTarget - storm) * Math.min(1, dt * 2.2);
+
+  let rogueFactor = 1;
+  if (rogueTimer > 0) {
+    rogueTimer = Math.max(0, rogueTimer - dt);
+    const elapsed = 6 - rogueTimer;
+    rogueFactor = 1 + 0.42 * Math.sin((Math.PI * elapsed) / 6);
+  }
+  const ampScale = (0.62 + 0.73 * storm) * rogueFactor;
 
   const steer =
     (keys.has('KeyD') || keys.has('ArrowRight') || touch.right ? 1 : 0) -
@@ -250,20 +295,53 @@ function step(dt: number): void {
   const events = stepBoat(boat, { steer, boost }, waves, raceTime, ampScale, dt);
 
   if (gateIndex < course.gates.length) {
-    const res = gateTest(course.gates[gateIndex], prev, boat);
+    const gate = course.gates[gateIndex];
+    const res = gateTest(gate, prev, boat, boat.y);
     if (res) {
+      const prevGateIndex = gateIndex;
       view.setGateVisual(gateIndex, res === 'pass' ? 'passed' : 'missed');
+      const rivalSplit = rivalSplits[gateIndex];
+      const delta =
+        rivalSplit !== null && rivalSplit !== undefined ? raceTime - rivalSplit : null;
       if (res === 'pass') {
         gatePassed++;
-        score += 100;
+        const base =
+          gate.kind === 'crest' ? 150 : gate.kind === 'narrow' ? 120 : 100;
+        score += base;
         boat.boostMeter = Math.min(100, boat.boostMeter + 12);
         audio.gate();
-        showToast('GATE CLEAR +100');
+        if (delta !== null) setSplitDisplay(delta);
+        const label =
+          gate.kind === 'crest' ? 'CREST GATE' : gate.kind === 'narrow' ? 'NARROW GATE' : 'GATE';
+        const cls = delta === null ? undefined : delta <= 0 ? 'ahead' : 'behind';
+        showToast(
+          delta !== null ? `${label} ${fmtDelta(delta)}` : `${label} CLEAR`,
+          cls,
+        );
       } else {
         gateMissed++;
-        showToast('MISSED GATE');
+        if (delta !== null) setSplitDisplay(delta);
+        showToast(gate.kind === 'crest' ? 'TOO LOW' : 'MISSED GATE', 'behind');
       }
       gateIndex++;
+
+      // Scripted storm beats.
+      if (prevGateIndex < 3 && gateIndex >= 3) {
+        flash = Math.max(flash, 0.9);
+        audio.thunder(0.05);
+        showToast('SQUALL LINE', 'behind');
+      } else if (prevGateIndex < 6 && gateIndex >= 6) {
+        rogueTimer = 6;
+        flash = Math.max(flash, 0.6);
+        audio.thunder(0.1);
+        showToast('ROGUE SET — CATCH A CREST', 'behind');
+      } else if (prevGateIndex < 9 && gateIndex >= 9) {
+        flash = 1;
+        lightningTimer = 0.6;
+        audio.thunder(0.05);
+        showToast('TEMPEST', 'behind');
+      }
+
       if (gateIndex >= course.gates.length) {
         finishRace();
         return;
@@ -278,13 +356,13 @@ function step(dt: number): void {
   }
 
   if (events.landed) {
-    const { impact, airTime, clean } = events.landed;
+    const { impact, airTime, clean, perfect } = events.landed;
     if (clean) {
       airTotal += airTime;
       if (airTime > 0.3) {
-        const pts = Math.round(airTime * 80);
+        const pts = Math.round(airTime * 80) + (perfect ? 40 : 0);
         score += pts;
-        showToast(`BIG AIR +${pts}`);
+        showToast(perfect ? `PERFECT LANDING +${pts}` : `BIG AIR +${pts}`, perfect ? 'perfect' : undefined);
       }
       if (events.splashed) {
         view.splashAt(boat.x, boat.y - 0.3, boat.z, 26, events.splashed);
@@ -428,6 +506,10 @@ async function init(): Promise<void> {
       if (steps === 5) acc = 0;
       viewTime = raceTime;
       updateHud();
+      const spd = Math.abs(boat.speed);
+      const fxOpacity = (boat.boosting ? 0.55 : 0) + Math.max(0, Math.min(0.45, (spd - 18) / 14));
+      speedFx.style.opacity = fxOpacity.toFixed(2);
+      droplets.style.opacity = storm > 0.35 ? Math.min(0.85, (storm - 0.35) * 1.1).toFixed(2) : '0';
     } else {
       resultsElapsed += dt;
       viewTime = raceTime + resultsElapsed;
@@ -445,13 +527,14 @@ async function init(): Promise<void> {
     }
 
     const ghostSample = phase === 'racing' && activeGhost ? ghostAt(activeGhost, raceTime) : null;
+    const rogueOn = rogueTimer > 0 ? 1 + 0.42 * Math.sin((Math.PI * (6 - rogueTimer)) / 6) : 1;
     view.update(
       dt,
       boat,
       ghostSample,
       viewTime,
       storm,
-      0.62 + 0.73 * storm,
+      (0.62 + 0.73 * storm) * rogueOn,
       flash,
       phase === 'racing' ? gateIndex : -1,
     );

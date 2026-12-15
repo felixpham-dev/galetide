@@ -14,6 +14,26 @@ export interface Ghost {
   duration: number;
 }
 
+export function ghostGateSplits(ghost: Ghost, gates: { x: number; z: number; yaw: number }[]): (number | null)[] {
+  const splits: (number | null)[] = gates.map(() => null);
+  let gi = 0;
+  for (let i = 0; i < ghost.samples.length - 1 && gi < gates.length; i++) {
+    const a = ghost.samples[i];
+    const b = ghost.samples[i + 1];
+    const g = gates[gi];
+    const fx = Math.sin(g.yaw);
+    const fz = Math.cos(g.yaw);
+    const s0 = (a.x - g.x) * fx + (a.z - g.z) * fz;
+    const s1 = (b.x - g.x) * fx + (b.z - g.z) * fz;
+    if (s0 < 0 && s1 >= 0) {
+      const frac = s0 / (s0 - s1 || 1);
+      splits[gi] = (i + Math.max(0, Math.min(1, frac))) / GHOST_HZ;
+      gi++;
+    }
+  }
+  return splits;
+}
+
 // Binary layout per sample (9 bytes, little-endian):
 //   int16 dx (0.01 m), int16 dz (0.01 m), int8 y (0.04 m),
 //   int16 dyaw (0.0005 rad), int8 pitch (0.005 rad), int8 roll (0.005 rad)

@@ -88,9 +88,9 @@ function createBoatMesh(ghost = false): BoatMesh {
   const hullGeo = createHullGeometry();
   const hullMat = ghost
     ? new THREE.MeshBasicMaterial({
-        color: 0x7fe7ff,
+        color: 0xffb05c,
         transparent: true,
-        opacity: 0.22,
+        opacity: 0.32,
         depthWrite: false,
       })
     : new THREE.MeshStandardMaterial({
@@ -184,9 +184,16 @@ export class GameView {
   private splashVel: Float32Array;
   private splashLife: Float32Array;
   private splashCursor = 0;
+  private wake: THREE.Points;
+  private wakePositions: Float32Array;
+  private wakeVel: Float32Array;
+  private wakeLife: Float32Array;
+  private wakeCursor = 0;
+  private wakeAccum = 0;
 
   private gateMats: {
     next: THREE.MeshBasicMaterial;
+    nextCrest: THREE.MeshBasicMaterial;
     future: THREE.MeshBasicMaterial;
     passed: THREE.MeshBasicMaterial;
     missed: THREE.MeshBasicMaterial;
@@ -242,6 +249,7 @@ export class GameView {
 
     this.gateMats = {
       next: new THREE.MeshBasicMaterial({ color: 0x5fe6ff }),
+      nextCrest: new THREE.MeshBasicMaterial({ color: 0xffb05c }),
       future: new THREE.MeshBasicMaterial({
         color: 0x24424f,
         transparent: true,
@@ -306,6 +314,28 @@ export class GameView {
     );
     this.splash.frustumCulled = false;
     this.scene.add(this.splash);
+
+    // Wake / rooster-tail foam pool.
+    const wakeCount = 200;
+    this.wakePositions = new Float32Array(wakeCount * 3);
+    this.wakeVel = new Float32Array(wakeCount * 3);
+    this.wakeLife = new Float32Array(wakeCount);
+    for (let i = 0; i < wakeCount; i++) this.wakePositions[i * 3 + 1] = -999;
+    const wakeGeo = new THREE.BufferGeometry();
+    wakeGeo.setAttribute('position', new THREE.BufferAttribute(this.wakePositions, 3));
+    this.wake = new THREE.Points(
+      wakeGeo,
+      new THREE.PointsMaterial({
+        color: 0xd7ebf2,
+        size: 0.55,
+        sizeAttenuation: true,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+      }),
+    );
+    this.wake.frustumCulled = false;
+    this.scene.add(this.wake);
 
     window.addEventListener('resize', () => this.onResize());
   }
@@ -380,31 +410,33 @@ export class GameView {
 
     // Camera chase.
     const speed = Math.abs(boat.speed);
-    const follow = 13.5 + Math.min(speed * 0.1, 3);
-    const kPos = 1 - Math.exp(-6 * dt);
-    const kTgt = 1 - Math.exp(-8 * dt);
+    const follow = 11.8 + Math.min(speed * 0.09, 3);
+    const kPos = 1 - Math.exp(-6.5 * dt);
+    const kTgt = 1 - Math.exp(-8.5 * dt);
     this.camPos.x += (boat.x - fx * follow - this.camPos.x) * kPos;
-    this.camPos.y += (boat.y + 5.8 - this.camPos.y) * kPos;
+    this.camPos.y += (boat.y + 4.8 - this.camPos.y) * kPos;
     this.camPos.z += (boat.z - fz * follow - this.camPos.z) * kPos;
     this.camTarget.x += (boat.x + fx * 9 - this.camTarget.x) * kTgt;
-    this.camTarget.y += (boat.y + 1.4 - this.camTarget.y) * kTgt;
+    this.camTarget.y += (boat.y + 1.1 - this.camTarget.y) * kTgt;
     this.camTarget.z += (boat.z + fz * 9 - this.camTarget.z) * kTgt;
 
     this.shake = Math.max(0, this.shake - dt * 2.4);
     const sh = this.shake * this.shake;
+    const boostJit = boat.boosting ? 0.05 : 0;
     this.camera.position.set(
-      this.camPos.x + (Math.random() - 0.5) * sh * 0.8,
-      this.camPos.y + (Math.random() - 0.5) * sh * 0.6,
-      this.camPos.z + (Math.random() - 0.5) * sh * 0.8,
+      this.camPos.x + (Math.random() - 0.5) * (sh * 0.8 + boostJit),
+      this.camPos.y + (Math.random() - 0.5) * (sh * 0.6 + boostJit),
+      this.camPos.z + (Math.random() - 0.5) * (sh * 0.8 + boostJit),
     );
-    this.camera.fov += (62 + (boat.boosting ? 7 : 0) + Math.min(speed * 0.12, 3) - this.camera.fov) * kPos;
+    this.camera.fov +=
+      (62 + (boat.boosting ? 14 : 0) + Math.min(speed * 0.16, 4) - this.camera.fov) * kPos;
     this.camera.updateProjectionMatrix();
     this.camera.lookAt(
       this.camTarget.x + (Math.random() - 0.5) * sh * 0.3,
       this.camTarget.y + (Math.random() - 0.5) * sh * 0.2,
       this.camTarget.z + (Math.random() - 0.5) * sh * 0.3,
     );
-    this.camera.rotateZ(-boat.steer * 0.04 * Math.min(speed / 18, 1));
+    this.camera.rotateZ(-boat.steer * 0.04 * Math.min(speed / 18, 1) - boat.roll * 0.12);
 
     // Storm palette + lighting.
     mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_STORM.top, storm);
@@ -451,18 +483,58 @@ export class GameView {
       this.ghost.group.visible = false;
     }
 
-    // Gates: highlight the next one, pulse it gently.
+    // Gates: highlight the next one, pulse it gently. Crest gates glow amber.
     for (let i = 0; i < this.gates.length; i++) {
       const g = this.gates[i];
       const isNext = i === nextGateIndex;
       if (isNext) {
-        g.mesh.material = this.gateMats.next;
+        g.mesh.material = g.gate.kind === 'crest' ? this.gateMats.nextCrest : this.gateMats.next;
         const s = 1 + 0.045 * Math.sin(time * 4.5);
         g.mesh.scale.set(s, s, s);
       } else {
         g.mesh.scale.set(1, 1, 1);
       }
     }
+
+    // Wake foam and rooster tail while moving on water.
+    if (boat.wipeout <= 0 && !boat.airborne && speed > 3) {
+      const rate = 18 + speed * 1.6 + (boat.boosting ? 24 : 0);
+      this.wakeAccum += rate * dt;
+      const rx = -Math.cos(boat.yaw);
+      const rz = Math.sin(boat.yaw);
+      while (this.wakeAccum >= 1) {
+        this.wakeAccum -= 1;
+        const i = this.wakeCursor;
+        this.wakeCursor = (this.wakeCursor + 1) % this.wakeLife.length;
+        const side = Math.random() < 0.5 ? -1 : 1;
+        const lateral = side * (0.35 + Math.random() * 0.7);
+        const o = i * 3;
+        this.wakePositions[o] = boat.x - fx * 2.5 + rx * lateral;
+        this.wakePositions[o + 1] = boat.y - 0.22;
+        this.wakePositions[o + 2] = boat.z - fz * 2.5 + rz * lateral;
+        const back = 1.2 + Math.random() * 2.2;
+        this.wakeVel[o] = -fx * back + rx * side * (0.6 + Math.random());
+        this.wakeVel[o + 1] = 0.25 + Math.random() * 0.7 + (boat.boosting ? 0.5 : 0);
+        this.wakeVel[o + 2] = -fz * back + rz * side * (0.6 + Math.random());
+        this.wakeLife[i] = 0.7 + Math.random() * 0.7;
+      }
+    } else {
+      this.wakeAccum = 0;
+    }
+    for (let i = 0; i < this.wakeLife.length; i++) {
+      if (this.wakeLife[i] <= 0) continue;
+      this.wakeLife[i] -= dt;
+      const o = i * 3;
+      if (this.wakeLife[i] <= 0) {
+        this.wakePositions[o + 1] = -999;
+        continue;
+      }
+      this.wakeVel[o + 1] -= 1.2 * dt;
+      this.wakePositions[o] += this.wakeVel[o] * dt;
+      this.wakePositions[o + 1] += this.wakeVel[o + 1] * dt;
+      this.wakePositions[o + 2] += this.wakeVel[o + 2] * dt;
+    }
+    (this.wake.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
 
     // Rain around the camera.
     const rainMat = this.rain.material as THREE.PointsMaterial;

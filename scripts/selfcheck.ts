@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { mulberry32, hashSeed, dailySeed } from '../src/sim/rng.ts';
 import { makeWaveSet, sampleWave, WAVE_COUNT, G, type WaveSet } from '../src/sim/waves.ts';
-import { makeCourse, gateTest, GATE_COUNT } from '../src/sim/course.ts';
+import { makeCourse, gateTest, stormTargetFor, GATE_COUNT } from '../src/sim/course.ts';
 import { createBoat, stepBoat, FIXED_DT, type BoatState } from '../src/sim/boat.ts';
 import {
   packGhost,
   unpackGhost,
   ghostAt,
+  ghostGateSplits,
   encodeGhost,
   decodeGhost,
   GHOST_HZ,
   type GhostSample,
 } from '../src/sim/ghost.ts';
+import { makeParGhost } from '../src/sim/par.ts';
 
 let checks = 0;
 function ok(cond: boolean, msg: string): void {
@@ -95,6 +97,36 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     'gate miss when far off-center',
   );
   ok(gateTest(g, through, behind) === null, 'gate ignores reverse crossing');
+
+  ok(c1.gates[3].kind === 'crest' && c1.gates[7].kind === 'crest', 'crest gates placed');
+  ok(c1.gates[1].kind === 'narrow' && c1.gates[1].radius < g.radius, 'narrow gates placed');
+  ok(c1.gates[3].y > g.y, 'crest gate sits higher');
+  const crest = c1.gates[3];
+  const cfx = Math.sin(crest.yaw);
+  const cfz = Math.cos(crest.yaw);
+  const cb = { x: crest.x - cfx * 8, z: crest.z - cfz * 8 };
+  const ca = { x: crest.x + cfx * 8, z: crest.z + cfz * 8 };
+  ok(gateTest(crest, cb, ca, 0) === 'miss', 'crest gate rejects low crossing');
+  ok(gateTest(crest, cb, ca, 20) === 'pass', 'crest gate accepts high crossing');
+
+  ok(stormTargetFor(0, 12) === 0, 'storm starts calm');
+  ok(stormTargetFor(3, 12) >= 0.5, 'squall beat at gate 3');
+  ok(stormTargetFor(6, 12) >= 0.8, 'rogue beat at gate 6');
+  ok(stormTargetFor(9, 12) === 1, 'tempest beat at gate 9');
+}
+
+// --- par ghost ---
+{
+  const waves = makeWaveSet(20261215);
+  const course = makeCourse(20261215);
+  const par = makeParGhost(waves, course);
+  ok(par.duration > 30 && par.duration < 90, `par ghost finishes in range (${par.duration.toFixed(1)}s)`);
+  ok(par.samples.length > 30 * GHOST_HZ, 'par ghost has samples');
+  const splits = ghostGateSplits(par, course.gates);
+  ok(splits.every((s) => s !== null), 'par ghost crosses all gates');
+  for (let i = 1; i < splits.length; i++) {
+    ok((splits[i] as number) > (splits[i - 1] as number), 'par splits increase');
+  }
 }
 
 // --- boat ---
@@ -145,6 +177,23 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   void wiped;
   void landed;
   void maxSpeed;
+
+  // Landing events expose slope + perfect flag.
+  let sawLanding = false;
+  for (const seed of [12345, 999, 20261215]) {
+    const w2 = makeWaveSet(seed);
+    const b5 = createBoat(0, 0, 0.45, Math.PI);
+    for (let i = 0; i < 900 && !sawLanding; i++) {
+      const ev = stepBoat(b5, { steer: 0, boost: true }, w2, i * FIXED_DT, 1.1, FIXED_DT);
+      if (ev.landed) {
+        ok(typeof ev.landed.perfect === 'boolean', 'landing perfect flag');
+        ok(Number.isFinite(ev.landed.slope), 'landing slope finite');
+        sawLanding = true;
+      }
+    }
+    if (sawLanding) break;
+  }
+  ok(sawLanding, 'sim produces a landing');
 }
 
 // --- ghost ---
