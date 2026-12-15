@@ -174,6 +174,13 @@ export class GameView {
   private boat: BoatMesh;
   private ghost: BoatMesh;
   private gates: GateMesh[] = [];
+  private rocks: THREE.Object3D[] = [];
+  private rockMat: THREE.MeshStandardMaterial;
+  private beanconMat: THREE.MeshBasicMaterial;
+  private rockGeo: THREE.DodecahedronGeometry;
+  private beaconGeo: THREE.SphereGeometry;
+  private foamRingGeo: THREE.RingGeometry;
+  private foamMat: THREE.MeshBasicMaterial;
   private hemi: THREE.HemisphereLight;
   private sun: THREE.DirectionalLight;
   private fog: THREE.Fog;
@@ -268,6 +275,24 @@ export class GameView {
     };
     this.gateTorus = new THREE.TorusGeometry(6.5, 0.32, 10, 44);
 
+    this.rockMat = new THREE.MeshStandardMaterial({
+      color: 0x1c242a,
+      roughness: 0.92,
+      metalness: 0.05,
+      flatShading: true,
+    });
+    this.beanconMat = new THREE.MeshBasicMaterial({ color: 0xffb05c });
+    this.rockGeo = new THREE.DodecahedronGeometry(1, 0);
+    this.beaconGeo = new THREE.SphereGeometry(0.3, 8, 6);
+    this.foamRingGeo = new THREE.RingGeometry(1.05, 1.32, 24);
+    this.foamMat = new THREE.MeshBasicMaterial({
+      color: 0xb8d8e4,
+      transparent: true,
+      opacity: 0.3,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+
     // Rain.
     const rainCount = 1600;
     this.rainPositions = new Float32Array(rainCount * 3);
@@ -357,6 +382,32 @@ export class GameView {
       this.scene.add(mesh);
       return { mesh, gate };
     });
+
+    for (const r of this.rocks) this.scene.remove(r);
+    this.rocks = [];
+    for (const rock of course.rocks) {
+      const group = new THREE.Group();
+      const body = new THREE.Mesh(this.rockGeo, this.rockMat);
+      const halfH = (rock.height + 1.2) / 2;
+      body.position.set(0, 0, 0);
+      body.scale.set(rock.radius, halfH, rock.radius);
+      body.rotation.y = (rock.x * 12.9898 + rock.z * 78.233) % Math.PI;
+      group.add(body);
+
+      const ring = new THREE.Mesh(this.foamRingGeo, this.foamMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.scale.setScalar(rock.radius * 1.1);
+      ring.position.y = 0.08 - (halfH - 1.2);
+      group.add(ring);
+
+      const beacon = new THREE.Mesh(this.beaconGeo, this.beanconMat);
+      beacon.position.set(0, halfH + 0.22, 0);
+      group.add(beacon);
+
+      group.position.set(rock.x, halfH - 1.2, rock.z);
+      this.scene.add(group);
+      this.rocks.push(group);
+    }
   }
 
   setGateVisual(index: number, state: GateVisual): void {
@@ -493,6 +544,10 @@ export class GameView {
     } else {
       this.ghost.group.visible = false;
     }
+
+    // Rock beacons blink so hazards read in the dark storm.
+    const beaconPulse = 0.55 + 0.45 * Math.sin(time * 3.4);
+    this.beanconMat.color.setRGB(beaconPulse, 0.68 * beaconPulse, 0.34 * beaconPulse);
 
     // Gates: highlight the next one, pulse it gently. Crest gates glow amber.
     for (let i = 0; i < this.gates.length; i++) {

@@ -12,9 +12,18 @@ export interface Gate {
   kind: GateKind;
 }
 
+export interface Rock {
+  x: number;
+  z: number;
+  radius: number;
+  /** Top height above mean sea level; jumping above this clears the rock. */
+  height: number;
+}
+
 export interface Course {
   seed: number;
   gates: Gate[];
+  rocks: Rock[];
 }
 
 export const GATE_COUNT = 12;
@@ -53,7 +62,49 @@ export function makeCourse(seed: number, count = GATE_COUNT): Course {
       kind,
     });
   }
-  return { seed, gates };
+  const rocks: Rock[] = [];
+  let prev = { x: 0, z: 0 };
+  for (let i = 0; i < gates.length; i++) {
+    const g = gates[i];
+    const segX = g.x - prev.x;
+    const segZ = g.z - prev.z;
+    const segLen = Math.hypot(segX, segZ) || 1;
+    const nx = -segZ / segLen;
+    const nz = segX / segLen;
+    const tries = rnd() < 0.35 ? 2 : 1;
+    for (let k = 0; k < tries; k++) {
+      const t = k === 0 ? 0.36 + rnd() * 0.26 : 0.68 + rnd() * 0.16;
+      const centerLane = k === 0 && rnd() < 0.55;
+      const lateral = centerLane
+        ? (rnd() - 0.5) * 4.6
+        : (rnd() < 0.5 ? -1 : 1) * (GATE_RADIUS + 5 + rnd() * 5);
+      const radius = 2.1 + rnd() * 1.2;
+      const height = 3.4 + rnd() * 2.6;
+      const x = prev.x + segX * t + nx * lateral;
+      const z = prev.z + segZ * t + nz * lateral;
+      let ok = Math.hypot(x, z) > 28;
+      if (ok) {
+        for (const r of rocks) {
+          if (Math.hypot(x - r.x, z - r.z) < radius + r.radius + 4) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (ok) {
+        for (const gate of gates) {
+          if (Math.hypot(x - gate.x, z - gate.z) < gate.radius + radius + 4) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (ok) rocks.push({ x, z, radius, height });
+    }
+    prev = { x: g.x, z: g.z };
+  }
+
+  return { seed, gates, rocks };
 }
 
 /** Storm progress target 0..1 with scripted beats at gates 3, 6 and 9. */

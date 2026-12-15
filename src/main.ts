@@ -4,6 +4,7 @@ import { dailySeed } from './sim/rng.ts';
 import { makeWaveSet, sampleWave, type WaveSet } from './sim/waves.ts';
 import { makeCourse, gateCrossing, stormTargetFor, type Course } from './sim/course.ts';
 import { createBoat, stepBoat, FIXED_DT, SURGE_DURATION, type BoatState } from './sim/boat.ts';
+import { checkRocks } from './sim/hazards.ts';
 import {
   GHOST_HZ,
   ghostAt,
@@ -102,6 +103,7 @@ let comboMult = 1;
 let comboTimer = 0;
 let prevBoost = false;
 let pendingExtreme = false;
+let rockCleared: boolean[] = [];
 const keys = new Set<string>();
 const touch = { left: false, right: false, boost: false, gas: false };
 
@@ -218,6 +220,7 @@ function startRace(): void {
   comboTimer = 0;
   prevBoost = false;
   pendingExtreme = false;
+  rockCleared = course.rocks.map(() => false);
   shareBtn.disabled = true;
   shareStatus.textContent = '';
   toastTimer = 0;
@@ -326,6 +329,23 @@ function step(dt: number): void {
     ampScale,
     dt,
   );
+
+  const rockEv = checkRocks(boat, course.rocks, rockCleared);
+  if (rockEv.hit !== undefined) {
+    const rock = course.rocks[rockEv.hit];
+    comboMult = 1;
+    comboTimer = 0;
+    view.splashAt(rock.x, boat.y + 0.4, rock.z, 70, 1.7);
+    view.addShake(1.2);
+    audio.wipeout();
+    showToast('ROCK STRIKE', 'behind');
+  }
+  for (let k = 0; k < rockEv.closeCalls.length; k++) {
+    const pts = award(30);
+    addCombo(0.2);
+    showToast(`CLOSE CALL +${pts}`, 'perfect');
+    audio.splash(3);
+  }
 
   if (gateIndex < course.gates.length) {
     const gate = course.gates[gateIndex];

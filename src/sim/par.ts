@@ -22,7 +22,25 @@ export function makeParGhost(waves: WaveSet, course: Course): Ghost {
 
   while (gi < course.gates.length && t < maxT) {
     const g = course.gates[gi];
-    const desired = Math.atan2(g.x - b.x, g.z - b.z);
+    let tx = g.x - b.x;
+    let tz = g.z - b.z;
+    for (const rock of course.rocks) {
+      const rx = rock.x - b.x;
+      const rz = rock.z - b.z;
+      const dist = Math.hypot(rx, rz);
+      if (dist > 18 || dist < 0.01) continue;
+      if (tx * rx + tz * rz < 0) continue; // rock is behind the heading
+      const cross = tx * rz - tz * rx;
+      const side = cross >= 0 ? 1 : -1;
+      const avoid = ((18 - dist) / 18) * 0.9 * side;
+      const c = Math.cos(avoid);
+      const s = Math.sin(avoid);
+      const nx = tx * c + tz * s;
+      const nz = tz * c - tx * s;
+      tx = nx;
+      tz = nz;
+    }
+    const desired = Math.atan2(tx, tz);
     let diff = desired - b.yaw;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;

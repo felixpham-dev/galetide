@@ -14,6 +14,7 @@ A 60–90 second storm boat-racing game on a procedural Gerstner ocean. No asset
 
 Ride the swell, launch off crests, and thread all 12 gates before the storm peaks.
 
+- **Rock hazards**: dark sea stacks with blinking amber beacons and foam rings sit on the racing line and beside turns. Hitting one at hull height is a **ROCK STRIKE** wipeout; jump above its top to clear it. Passing close without hitting earns a **CLOSE CALL** bonus and combo.
 - **Amber crest gates** (3 per course) only count if you fly through the hoop high above the water; white rings are standard, small white rings are narrow.
 - **Perfect launch**: tap boost within a beat of leaving a crest for a speed/height pop and surge charge.
 - **Carve**: steering with the downhill wave slope keeps speed; steering against it bleeds speed. Braking scrubs speed hard.

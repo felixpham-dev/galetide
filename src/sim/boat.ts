@@ -98,14 +98,19 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-function startWipeout(state: BoatState, events: BoatEvents): void {
+export function triggerWipeout(state: BoatState): void {
   state.wipeout = 1.5;
   state.upset = 0;
   state.airborne = false;
   state.airTime = 0;
   state.airPopped = false;
   state.surgeTimer = 0;
+  state.boosting = false;
   state.speed *= 0.35;
+}
+
+function startWipeout(state: BoatState, events: BoatEvents): void {
+  triggerWipeout(state);
   events.wipedOut = true;
 }
 

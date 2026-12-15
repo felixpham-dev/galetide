@@ -14,6 +14,7 @@ import {
   type GhostSample,
 } from '../src/sim/ghost.ts';
 import { makeParGhost } from '../src/sim/par.ts';
+import { checkRocks } from '../src/sim/hazards.ts';
 
 let checks = 0;
 function ok(cond: boolean, msg: string): void {
@@ -122,6 +123,47 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(stormTargetFor(3, 12) >= 0.5, 'squall beat at gate 3');
   ok(stormTargetFor(6, 12) >= 0.8, 'rogue beat at gate 6');
   ok(stormTargetFor(9, 12) === 1, 'tempest beat at gate 9');
+
+  // Hazards: deterministic rocks clear of gates and the start line.
+  ok(c1.rocks.length >= 8, `rocks placed (${c1.rocks.length})`);
+  ok(
+    c1.rocks.every((r, i) => r.x === c2.rocks[i].x && r.z === c2.rocks[i].z && r.radius === c2.rocks[i].radius),
+    'rocks deterministic from seed',
+  );
+  for (const r of c1.rocks) {
+    ok(Math.hypot(r.x, r.z) > 28, 'rock not on start line');
+    ok(r.radius >= 2 && r.height >= 3, 'rock sizes sane');
+    for (const gate of c1.gates) {
+      ok(Math.hypot(r.x - gate.x, r.z - gate.z) > gate.radius + r.radius + 3, 'rock clear of gate');
+    }
+  }
+}
+
+// --- hazard collisions ---
+{
+  const rocks = [{ x: 100, z: 0, radius: 2.5, height: 4 }];
+  const cleared = [false];
+  const b = createBoat(100, 0, 1, 0);
+  const hitEv = checkRocks(b, rocks, cleared);
+  ok(hitEv.hit === 0, 'rock collision reported');
+  ok(b.wipeout > 0 && b.airTime === 0, 'rock collision wipes out');
+
+  const bHigh = createBoat(100, 0, 6, 0);
+  const highEv = checkRocks(bHigh, rocks, [false]);
+  ok(highEv.hit === undefined, 'jumping above rock clears it');
+  ok(bHigh.wipeout === 0, 'airborne boat not wiped out');
+
+  const bNear = createBoat(100 + 2.5 + 1.2 + 1.5, 0, 1, 0);
+  const nearEv = checkRocks(bNear, rocks, cleared);
+  ok(nearEv.closeCalls.includes(0), 'close call awarded');
+  ok(cleared[0] === true, 'close call marked cleared');
+  const again = checkRocks(bNear, rocks, cleared);
+  ok(again.closeCalls.length === 0, 'close call awarded once per rock');
+
+  const bInv = createBoat(100, 0, 1, 0);
+  bInv.invuln = 1;
+  const invEv = checkRocks(bInv, rocks, [false]);
+  ok(invEv.hit === undefined && bInv.wipeout === 0, 'invulnerable boat ignores rocks');
 }
 
 // --- par ghost ---
