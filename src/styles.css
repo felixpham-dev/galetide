@@ -138,7 +138,8 @@ body {
 }
 
 .boost,
-.surge {
+.surge,
+.closeout {
   width: 240px;
   padding: 10px 14px;
   background: var(--glass);
@@ -148,12 +149,20 @@ body {
 }
 
 .boost .bar,
-.surge .bar {
+.surge .bar,
+.closeout .bar {
   margin-top: 6px;
   height: 8px;
   border-radius: 99px;
   background: rgba(255, 255, 255, 0.08);
   overflow: hidden;
+}
+
+.boost .label em,
+.closeout .label em {
+  font-style: normal;
+  letter-spacing: 0.06em;
+  color: var(--muted);
 }
 
 #hud-boost {
@@ -162,6 +171,50 @@ body {
   border-radius: 99px;
   background: linear-gradient(90deg, var(--accent), var(--warm));
   transition: width 0.08s linear;
+}
+
+#hud-closeout {
+  height: 100%;
+  width: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), var(--warm));
+  transition: width 0.08s linear;
+}
+
+.closeout.danger {
+  border-color: rgba(255, 90, 70, 0.8);
+  box-shadow: 0 0 22px rgba(255, 80, 60, 0.3);
+}
+
+.closeout.danger #hud-closeout {
+  background: linear-gradient(90deg, var(--warm), #ff3b30);
+}
+
+.closeout.danger #hud-gap {
+  color: #ff8f7a;
+}
+
+#hud-charge {
+  height: 100%;
+  width: 0%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), #ffe08a);
+  transition: width 0.06s linear;
+}
+
+.legacy {
+  margin: 18px 0 0;
+  font-size: 12px;
+}
+
+.legacy a {
+  color: var(--muted);
+  text-decoration: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.15);
+}
+
+.legacy a:hover {
+  color: var(--accent);
 }
 
 #hud-surge {
@@ -511,9 +564,16 @@ button:active {
     bottom: 102px;
   }
   .boost,
-  .surge {
+  .surge,
+  .closeout {
     width: 180px;
   }
+}
+
+body {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 @media (max-width: 720px) {

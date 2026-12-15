@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { mulberry32, hashSeed, dailySeed } from '../src/sim/rng.ts';
-import { makeWaveSet, sampleWave, WAVE_COUNT, G, type WaveSet } from '../src/sim/waves.ts';
+import {
+  makeWaveSet,
+  makeOneWaveSet,
+  sampleWave,
+  WAVE_COUNT,
+  G,
+  type WaveSet,
+} from '../src/sim/waves.ts';
+import { makeSurf, stepSurf, SURF_FIXED_DT } from '../src/sim/surf.ts';
 import { makeCourse, gateTest, gateCrossing, stormTargetFor, GATE_COUNT } from '../src/sim/course.ts';
 import { createBoat, stepBoat, FIXED_DT, type BoatState } from '../src/sim/boat.ts';
 import {
@@ -365,6 +373,133 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   }
   const longCode = await encodeGhost(long, 90);
   ok(longCode.length < 4000, `90 s ghost code compact (${longCode.length} chars)`);
+}
+
+// --- ONE WAVE surf mode ---
+{
+  const waves = makeOneWaveSet(20261215);
+  let chop = 0;
+  for (let i = 0; i < WAVE_COUNT; i++) {
+    chop += setChop(waves.q[i], waves.wl[i], waves.amp[i]);
+    ok(waves.wl[i] > 0 && waves.amp[i] > 0 && waves.q[i] > 0, 'surf wave params positive');
+  }
+  ok(chop < 1, `surf chop sum < 1 (${chop.toFixed(3)})`);
+  ok(waves.dz[0] < -0.9, 'surf dominant swell rolls in from ahead');
+  const sv = sampleWave(waves, 0, 12, 3, 0.9);
+  ok(Number.isFinite(sv.y) && Math.abs(sv.ny) > 0.3, 'surf wave sample finite');
+
+  function setChop(q: number, wl: number, amp: number): number {
+    return q * ((2 * Math.PI) / wl) * amp;
+  }
+
+  // Idle run gets swallowed by the closeout.
+  const idle = makeSurf(waves, 20261215);
+  for (let i = 0; i < 60 * 60 && !idle.dead; i++) stepSurf(idle, false, waves, SURF_FIXED_DT);
+  ok(idle.dead && idle.deadReason === 'closeout', 'idle surfer swallowed by closeout');
+  ok(idle.z > 50 && idle.z < 400, `idle run distance reasonable (${idle.z.toFixed(0)}m)`);
+
+  // Pump bot (tuck downhill, release at the crest) outruns coasting and pops.
+  let hold = false;
+  let pops = 0;
+  let maxMult = 1;
+  const pump = makeSurf(waves, 20261215);
+  for (let i = 0; i < 60 * 80 && !pump.dead; i++) {
+    const c = sampleWave(waves, pump.x, pump.z, pump.t, pump.ampScale);
+    const dhdz = -c.nz / Math.max(c.ny, 0.25);
+    const downhill = -dhdz;
+    if (!pump.airborne) {
+      if (hold) {
+        if (downhill < -0.02 && pump.charge > 0.25) hold = false;
+      } else if (downhill > 0.02) {
+        hold = true;
+      }
+    } else {
+      hold = pump.vy > 0 && pump.charge > 0.1;
+    }
+    const ev = stepSurf(pump, hold, waves, SURF_FIXED_DT);
+    if (ev.pop !== undefined) {
+      pops++;
+      hold = false;
+    }
+    maxMult = Math.max(maxMult, pump.mult);
+    ok(Number.isFinite(pump.y) && Number.isFinite(pump.speed), 'surf state finite');
+  }
+  ok(pops >= 3, `pumping triggers pops (${pops})`);
+  ok(pump.z > idle.z * 1.5, `pumping outruns coasting (${pump.z.toFixed(0)} vs ${idle.z.toFixed(0)})`);
+  ok(pump.score > idle.score * 1.5, 'pumping scores higher');
+  ok(pump.pocketTime > 1, 'pocket time accrues');
+  ok(maxMult > 1, 'multiplier grows');
+
+  // Hold charges, release pops upward.
+  const popState = makeSurf(waves, 20261215);
+  popState.speed = 16;
+  let sawPop = false;
+  for (let i = 0; i < 45; i++) {
+    const ev = stepSurf(popState, true, waves, SURF_FIXED_DT);
+    if (ev.pop !== undefined) sawPop = true;
+  }
+  ok(popState.charge > 0.3 && !popState.airborne, 'holding builds charge');
+  const relEv = stepSurf(popState, false, waves, SURF_FIXED_DT);
+  ok(relEv.pop !== undefined && relEv.pop > 0.3, 'releasing pops off the face');
+  let sawAir = false;
+  for (let i = 0; i < 30; i++) {
+    stepSurf(popState, false, waves, SURF_FIXED_DT);
+    if (popState.airborne) sawAir = true;
+  }
+  ok(sawAir, 'pop lifts the boat into the air');
+  void sawPop;
+
+  // Low buoy collects on the surface; high ring needs height.
+  const lowScope = makeSurf(waves, 20261215);
+  lowScope.wallZ = -1000;
+  const firstLow = lowScope.marks.find((m) => m.kind === 'low')!;
+  lowScope.z = firstLow.z - 1;
+  lowScope.y = sampleWave(waves, 0, lowScope.z, lowScope.t, lowScope.ampScale).y + 0.45;
+  lowScope.airborne = false;
+  const lowEv = stepSurf(lowScope, false, waves, SURF_FIXED_DT);
+  ok(lowEv.buoy === 'low' && firstLow.collected, 'low buoy collected on the surface');
+
+  const highScope = makeSurf(waves, 20261215);
+  highScope.wallZ = -1000;
+  const firstHigh = highScope.marks.find((m) => m.kind === 'high')!;
+  highScope.z = firstHigh.z - 1;
+  highScope.y = 1.0;
+  highScope.airborne = true;
+  highScope.vy = 0;
+  const lowPass = stepSurf(highScope, false, waves, SURF_FIXED_DT);
+  ok(lowPass.buoy === undefined && !firstHigh.collected, 'high ring missed from low height');
+  highScope.y = 4.0;
+  highScope.airborne = true;
+  highScope.vy = 0;
+  const highPass = stepSurf(highScope, false, waves, SURF_FIXED_DT);
+  ok(highPass.buoy === 'high' && firstHigh.collected, 'high ring collected when airborne high');
+
+  // Hard landing wipes out.
+  const crash = makeSurf(waves, 20261215);
+  crash.wallZ = -1000;
+  crash.airborne = true;
+  crash.y = 12;
+  crash.vy = -16;
+  crash.speed = 16;
+  crash.pitch = 0;
+  let crashed = false;
+  for (let i = 0; i < 120 && !crashed; i++) {
+    const ev = stepSurf(crash, false, waves, SURF_FIXED_DT);
+    if (ev.landed && !ev.landed.clean) crashed = true;
+  }
+  ok(crashed && crash.dead && crash.deadReason === 'wipeout', 'hard landing wipes out');
+
+  // Determinism: same seed + same inputs => same state.
+  const a = makeSurf(waves, 777);
+  const b = makeSurf(waves, 777);
+  for (let i = 0; i < 120; i++) {
+    const h = i % 40 < 18;
+    stepSurf(a, h, waves, SURF_FIXED_DT);
+    stepSurf(b, h, waves, SURF_FIXED_DT);
+  }
+  approx(a.z, b.z, 1e-9, 'surf deterministic z');
+  approx(a.score, b.score, 1e-9, 'surf deterministic score');
+  approx(a.y, b.y, 1e-9, 'surf deterministic y');
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

@@ -8,6 +8,71 @@ import { createSky, type SkyHandle } from './sky.ts';
 
 export type GateVisual = 'pending' | 'passed' | 'missed';
 
+export interface SurfViewMark {
+  x: number;
+  y: number;
+  z: number;
+  kind: 'low' | 'high';
+}
+
+export interface SurfViewData {
+  wallZ: number;
+  tuck: number;
+  marks: SurfViewMark[];
+}
+
+const closeoutVert = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const closeoutFrag = /* glsl */ `
+uniform float uTime;
+varying vec2 vUv;
+
+float hash(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
+}
+float fbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.55;
+  for (int i = 0; i < 4; i++) {
+    v += noise(p) * a;
+    p = p * 2.03 + vec2(13.1, 7.7);
+    a *= 0.5;
+  }
+  return v;
+}
+
+void main() {
+  float n = fbm(vec2(vUv.x * 7.0 + uTime * 0.25, vUv.y * 3.2 - uTime * 0.9));
+  float foam = smoothstep(0.26, 0.72, n + vUv.y * 0.38);
+  vec3 dark = vec3(0.012, 0.03, 0.04);
+  vec3 white = vec3(0.66, 0.77, 0.82);
+  vec3 col = mix(dark, white, foam);
+  float topFade = smoothstep(1.0, 0.82, vUv.y);
+  float alpha = mix(0.62, 0.98, smoothstep(0.0, 0.65, vUv.y)) * (0.75 + 0.25 * foam) * topFade;
+  gl_FragColor = vec4(col, alpha);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
 const PALETTE_CALM = {
   top: new THREE.Color(0x14212e),
   horizon: new THREE.Color(0x42586c),
@@ -207,6 +272,11 @@ export class GameView {
   };
   private gateTorus: THREE.TorusGeometry;
 
+  private closeout: THREE.Mesh;
+  private closeoutUniforms: { uTime: { value: number } };
+  private lowBuoys: THREE.Mesh[] = [];
+  private highRings: THREE.Mesh[] = [];
+
   private camPos = new THREE.Vector3();
   private camTarget = new THREE.Vector3();
   private shake = 0;
@@ -292,6 +362,37 @@ export class GameView {
       side: THREE.DoubleSide,
       depthWrite: false,
     });
+
+    this.closeoutUniforms = { uTime: { value: 0 } };
+    this.closeout = new THREE.Mesh(
+      new THREE.PlaneGeometry(320, 34, 1, 1),
+      new THREE.ShaderMaterial({
+        uniforms: this.closeoutUniforms,
+        vertexShader: closeoutVert,
+        fragmentShader: closeoutFrag,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    this.closeout.visible = false;
+    this.closeout.frustumCulled = false;
+    this.scene.add(this.closeout);
+
+    const lowGeo = new THREE.SphereGeometry(0.85, 12, 10);
+    const lowMat = new THREE.MeshBasicMaterial({ color: 0x6fe3f2 });
+    const ringGeo = new THREE.TorusGeometry(2.6, 0.22, 8, 28);
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xffb05c });
+    for (let i = 0; i < 8; i++) {
+      const low = new THREE.Mesh(lowGeo, lowMat);
+      low.visible = false;
+      this.scene.add(low);
+      this.lowBuoys.push(low);
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.visible = false;
+      this.scene.add(ring);
+      this.highRings.push(ring);
+    }
 
     // Rain.
     const rainCount = 1600;
@@ -426,6 +527,17 @@ export class GameView {
     this.shake = 0;
   }
 
+  resetCameraSurf(x: number, y: number, z: number): void {
+    this.camPos.set(x, y + 4.6, z + 11.5);
+    this.camTarget.set(x, y + 1.2, z - 3);
+    this.shake = 0;
+  }
+
+  snapshot(): HTMLCanvasElement {
+    this.renderer.render(this.scene, this.camera);
+    return this.renderer.domElement;
+  }
+
   addShake(amount: number): void {
     this.shake = Math.min(1.4, this.shake + amount);
   }
@@ -455,44 +567,56 @@ export class GameView {
     ampScale: number,
     flash: number,
     nextGateIndex: number,
+    surf?: SurfViewData,
   ): void {
     const fx = Math.sin(boat.yaw);
     const fz = Math.cos(boat.yaw);
 
-    // Camera chase.
+    // Camera: surf mode watches the boat from ahead so the closeout wall behind it stays in frame.
     const speed = Math.abs(boat.speed);
-    const follow = 11.8 + Math.min(speed * 0.09, 3);
     const kPos = 1 - Math.exp(-6.5 * dt);
     const kTgt = 1 - Math.exp(-8.5 * dt);
-    this.camPos.x += (boat.x - fx * follow - this.camPos.x) * kPos;
-    this.camPos.y += (boat.y + 4.8 - this.camPos.y) * kPos;
-    this.camPos.z += (boat.z - fz * follow - this.camPos.z) * kPos;
-    this.camTarget.x += (boat.x + fx * 9 - this.camTarget.x) * kTgt;
-    this.camTarget.y += (boat.y + 1.1 - this.camTarget.y) * kTgt;
-    this.camTarget.z += (boat.z + fz * 9 - this.camTarget.z) * kTgt;
+    if (surf) {
+      this.camPos.x += (boat.x - this.camPos.x) * kPos;
+      this.camPos.y += (boat.y + 4.6 - this.camPos.y) * kPos;
+      this.camPos.z += (boat.z + 11.5 - this.camPos.z) * kPos;
+      this.camTarget.x += (boat.x - this.camTarget.x) * kTgt;
+      this.camTarget.y += (boat.y + 1.2 - this.camTarget.y) * kTgt;
+      this.camTarget.z += (boat.z - 3 - this.camTarget.z) * kTgt;
+    } else {
+      const follow = 11.8 + Math.min(speed * 0.09, 3);
+      this.camPos.x += (boat.x - fx * follow - this.camPos.x) * kPos;
+      this.camPos.y += (boat.y + 4.8 - this.camPos.y) * kPos;
+      this.camPos.z += (boat.z - fz * follow - this.camPos.z) * kPos;
+      this.camTarget.x += (boat.x + fx * 9 - this.camTarget.x) * kTgt;
+      this.camTarget.y += (boat.y + 1.1 - this.camTarget.y) * kTgt;
+      this.camTarget.z += (boat.z + fz * 9 - this.camTarget.z) * kTgt;
+    }
 
     const extreme = boat.surgeTimer > 0;
     this.shake = Math.max(0, this.shake - dt * 2.4);
     const sh = this.shake * this.shake;
-    const boostJit = extreme ? 0.075 : boat.boosting ? 0.05 : 0;
+    const jit = surf ? 0.015 + surf.tuck * 0.02 : extreme ? 0.075 : boat.boosting ? 0.05 : 0;
     this.camera.position.set(
-      this.camPos.x + (Math.random() - 0.5) * (sh * 0.8 + boostJit),
-      this.camPos.y + (Math.random() - 0.5) * (sh * 0.6 + boostJit),
-      this.camPos.z + (Math.random() - 0.5) * (sh * 0.8 + boostJit),
+      this.camPos.x + (Math.random() - 0.5) * (sh * 0.8 + jit),
+      this.camPos.y + (Math.random() - 0.5) * (sh * 0.6 + jit),
+      this.camPos.z + (Math.random() - 0.5) * (sh * 0.8 + jit),
     );
-    this.camera.fov +=
-      (62 +
-        (extreme ? 21 : boat.boosting ? 14 : 0) +
-        Math.min(speed * 0.16, 4) -
-        this.camera.fov) *
-      kPos;
+    const fovTarget = surf
+      ? 58 + Math.min(speed * 0.45, 11) + (surf.tuck > 0.5 ? 2 : 0)
+      : 62 + (extreme ? 21 : boat.boosting ? 14 : 0) + Math.min(speed * 0.16, 4);
+    this.camera.fov += (fovTarget - this.camera.fov) * kPos;
     this.camera.updateProjectionMatrix();
     this.camera.lookAt(
       this.camTarget.x + (Math.random() - 0.5) * sh * 0.3,
       this.camTarget.y + (Math.random() - 0.5) * sh * 0.2,
       this.camTarget.z + (Math.random() - 0.5) * sh * 0.3,
     );
-    this.camera.rotateZ(-boat.steer * 0.04 * Math.min(speed / 18, 1) - boat.roll * 0.12);
+    this.camera.rotateZ(
+      surf
+        ? -(surf.tuck - 0.5) * 0.05 - boat.roll * 0.12
+        : -boat.steer * 0.04 * Math.min(speed / 18, 1) - boat.roll * 0.12,
+    );
 
     // Storm palette + lighting.
     mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_STORM.top, storm);
@@ -550,16 +674,49 @@ export class GameView {
     this.beanconMat.color.setRGB(beaconPulse, 0.68 * beaconPulse, 0.34 * beaconPulse);
 
     // Gates: highlight the next one, pulse it gently. Crest gates glow amber.
-    for (let i = 0; i < this.gates.length; i++) {
-      const g = this.gates[i];
-      const isNext = i === nextGateIndex;
-      if (isNext) {
-        g.mesh.material = g.gate.kind === 'crest' ? this.gateMats.nextCrest : this.gateMats.next;
-        const s = 1 + 0.045 * Math.sin(time * 4.5);
-        g.mesh.scale.set(s, s, s);
-      } else {
-        g.mesh.scale.set(1, 1, 1);
+    if (!surf) {
+      for (let i = 0; i < this.gates.length; i++) {
+        const g = this.gates[i];
+        const isNext = i === nextGateIndex;
+        if (isNext) {
+          g.mesh.material = g.gate.kind === 'crest' ? this.gateMats.nextCrest : this.gateMats.next;
+          const s = 1 + 0.045 * Math.sin(time * 4.5);
+          g.mesh.scale.set(s, s, s);
+        } else {
+          g.mesh.scale.set(1, 1, 1);
+        }
       }
+    }
+
+    // Surf mode: closeout wall + buoy / ring markers.
+    if (surf) {
+      this.closeout.visible = true;
+      this.closeout.position.set(boat.x, 13.5, surf.wallZ);
+      this.closeoutUniforms.uTime.value = time;
+      for (const b of this.lowBuoys) b.visible = false;
+      for (const r of this.highRings) r.visible = false;
+      let li = 0;
+      let hi = 0;
+      for (const m of surf.marks) {
+        if (m.kind === 'low' && li < this.lowBuoys.length) {
+          const b = this.lowBuoys[li++];
+          b.visible = true;
+          b.position.set(m.x, m.y + Math.sin(time * 3 + m.z) * 0.15, m.z);
+          const bp = 1 + 0.08 * Math.sin(time * 4 + m.z);
+          b.scale.set(bp, bp, bp);
+        } else if (m.kind === 'high' && hi < this.highRings.length) {
+          const r = this.highRings[hi++];
+          r.visible = true;
+          r.position.set(m.x, m.y, m.z);
+          r.rotation.z = time * 1.2;
+          const rs = 1 + 0.05 * Math.sin(time * 4.5 + m.z);
+          r.scale.set(rs, rs, rs);
+        }
+      }
+    } else {
+      this.closeout.visible = false;
+      for (const b of this.lowBuoys) b.visible = false;
+      for (const r of this.highRings) r.visible = false;
     }
 
     // Wake foam and rooster tail while moving on water.

@@ -1,58 +1,51 @@
-# GALETIDE — Storm Race
+# GALETIDE — One Wave
 
-A 60–90 second storm boat-racing game on a procedural Gerstner ocean. No assets, no backend, no accounts — one static Three.js bundle, free on Cloudflare Pages.
+One button, one storm swell. Hold to tuck into the wave, release to pop off the crest, stay ahead of the closeout wall. No assets, no backend, no accounts — a static Three.js site, free on Cloudflare Pages.
 
 **Live:** https://galetide.pages.dev
 
-## Play
+## Play — One Wave (default)
 
-- **W / ↑** — throttle · **S / ↓** — brake
-- **A / D** or **← / →** — steer
-- **Shift** — boost (drains the boost bar; clean air refills it)
-- **Space** — extreme boost (needs a full SURGE meter)
-- **R** — restart run · **Enter** — start / race again
+- **Hold Space / mouse / touch** — tuck into the face: builds speed and pocket multiplier, stores pop charge
+- **Release** — pop off the surf: use charge to launch over white water and through high rings
+- **R** — instant restart · **Space / Enter** — start / ride again
 
-Ride the swell, launch off crests, and thread all 12 gates before the storm peaks.
+How it works:
 
-- **Rock hazards**: dark sea stacks with blinking amber beacons and foam rings sit on the racing line and beside turns. Hitting one at hull height is a **ROCK STRIKE** wipeout; jump above its top to clear it. Passing close without hitting earns a **CLOSE CALL** bonus and combo.
-- **Amber crest gates** (3 per course) only count if you fly through the hoop high above the water; white rings are standard, small white rings are narrow.
-- **Perfect launch**: tap boost within a beat of leaving a crest for a speed/height pop and surge charge.
-- **Carve**: steering with the downhill wave slope keeps speed; steering against it bleeds speed. Braking scrubs speed hard.
-- Landing on the **downhill face** of a wave gives a **PERFECT LANDING** bonus; landing uphill costs speed.
-- **Combo** multiplier (up to x3.0) grows with airtime, perfect landings, tight gate lines and crest gates; it decays if you coast and resets on a missed gate or wipeout.
-- **SURGE**: charges from air, tight lines, gates and time. At 100% press **Space** for 2.6 s of extreme boost (top speed, FOV punch, cyan thruster glow).
-- A **rival ghost** always races beside you (your best, a friend's shared ghost, or a par run) with live split deltas at every gate.
-- Three scripted storm beats: **SQUALL LINE**, **ROGUE SET**, **TEMPEST**.
-- Your best run is saved locally; **Copy Ghost Link** shares a seed + compressed ghost in the URL fragment so friends can race you.
+- Every day has its own **daily swell** (`?seed=YYYY-MM-DD`); the same seed always reproduces the same ocean.
+- **Tuck on the downslope** to accelerate and charge; tucking uphill bogs you down and bleeds speed.
+- **Pocket** rides build a multiplier up to **x5.0** — it decays while you are in the air or coasting.
+- **Buoys** (cyan, on the water) and **high rings** (amber, in the air) add score and push the closeout wall back. High rings only collect if you pop high enough.
+- The **closeout wall** behind you keeps accelerating. When the gap hits zero you are swallowed; a hard landing is a wipeout. Either way, results come with **Save Postcard** (PNG) and **Copy Link** (`?seed=...#s=score`).
+- Best score is saved locally per swell.
+
+### Legacy mode
+
+The earlier 12-gate **Storm Race** is still available at [`race.html`](https://galetide.pages.dev/race.html) or by opening `?mode=race`. It has 12 gates (standard / narrow / amber crest gates), rock hazards with beacons, boost, extreme SURGE, combo, rival ghost and split deltas — see git history through commit `6d005d9` for its controls.
 
 ## Develop
 
 ```bash
 npm install
 npm run dev       # local dev server
-npm run check     # assert-based sim self-check (waves, boat, course, ghost)
-npm run build     # tsc --noEmit && vite build → dist/
+npm run check     # assert-based sim self-check (waves, boat, course, ghost, surf)
+npm run build     # tsc --noEmit && vite build → dist/ (index.html + race.html)
 ```
 
 ## Deploy (Cloudflare Pages, free tier)
 
-First time:
-
 ```bash
 npm run build
-npx wrangler@4 pages project create galetide --force
 npx wrangler@4 pages deploy dist --project-name galetide --branch main
 ```
-
-The subdomain `galetide.pages.dev` was unclaimed at project creation; if Cloudflare appends a suffix, the assigned URL is printed by the deploy command.
 
 ## Stack
 
 - Vite + TypeScript (strict) + three.js 0.187, classic `WebGLRenderer` + WebGL2 GLSL
-- 6-wave Gerstner sum shared between vertex shader and CPU physics sampler
-- Fixed 60 Hz arcade boat sim (4 hull probes + spring-damper buoyancy, planing, air, wipeout)
-- Procedural sky/storm, rain, splash particles, lightning, WebAudio (no files)
-- Quantized transform-sample ghosts (10 Hz, int16, deflate-raw) in `localStorage` and URL `#g=`
+- 6-wave Gerstner sum shared between vertex shader and CPU physics sampler; `makeOneWaveSet` adds a dominant swell rolling in from ahead for One Wave
+- Fixed 60 Hz sim: `src/sim/surf.ts` (One Wave tuck/pop/pocket/closeout) and `src/sim/boat.ts`/`course.ts`/`hazards.ts`/`par.ts` (legacy Storm Race)
+- Procedural sky/storm, closeout wall shader, rain, splash/wake particles, lightning, WebAudio (no files)
+- Quantized transform-sample ghosts (10 Hz, int16, deflate-raw) in `localStorage` and URL `#g=` (legacy race)
 
 ## License
 

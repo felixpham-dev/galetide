@@ -54,6 +54,33 @@ export function makeWaveSet(seed: number): WaveSet {
   return set;
 }
 
+// One long dominant swell rolling in from ahead (-z) with short cross chop on top.
+const SURF_WL = [52, 34, 23, 16, 11, 7];
+const SURF_AMP = [1.85, 0.74, 0.43, 0.26, 0.16, 0.09];
+
+export function makeOneWaveSet(seed: number): WaveSet {
+  const rnd = mulberry32(seed ^ 0x6d2b79f5);
+  const set: WaveSet = {
+    dx: new Float32Array(WAVE_COUNT),
+    dz: new Float32Array(WAVE_COUNT),
+    amp: new Float32Array(WAVE_COUNT),
+    wl: new Float32Array(WAVE_COUNT),
+    q: new Float32Array(WAVE_COUNT),
+    phase: new Float32Array(WAVE_COUNT),
+  };
+  for (let i = 0; i < WAVE_COUNT; i++) {
+    // Dominant swell rolls in from ahead (-z) so the boat meets a crest every couple of seconds.
+    const angle = Math.PI + (i === 0 ? (rnd() - 0.5) * 0.24 : (rnd() - 0.5) * 1.3);
+    set.dx[i] = Math.sin(angle);
+    set.dz[i] = Math.cos(angle);
+    set.amp[i] = SURF_AMP[i] * (0.95 + rnd() * 0.1);
+    set.wl[i] = SURF_WL[i] * (0.94 + rnd() * 0.12);
+    set.q[i] = i === 0 ? 1.0 + rnd() * 0.15 : 0.85 + rnd() * 0.28;
+    set.phase[i] = rnd() * Math.PI * 2;
+  }
+  return set;
+}
+
 export function makeWaveSetFromSeedString(seed: string): WaveSet {
   let h = 2166136261;
   for (let i = 0; i < seed.length; i++) {
