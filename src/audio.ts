@@ -11,6 +11,7 @@ export class GameAudio {
   private engineFilter: BiquadFilterNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private time = 0;
+  private stressTimer = 2;
 
   get ready(): boolean {
     return this.ctx !== null;
@@ -30,7 +31,14 @@ export class GameAudio {
 
     const master = ctx.createGain();
     master.gain.value = 0.55;
-    master.connect(ctx.destination);
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -14;
+    comp.knee.value = 12;
+    comp.ratio.value = 6;
+    comp.attack.value = 0.003;
+    comp.release.value = 0.25;
+    master.connect(comp);
+    comp.connect(ctx.destination);
     this.master = master;
 
     // Shared 3 s noise buffer (white + brown-ish blend).
@@ -197,6 +205,18 @@ export class GameAudio {
     gainPeak: number,
     q = 1,
   ): void {
+    if (!this.ctx) return;
+    this.noiseAt(this.ctx.currentTime, duration, filterType, freq, gainPeak, q);
+  }
+
+  private noiseAt(
+    t: number,
+    duration: number,
+    filterType: BiquadFilterType,
+    freq: number,
+    gainPeak: number,
+    q = 1,
+  ): void {
     const ctx = this.ctx;
     const buf = this.noiseBuffer;
     const master = this.master;
@@ -208,7 +228,6 @@ export class GameAudio {
     filter.frequency.value = freq;
     filter.Q.value = q;
     const gain = ctx.createGain();
-    const t = ctx.currentTime;
     gain.gain.setValueAtTime(gainPeak, t);
     gain.gain.exponentialRampToValueAtTime(0.0008, t + duration);
     src.connect(filter);
@@ -217,9 +236,50 @@ export class GameAudio {
     src.start(t, Math.random() * 2, duration + 0.05);
   }
 
-  splash(impact: number): void {
+  private toneAt(
+    t: number,
+    type: OscillatorType,
+    freqStart: number,
+    freqEnd: number,
+    duration: number,
+    gainPeak: number,
+    filterFreq = 0,
+  ): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freqStart, t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t + duration);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(gainPeak, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+    if (filterFreq > 0) {
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = filterFreq;
+      osc.connect(filter);
+      filter.connect(gain);
+    } else {
+      osc.connect(gain);
+    }
+    gain.connect(master);
+    osc.start(t);
+    osc.stop(t + duration + 0.05);
+  }
+
+  splash(impact: number, dist = 0): void {
     const power = Math.min(1, impact / 10);
-    this.burst(0.35 + power * 0.25, 'bandpass', 800 + power * 500, 0.16 + power * 0.25, 0.9);
+    const atten = 1 / (1 + dist * 0.02);
+    this.burst(0.35 + power * 0.25, 'bandpass', 800 + power * 500, (0.16 + power * 0.25) * atten, 0.9);
+    if (impact >= 8 && this.ctx && atten > 0.4) {
+      const t = this.ctx.currentTime;
+      for (let i = 0; i < 3; i++) {
+        const blip = t + 0.06 + i * 0.05 + Math.random() * 0.03;
+        this.toneAt(blip, 'sine', 300 + Math.random() * 300, 450 + Math.random() * 300, 0.07, 0.035 * atten);
+      }
+    }
   }
 
   wipeout(): void {
@@ -262,28 +322,142 @@ export class GameAudio {
     }
   }
 
-  cannon(power = 1): void {
+  /** Four-gun broadside staggered over ~200ms, attenuated by distance. */
+  cannon(power = 1, dist = 0): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const atten = 1 / (1 + dist * 0.02);
+    const base = ctx.currentTime;
+    for (let i = 0; i < 4; i++) {
+      if (i > 0 && atten < 0.35) break;
+      const t = base + i * 0.055 + Math.random() * 0.022;
+      const g = power * atten * (1 - i * 0.12);
+      // Low thump.
+      this.toneAt(t, 'sine', 115 + i * 4, 40, 0.4, 0.22 * g);
+      // Crack.
+      this.noiseAt(t, 0.11, 'bandpass', 280 + 900 * atten, 0.16 * g, 0.8);
+      // Lingering smoke hiss.
+      this.noiseAt(t + 0.02, 0.55, 'highpass', 2500, 0.045 * g, 0.6);
+    }
+  }
+
+  hitWood(power = 1, dist = 0): void {
+    const atten = 1 / (1 + dist * 0.02);
+    const g = power * atten;
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.noiseAt(t, 0.22, 'bandpass', 420, 0.3 * g, 1.6);
+    this.noiseAt(t + 0.02, 0.12, 'highpass', 1800, 0.14 * g, 0.7);
+    this.toneAt(t, 'sine', 90, 55, 0.16, 0.15 * g);
+  }
+
+  /** Low-hull creaking groans. Call every frame with current hull (0-100). */
+  hullStress(hull: number, dt: number): void {
+    if (hull > 40 || hull <= 0) {
+      this.stressTimer = Math.min(this.stressTimer, 1.2);
+      return;
+    }
+    this.stressTimer -= dt;
+    if (this.stressTimer > 0) return;
+    this.stressTimer = 2.0 + Math.random() * 2.5;
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master) return;
     const t = ctx.currentTime;
-    this.burst(0.55, 'lowpass', 260, 0.34 * power, 0.8);
     const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    const f = 70 + Math.random() * 40;
+    osc.frequency.setValueAtTime(f, t);
+    osc.frequency.linearRampToValueAtTime(f * 0.82, t + 0.55);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 300;
+    filter.Q.value = 6;
     const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(110, t);
-    osc.frequency.exponentialRampToValueAtTime(42, t + 0.35);
-    gain.gain.setValueAtTime(0.3 * power, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
-    osc.connect(gain);
+    const peak = (0.05 + ((40 - hull) / 40) * 0.06) * (0.7 + Math.random() * 0.3);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(peak, t + 0.12);
+    gain.gain.exponentialRampToValueAtTime(0.0005, t + 0.7);
+    osc.connect(filter);
+    filter.connect(gain);
     gain.connect(master);
     osc.start(t);
-    osc.stop(t + 0.5);
+    osc.stop(t + 0.75);
   }
 
-  hitWood(): void {
-    this.burst(0.22, 'bandpass', 480, 0.3, 1.4);
-    this.burst(0.12, 'highpass', 1800, 0.14, 0.7);
+  sinking(duration = 2.2): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const t = ctx.currentTime;
+    // Water rush sweeping down in pitch.
+    const src = ctx.createBufferSource();
+    if (this.noiseBuffer) src.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(600, t);
+    filter.frequency.exponentialRampToValueAtTime(150, t + duration);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.32, t + duration * 0.35);
+    gain.gain.exponentialRampToValueAtTime(0.0008, t + duration);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    src.start(t, Math.random() * 2, duration + 0.1);
+    this.toneAt(t, 'sine', 62, 30, duration, 0.22);
+    for (let i = 0; i < 6; i++) {
+      const bt = t + 0.15 + Math.random() * duration * 0.8;
+      this.toneAt(bt, 'sine', 200 + Math.random() * 300, 320 + Math.random() * 300, 0.09, 0.05);
+    }
+  }
+
+  stinger(win: boolean): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const t = ctx.currentTime;
+    if (win) {
+      const notes = [220, 277.18, 329.63, 440];
+      for (const [i, f] of notes.entries()) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.value = f;
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 1800;
+        const gain = ctx.createGain();
+        const start = t + i * 0.04;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(0.09, start + 0.35);
+        gain.gain.exponentialRampToValueAtTime(0.0008, start + 1.5);
+        osc.connect(filter);
+        filter.connect(gain);
+        gain.connect(master);
+        osc.start(start);
+        osc.stop(start + 1.6);
+      }
+    } else {
+      for (const f of [110, 104]) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.value = f;
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(300, t);
+        filter.frequency.exponentialRampToValueAtTime(80, t + 1.4);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.linearRampToValueAtTime(0.12, t + 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.0008, t + 1.5);
+        osc.connect(filter);
+        filter.connect(gain);
+        gain.connect(master);
+        osc.start(t);
+        osc.stop(t + 1.55);
+      }
+    }
   }
 
   thunder(delay = 0.25): void {

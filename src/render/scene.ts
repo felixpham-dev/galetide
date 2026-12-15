@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import { sampleWave, type WaveSet } from '../sim/waves.ts';
-import { ARENA_RADIUS, type DuelState, type ShipState } from '../sim/duel.ts';
+import { ARENA_RADIUS, bearingTo, type DuelState, type ShipState } from '../sim/duel.ts';
+import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
+import { FxSystem } from './fx.ts';
+import { PostFX } from './postfx.ts';
 import type { BoatState } from '../sim/boat.ts';
 import type { GhostSample } from '../sim/ghost.ts';
 import type { Course, Gate } from '../sim/course.ts';
@@ -89,6 +92,92 @@ const PALETTE_STORM = {
   deep: new THREE.Color(0x010407),
   shallow: new THREE.Color(0x06141b),
 };
+
+const PALETTE_DUEL = {
+  top: new THREE.Color(0x050b12),
+  horizon: new THREE.Color(0x2a4052),
+  fog: new THREE.Color(0x263b4b),
+  deep: new THREE.Color(0x02070c),
+  shallow: new THREE.Color(0x0b3036),
+};
+
+const DUEL_MOON_DIR = new THREE.Vector3(-0.28, 0.32, 0.9).normalize();
+const DUEL_AMBIENT = new THREE.Color(0x3a4a58);
+const DUEL_KEY_COLOR = new THREE.Color(0xb4cde2);
+const DUEL_RIM_COLOR = new THREE.Color(0x74a6d0);
+const DUEL_FLASH_COLOR = new THREE.Color(0xdceaff);
+
+const stormWallVert = /* glsl */ `
+varying vec3 vWorld;
+void main() {
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorld = wp.xyz;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+const stormWallFrag = /* glsl */ `
+uniform float uTime;
+uniform float uAlert;
+uniform float uFlash;
+uniform vec3 uFogColor;
+varying vec3 vWorld;
+
+float hash(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
+}
+float fbm3(vec2 p) {
+  float v = 0.0;
+  float a = 0.55;
+  for (int i = 0; i < 3; i++) {
+    v += noise(p) * a;
+    p = p * 2.07 + vec2(11.3, 7.1);
+    a *= 0.5;
+  }
+  return v;
+}
+
+void main() {
+  float ang = atan(vWorld.z, vWorld.x);
+  float h = vWorld.y;
+  // World-anchored noise wrapped around the ring via azimuth + height.
+  float n = fbm3(vec2(ang * 14.0 + vWorld.x * 0.004, h * 0.045 - uTime * 0.45));
+  float n2 = fbm3(vec2(ang * 31.0 - uTime * 0.1, h * 0.09 - uTime * 0.8));
+  float base = smoothstep(10.0, 0.0, h);
+  float crest = smoothstep(0.36, 0.74, n + (h - 62.0) * 0.0045) * smoothstep(0.0, 22.0, h);
+  float torn = smoothstep(0.38, 0.7, n2 + 0.18);
+  float topFade = 1.0 - smoothstep(80.0, 108.0, h + n * 18.0);
+  vec3 body = vec3(0.016, 0.042, 0.058);
+  vec3 foam = vec3(0.56, 0.68, 0.74) * (0.55 + 0.55 * base + 0.35 * crest);
+  float foamMix = clamp(base * 0.9 + crest * torn * 0.85, 0.0, 1.0);
+  vec3 col = mix(body, foam, foamMix);
+  float alpha = (0.34 + 0.46 * base + 0.36 * crest * torn) * topFade;
+  alpha *= 0.7 + 0.3 * smoothstep(0.2, 0.8, n);
+  // Alert pulse along the base when a ship nears the wall.
+  float pulse = 0.5 + 0.5 * sin(uTime * 6.0 - ang * 10.0);
+  alpha *= 1.0 + 0.35 * uAlert * (0.4 + 0.6 * base);
+  col += vec3(0.35, 0.78, 0.9) * uAlert * (base * 0.55 + pulse * 0.18);
+  col += vec3(0.65, 0.78, 1.0) * uFlash * (0.25 + crest * 0.6);
+  float dist = length(cameraPosition - vWorld);
+  float fog = 1.0 - exp(-dist * 0.0026);
+  col = mix(col, uFogColor, fog * 0.82);
+  gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.9));
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
 
 const tmpColorA = new THREE.Color();
 const tmpColorB = new THREE.Color();
@@ -226,95 +315,6 @@ function createBoatMesh(ghost = false): BoatMesh {
   return { group, boostGlow };
 }
 
-// Greybox tall ship: box hull with raised stern, three masts and flat sails. Replaced by the
-// procedural lofted hull in the art pass (post day-5 gate).
-function createDuelShipMesh(isPlayer: boolean): THREE.Group {
-  const group = new THREE.Group();
-  group.rotation.order = 'YXZ';
-
-  const hullMat = new THREE.MeshStandardMaterial({
-    color: isPlayer ? 0x1d4d5c : 0x5c2222,
-    roughness: 0.78,
-    metalness: 0.08,
-  });
-  const trimMat = new THREE.MeshStandardMaterial({
-    color: isPlayer ? 0x2f6b7a : 0x7a3030,
-    roughness: 0.55,
-    metalness: 0.2,
-  });
-  const mastMat = new THREE.MeshStandardMaterial({ color: 0x2a2119, roughness: 0.85 });
-  const sailMat = new THREE.MeshStandardMaterial({
-    color: isPlayer ? 0xc4d8de : 0xc9b8a4,
-    roughness: 0.92,
-    side: THREE.DoubleSide,
-  });
-  const darkMat = new THREE.MeshBasicMaterial({ color: isPlayer ? 0x0b1c22 : 0x220c0c });
-
-  const hull = new THREE.Mesh(new THREE.BoxGeometry(8, 3.6, 30), hullMat);
-  hull.position.y = 0.8;
-  group.add(hull);
-
-  const bow = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.6, 7), hullMat);
-  bow.position.set(0, 0.55, 18);
-  group.add(bow);
-
-  const sternCastle = new THREE.Mesh(new THREE.BoxGeometry(7.2, 2.8, 8), trimMat);
-  sternCastle.position.set(0, 3.8, -10);
-  group.add(sternCastle);
-
-  const forecastle = new THREE.Mesh(new THREE.BoxGeometry(5.4, 1.5, 4.5), trimMat);
-  forecastle.position.set(0, 3.2, 11.5);
-  group.add(forecastle);
-
-  // Gunport stripe so broadsides read at a glance.
-  for (const side of [1, -1]) {
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.7, 22), darkMat);
-    stripe.position.set(side * 4.05, 1.4, 0);
-    group.add(stripe);
-  }
-
-  const masts: [number, number, number, number][] = [
-    [-8, 19, 11, 6.5],
-    [1, 22.5, 12, 7.5],
-    [9, 18, 9.5, 5.5],
-  ];
-  for (const [mz, height, sailW, sailH] of masts) {
-    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.34, height, 6), mastMat);
-    mast.position.set(0, 2.5 + height / 2, mz);
-    group.add(mast);
-
-    const yard = new THREE.Mesh(new THREE.BoxGeometry(sailW + 1.2, 0.28, 0.28), mastMat);
-    const topY = 2.5 + height * 0.78;
-    yard.position.set(0, topY, mz);
-    group.add(yard);
-
-    const sail = new THREE.Mesh(new THREE.PlaneGeometry(sailW, sailH), sailMat);
-    sail.position.set(0, topY - sailH / 2 - 0.35, mz + 0.25);
-    group.add(sail);
-
-    const flag = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.4, 1.3),
-      new THREE.MeshBasicMaterial({ color: isPlayer ? 0x6fe3f2 : 0xff6a4a, side: THREE.DoubleSide }),
-    );
-    flag.position.set(0, 2.5 + height + 0.4, mz - 1.25);
-    group.add(flag);
-  }
-
-  const bowsprit = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.22, 10, 6), mastMat);
-  bowsprit.rotation.x = Math.PI / 2;
-  bowsprit.position.set(0, 3.6, 22);
-  group.add(bowsprit);
-
-  const sternLight = new THREE.Mesh(
-    new THREE.SphereGeometry(0.28, 8, 6),
-    new THREE.MeshBasicMaterial({ color: 0xffe0a0 }),
-  );
-  sternLight.position.set(0, 5.4, -13.8);
-  group.add(sternLight);
-
-  return group;
-}
-
 interface GateMesh {
   mesh: THREE.Mesh;
   gate: Gate;
@@ -368,11 +368,41 @@ export class GameView {
   private highRings: THREE.Mesh[] = [];
 
   private waves: WaveSet;
-  private duelShips: { player: THREE.Group; enemy: THREE.Group } | null = null;
+  private duelShips: { player: TallShipVisual; enemy: TallShipVisual } | null = null;
   private shellPool: THREE.Mesh[] = [];
   private wakeAccumDuel = [0, 0];
+  private sprayAccumDuel = [0, 0];
+  private smokeAccumDuel = [0, 0];
+  private fireAccumDuel = [0, 0];
+  private sinkFxDone = [false, false];
   private tmpVec = new THREE.Vector3();
   private tmpVec2 = new THREE.Vector3();
+  private fx: FxSystem | null = null;
+  private postfx: PostFX | null = null;
+  private rimLight!: THREE.DirectionalLight;
+  private flashLight!: THREE.DirectionalLight;
+  private pointLights: THREE.PointLight[] = [];
+  private muzzleLightT = [0, 0];
+  private stormWallUniforms: { uTime: { value: number }; uAlert: { value: number }; uFlash: { value: number }; uFogColor: { value: THREE.Color } } | null = null;
+  private rainLines: THREE.LineSegments | null = null;
+  private rainLinePositions: Float32Array | null = null;
+  private rainDrops: Float32Array | null = null;
+  private bolt: THREE.LineSegments | null = null;
+  private boltMat: THREE.LineBasicMaterial | null = null;
+  private boltTimer = 0;
+  private duelCamSide = 1;
+  private duelEnv: ShipEnv = {
+    time: 0,
+    flash: 0,
+    keyDir: new THREE.Vector3(0.35, 0.55, -0.65).normalize(),
+    keyColor: new THREE.Color(0xb4cde2),
+    rimDir: DUEL_MOON_DIR.clone(),
+    rimColor: new THREE.Color(0x74a6d0),
+    ambient: new THREE.Color(0x3a4a58),
+    fogColor: new THREE.Color(0x263b4b),
+    fogDensity: 0.0018,
+    flashColor: new THREE.Color(0xdceaff),
+  };
 
   private camPos = new THREE.Vector3();
   private camTarget = new THREE.Vector3();
@@ -386,7 +416,7 @@ export class GameView {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
@@ -568,6 +598,9 @@ export class GameView {
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(window.innerWidth, window.innerHeight);
+    if (this.postfx) {
+      this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
+    }
   }
 
   setCourse(course: Course): void {
@@ -843,22 +876,45 @@ export class GameView {
     flash: number,
     cx: number,
     cz: number,
+    mode: 'legacy' | 'duel' = 'legacy',
   ): void {
-    mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_STORM.top, storm);
-    mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_STORM.horizon, storm);
-    mixColor(tmpColorC, PALETTE_CALM.fog, PALETTE_STORM.fog, storm);
+    const duel = mode === 'duel';
+    if (duel) {
+      mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_DUEL.top, storm);
+      mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_DUEL.horizon, storm);
+      mixColor(tmpColorC, PALETTE_CALM.fog, PALETTE_DUEL.fog, storm);
+      mixColor(this.ocean.uniforms.uDeep.value, PALETTE_CALM.deep, PALETTE_DUEL.deep, storm);
+      mixColor(this.ocean.uniforms.uShallow.value, PALETTE_CALM.shallow, PALETTE_DUEL.shallow, storm);
+      this.fog.near = 26;
+      this.fog.far = 330;
+      this.renderer.toneMappingExposure = 1.04 + 0.16 * storm;
+    } else {
+      mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_STORM.top, storm);
+      mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_STORM.horizon, storm);
+      mixColor(tmpColorC, PALETTE_CALM.fog, PALETTE_STORM.fog, storm);
+      mixColor(this.ocean.uniforms.uDeep.value, PALETTE_CALM.deep, PALETTE_STORM.deep, storm);
+      mixColor(this.ocean.uniforms.uShallow.value, PALETTE_CALM.shallow, PALETTE_STORM.shallow, storm);
+      this.fog.near = 120;
+      this.fog.far = 1500;
+      this.renderer.toneMappingExposure = 1.08;
+    }
     this.fog.color.copy(tmpColorC);
-    mixColor(this.ocean.uniforms.uDeep.value, PALETTE_CALM.deep, PALETTE_STORM.deep, storm);
-    mixColor(this.ocean.uniforms.uShallow.value, PALETTE_CALM.shallow, PALETTE_STORM.shallow, storm);
     this.ocean.uniforms.uSkyTop.value.copy(tmpColorA);
     this.ocean.uniforms.uSkyHorizon.value.copy(tmpColorB);
     this.ocean.uniforms.uFogColor.value.copy(tmpColorC);
     this.ocean.uniforms.uSunDir.value.copy(this.sunDir);
-    this.ocean.uniforms.uSunColor.value.set(0xa9c4d8);
+    this.ocean.uniforms.uSunColor.value.setHex(duel ? 0xb8d2ea : 0xa9c4d8);
     this.ocean.uniforms.uTime.value = time;
     this.ocean.uniforms.uStorm.value = ampScale;
     this.ocean.uniforms.uCenter.value.set(cx, cz);
     this.ocean.uniforms.uFlash.value = flash;
+    if (duel) {
+      this.ocean.uniforms.uFlashDir.value.copy(DUEL_MOON_DIR);
+      this.ocean.uniforms.uSSSColor.value.setHex(0x1b6f73);
+      this.ocean.uniforms.uFoamColor.value.setHex(0xb4c4c8);
+    } else {
+      this.ocean.uniforms.uFlashDir.value.copy(this.sunDir);
+    }
 
     this.sky.uniforms.uTop.value.copy(tmpColorA);
     this.sky.uniforms.uHorizon.value.copy(tmpColorB);
@@ -866,98 +922,223 @@ export class GameView {
     this.sky.uniforms.uTime.value = time;
     this.sky.uniforms.uStorm.value = storm;
     this.sky.uniforms.uFlash.value = flash;
+    this.sky.uniforms.uFlashColor.value.setHex(0xdceaff);
+    this.sky.uniforms.uMoonDir.value.copy(DUEL_MOON_DIR);
+    this.sky.uniforms.uMoonColor.value.setHex(0xbfd9ff);
+    this.sky.uniforms.uMoonStrength.value = duel ? 0.35 + 0.72 * storm : 0;
     this.sky.mesh.position.copy(this.camera.position);
 
-    this.hemi.intensity = 0.62 - 0.26 * storm + flash * 1.5;
-    this.sun.intensity = 0.72 - 0.38 * storm + flash * 0.9;
+    if (duel) {
+      this.hemi.color.setHex(0x8aa8c2);
+      this.hemi.groundColor.setHex(0x12222c);
+      this.hemi.intensity = 1.05 - 0.2 * storm + 0.6 * flash;
+      this.sun.color.copy(DUEL_KEY_COLOR);
+      this.sun.intensity = (2.6 - 0.5 * storm) * (1 - 0.35 * flash);
+      if (this.rimLight) {
+        this.rimLight.color.copy(DUEL_RIM_COLOR);
+        this.rimLight.intensity = 0.5 + 1.2 * storm + 1.5 * flash;
+        this.rimLight.position.copy(DUEL_MOON_DIR).multiplyScalar(100);
+      }
+      if (this.flashLight) {
+        this.flashLight.color.copy(DUEL_FLASH_COLOR);
+        this.flashLight.intensity = 4.5 * flash;
+      }
+    } else {
+      this.hemi.color.setHex(0x8aa6bd);
+      this.hemi.groundColor.setHex(0x0a141c);
+      this.hemi.intensity = 0.62 - 0.26 * storm + flash * 1.5;
+      this.sun.color.setHex(0x9fb8cc);
+      this.sun.intensity = 0.72 - 0.38 * storm + flash * 0.9;
+      if (this.rimLight) this.rimLight.intensity = 0;
+      if (this.flashLight) this.flashLight.intensity = 0;
+    }
 
-    // Rain around the camera.
-    const rainMat = this.rain.material as THREE.PointsMaterial;
-    rainMat.opacity = 0.08 + storm * 0.5;
-    if (storm > 0.03) {
-      const fall = (20 + storm * 16) * dt;
-      const camX = this.camera.position.x;
-      const camY = this.camera.position.y;
-      const camZ = this.camera.position.z;
-      for (let i = 0; i < this.rainPositions.length; i += 3) {
-        this.rainPositions[i + 1] -= fall;
-        this.rainPositions[i] += 2.2 * dt;
-        this.rainPositions[i + 2] -= 1.1 * dt;
-        if (
-          this.rainPositions[i + 1] < camY - 10 ||
-          Math.abs(this.rainPositions[i] - camX) > 45 ||
-          Math.abs(this.rainPositions[i + 2] - camZ) > 45
-        ) {
-          this.rainPositions[i] = camX + (Math.random() - 0.5) * 70;
-          this.rainPositions[i + 1] = camY + 8 + Math.random() * 14;
-          this.rainPositions[i + 2] = camZ + (Math.random() - 0.5) * 70;
+    // Rain: line streaks for duel, legacy point sprites otherwise.
+    if (duel) {
+      this.rain.visible = false;
+      const rl = this.rainLines;
+      const drops = this.rainDrops;
+      const linePos = this.rainLinePositions;
+      if (rl && drops && linePos) {
+        const rlMat = rl.material as THREE.LineBasicMaterial;
+        rlMat.opacity = 0.14 + storm * 0.2 + flash * 0.35;
+        rlMat.color.setRGB(0.62 + flash * 0.35, 0.74 + flash * 0.3, 0.82 + flash * 0.25);
+        const fall = 30 + storm * 8;
+        const windX = 5.5;
+        const windZ = -4.0;
+        const camX = this.camera.position.x;
+        const camY = this.camera.position.y;
+        const camZ = this.camera.position.z;
+        const tail = 0.05;
+        for (let i = 0; i < drops.length; i += 3) {
+          drops[i] += windX * dt;
+          drops[i + 1] -= fall * dt;
+          drops[i + 2] += windZ * dt;
+          if (
+            drops[i + 1] < camY - 12 ||
+            Math.abs(drops[i] - camX) > 52 ||
+            Math.abs(drops[i + 2] - camZ) > 52
+          ) {
+            drops[i] = camX + (Math.random() - 0.5) * 90;
+            drops[i + 1] = camY + 8 + Math.random() * 28;
+            drops[i + 2] = camZ + (Math.random() - 0.5) * 90;
+          }
+          const o = (i / 3) * 6;
+          linePos[o] = drops[i];
+          linePos[o + 1] = drops[i + 1];
+          linePos[o + 2] = drops[i + 2];
+          linePos[o + 3] = drops[i] - windX * tail;
+          linePos[o + 4] = drops[i + 1] + fall * tail;
+          linePos[o + 5] = drops[i + 2] - windZ * tail;
         }
+        const attr = rl.geometry.getAttribute('position') as THREE.BufferAttribute;
+        attr.needsUpdate = true;
       }
-      (this.rain.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
-    }
+    } else {
+      this.rain.visible = true;
+      const rainMat = this.rain.material as THREE.PointsMaterial;
+      rainMat.opacity = 0.08 + storm * 0.5;
+      if (storm > 0.03) {
+        const fall = (20 + storm * 16) * dt;
+        const camX = this.camera.position.x;
+        const camY = this.camera.position.y;
+        const camZ = this.camera.position.z;
+        for (let i = 0; i < this.rainPositions.length; i += 3) {
+          this.rainPositions[i + 1] -= fall;
+          this.rainPositions[i] += 2.2 * dt;
+          this.rainPositions[i + 2] -= 1.1 * dt;
+          if (
+            this.rainPositions[i + 1] < camY - 10 ||
+            Math.abs(this.rainPositions[i] - camX) > 45 ||
+            Math.abs(this.rainPositions[i + 2] - camZ) > 45
+          ) {
+            this.rainPositions[i] = camX + (Math.random() - 0.5) * 70;
+            this.rainPositions[i + 1] = camY + 8 + Math.random() * 14;
+            this.rainPositions[i + 2] = camZ + (Math.random() - 0.5) * 70;
+          }
+        }
+        (this.rain.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      }
 
-    // Splash particles.
-    for (let i = 0; i < this.splashLife.length; i++) {
-      if (this.splashLife[i] <= 0) continue;
-      this.splashLife[i] -= dt;
-      const o = i * 3;
-      if (this.splashLife[i] <= 0) {
-        this.splashPositions[o + 1] = -999;
-        continue;
+      // Legacy splash particle pool.
+      for (let i = 0; i < this.splashLife.length; i++) {
+        if (this.splashLife[i] <= 0) continue;
+        this.splashLife[i] -= dt;
+        const o = i * 3;
+        if (this.splashLife[i] <= 0) {
+          this.splashPositions[o + 1] = -999;
+          continue;
+        }
+        this.splashVel[o + 1] -= 14 * dt;
+        this.splashPositions[o] += this.splashVel[o] * dt;
+        this.splashPositions[o + 1] += this.splashVel[o + 1] * dt;
+        this.splashPositions[o + 2] += this.splashVel[o + 2] * dt;
       }
-      this.splashVel[o + 1] -= 14 * dt;
-      this.splashPositions[o] += this.splashVel[o] * dt;
-      this.splashPositions[o + 1] += this.splashVel[o + 1] * dt;
-      this.splashPositions[o + 2] += this.splashVel[o + 2] * dt;
+      (this.splash.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
     }
-    (this.splash.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
   }
 
-  enableDuel(): void {
+  enableDuel(opts: { postfx?: boolean; low?: boolean } = {}): void {
     this.boat.group.visible = false;
     this.ghost.group.visible = false;
     this.closeout.visible = false;
     for (const b of this.lowBuoys) b.visible = false;
     for (const r of this.highRings) r.visible = false;
+    for (const g of this.gates) g.mesh.visible = false;
+    for (const r of this.rocks) r.visible = false;
+    this.rain.visible = false;
     if (this.duelShips) return;
 
-    const player = createDuelShipMesh(true);
-    const enemy = createDuelShipMesh(false);
-    this.scene.add(player);
-    this.scene.add(enemy);
+    // Duel-only lights (kept out of legacy modes so their shading stays untouched).
+    this.rimLight = new THREE.DirectionalLight(0x74a6d0, 0);
+    this.rimLight.position.copy(DUEL_MOON_DIR).multiplyScalar(100);
+    this.scene.add(this.rimLight);
+    this.flashLight = new THREE.DirectionalLight(0xdceaff, 0);
+    this.flashLight.position.set(40, 120, 60);
+    this.scene.add(this.flashLight);
+    for (let i = 0; i < 4; i++) {
+      const light = new THREE.PointLight(i < 2 ? 0xffd08a : 0xff8a3c, 0, i < 2 ? 46 : 30, 2);
+      light.position.set(0, 10, -50);
+      this.scene.add(light);
+      this.pointLights.push(light);
+    }
+
+    this.fx = new FxSystem(this.scene, { low: !!opts.low });
+    this.fx.setWind(this.waves.dx[0] * 2.6, this.waves.dz[0] * 2.6);
+
+    const player = createTallShip('player');
+    const enemy = createTallShip('enemy');
+    this.scene.add(player.group);
+    this.scene.add(enemy.group);
     this.duelShips = { player, enemy };
 
-    const arena = new THREE.Group();
-    const wall = new THREE.Mesh(
-      new THREE.CylinderGeometry(ARENA_RADIUS, ARENA_RADIUS, 44, 96, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0x4f94a6,
-        transparent: true,
-        opacity: 0.07,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      }),
-    );
-    wall.position.y = 14;
-    arena.add(wall);
-    const ringGeo = new THREE.RingGeometry(ARENA_RADIUS - 4, ARENA_RADIUS, 128);
-    ringGeo.rotateX(-Math.PI / 2);
-    const ring = new THREE.Mesh(
-      ringGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0x6fe3f2,
-        transparent: true,
-        opacity: 0.32,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      }),
-    );
-    ring.position.y = 1.4;
-    arena.add(ring);
-    this.scene.add(arena);
+    if (opts.postfx !== false) {
+      this.postfx = new PostFX(this.renderer, this.scene, this.camera);
+      this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
+    }
 
-    const shellGeo = new THREE.SphereGeometry(0.42, 6, 5);
-    const shellMat = new THREE.MeshBasicMaterial({ color: 0xffd27a });
+    // Towering storm wall around the arena.
+    this.stormWallUniforms = {
+      uTime: { value: 0 },
+      uAlert: { value: 0 },
+      uFlash: { value: 0 },
+      uFogColor: { value: new THREE.Color(0x263b4b) },
+    };
+    const wallGeo = new THREE.CylinderGeometry(ARENA_RADIUS, ARENA_RADIUS, 112, 128, 1, true);
+    const wallMat = new THREE.ShaderMaterial({
+      uniforms: this.stormWallUniforms,
+      vertexShader: stormWallVert,
+      fragmentShader: stormWallFrag,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.BackSide,
+      fog: false,
+    });
+    const wall = new THREE.Mesh(wallGeo, wallMat);
+    wall.position.y = 52;
+    wall.frustumCulled = false;
+    this.scene.add(wall);
+
+    // Camera-following rain streaks.
+    const rainCount = 1100;
+    this.rainDrops = new Float32Array(rainCount * 3);
+    this.rainLinePositions = new Float32Array(rainCount * 6);
+    for (let i = 0; i < rainCount; i++) {
+      const o = i * 3;
+      this.rainDrops[o] = (Math.random() - 0.5) * 90;
+      this.rainDrops[o + 1] = (Math.random() - 0.5) * 40;
+      this.rainDrops[o + 2] = -55 + (Math.random() - 0.5) * 90;
+    }
+    const rainLineGeo = new THREE.BufferGeometry();
+    rainLineGeo.setAttribute('position', new THREE.BufferAttribute(this.rainLinePositions, 3));
+    const rainLineMat = new THREE.LineBasicMaterial({
+      color: 0x9fbdd2,
+      transparent: true,
+      opacity: 0.3,
+      depthWrite: false,
+    });
+    this.rainLines = new THREE.LineSegments(rainLineGeo, rainLineMat);
+    this.rainLines.frustumCulled = false;
+    this.scene.add(this.rainLines);
+
+    // Lightning bolt strands.
+    const boltGeo = new THREE.BufferGeometry();
+    boltGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6 * 14 * 3), 3));
+    this.boltMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color(3.2, 4.0, 5.6),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.bolt = new THREE.LineSegments(boltGeo, this.boltMat);
+    this.bolt.frustumCulled = false;
+    this.bolt.visible = false;
+    this.scene.add(this.bolt);
+
+    // Shells: bright tracer capsules aligned to velocity.
+    const shellGeo = new THREE.CylinderGeometry(0.1, 0.16, 2.4, 6);
+    const shellMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.0, 2.0, 1.0) });
     for (let i = 0; i < 48; i++) {
       const shell = new THREE.Mesh(shellGeo, shellMat);
       shell.visible = false;
@@ -967,13 +1148,98 @@ export class GameView {
     }
   }
 
+  /** Called when the storm is about to flash so the bolt geometry appears in the sky. */
+  triggerLightning(): void {
+    if (!this.bolt || !this.boltMat) return;
+    this.boltTimer = 0.24;
+    const dir = this.tmpVec.subVectors(this.camTarget, this.camPos);
+    dir.y = 0;
+    if (dir.lengthSq() < 1) dir.set(0, 0, 1);
+    dir.normalize();
+    const yaw = Math.atan2(dir.x, dir.z) + (Math.random() - 0.5) * 1.1;
+    const fx = Math.sin(yaw);
+    const fz = Math.cos(yaw);
+    const rx = Math.cos(yaw);
+    const rz = -Math.sin(yaw);
+    const dist = 620;
+    const baseX = this.camPos.x + fx * dist;
+    const baseZ = this.camPos.z + fz * dist;
+    const pos: number[] = [];
+    for (let s = -1; s <= 1; s++) {
+      let px = baseX + rx * s * 1.5;
+      let py = 46;
+      let pz = baseZ + rz * s * 1.5;
+      for (let i = 0; i < 14; i++) {
+        const t = (i + 1) / 14;
+        const y = 46 + t * 440;
+        const off = (Math.random() - 0.5) * (s === 0 ? 74 : 108) + s * 2.4;
+        const nx = baseX + rx * off + fx * (Math.random() - 0.5) * 22;
+        const nz = baseZ + rz * off + fz * (Math.random() - 0.5) * 22;
+        pos.push(px, py, pz, nx, y, nz);
+        px = nx;
+        py = y;
+        pz = nz;
+      }
+    }
+    this.bolt.geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    this.bolt.visible = true;
+    this.boltMat.opacity = 1;
+    if (this.flashLight) {
+      this.flashLight.position.set(fx * 140 + rx * (Math.random() - 0.5) * 120, 160, fz * 140 + rz * (Math.random() - 0.5) * 120);
+    }
+  }
+
+  resetDuelFx(): void {
+    this.fx?.reset();
+    this.wakeAccumDuel = [0, 0];
+    this.sprayAccumDuel = [0, 0];
+    this.smokeAccumDuel = [0, 0];
+    this.fireAccumDuel = [0, 0];
+    this.sinkFxDone = [false, false];
+    this.muzzleLightT = [0, 0];
+    this.boltTimer = 0;
+    this.fovKick = 0;
+    if (this.bolt) this.bolt.visible = false;
+  }
+
+  broadsideFx(ship: ShipState, side: 1 | -1): void {
+    if (!this.fx) return;
+    this.fx.broadside(ship.x, ship.y, ship.z, ship.yaw, side, ship.side);
+    this.muzzleLightT[ship.side === 'player' ? 0 : 1] = 0.1;
+  }
+
+  woodHitFx(ship: ShipState, x: number, y: number, z: number): void {
+    if (!this.fx) return;
+    let nx = x - ship.x;
+    let nz = z - ship.z;
+    const len = Math.hypot(nx, nz);
+    if (len < 0.01) {
+      nx = Math.cos(ship.yaw);
+      nz = -Math.sin(ship.yaw);
+    } else {
+      nx /= len;
+      nz /= len;
+    }
+    this.fx.woodHit(x, y, z, nx, nz);
+    if (ship.side === 'player') this.fovKick = 1;
+  }
+
+  splashFx(x: number, y: number, z: number, scale = 1): void {
+    this.fx?.waterSplash(x, y, z, scale);
+  }
+
+  private fovKick = 0;
+
   resetCameraDuel(duel: DuelState): void {
     const p = duel.player;
     const fx = Math.sin(p.yaw);
     const fz = Math.cos(p.yaw);
-    this.camPos.set(p.x - fx * 68, p.y + 21, p.z - fz * 68);
-    this.camTarget.set(p.x + fx * 20, p.y + 4, p.z + fz * 20);
+    this.camPos.set(p.x - fx * 63, p.y + 23, p.z - fz * 63);
+    this.camTarget.set(p.x + fx * 18, p.y + 4, p.z + fz * 18);
     this.shake = 0;
+    const ang = bearingTo(p, duel.enemy.x, duel.enemy.z);
+    this.duelCamSide = ang >= 0 ? 1 : -1;
+    this.resetDuelFx();
   }
 
   projectPoint(x: number, y: number, z: number): { x: number; y: number; visible: boolean; infront: boolean } {
@@ -993,109 +1259,254 @@ export class GameView {
     const fx = Math.sin(p.yaw);
     const fz = Math.cos(p.yaw);
 
-    const kPos = 1 - Math.exp(-4.5 * dt);
-    const kTgt = 1 - Math.exp(-7 * dt);
-    this.camPos.x += (p.x - fx * 68 - this.camPos.x) * kPos;
-    this.camPos.y += (p.y + 21 - this.camPos.y) * kPos;
-    this.camPos.z += (p.z - fz * 68 - this.camPos.z) * kPos;
-    const minCamY = sampleWave(this.waves, this.camPos.x, this.camPos.z, time, ampScale).y + 3;
-    if (this.camPos.y < minCamY) this.camPos.y = minCamY;
+    // Bearing-adaptive chase framing: swing toward the enemy quarter when abeam.
+    const ang = bearingTo(p, e.x, e.z);
+    if (ang > 0.35) this.duelCamSide = 1;
+    else if (ang < -0.35) this.duelCamSide = -1;
+    const w = Math.max(0, Math.min(1, (Math.abs(ang) - 0.8) / 0.75));
+    const ws = w * w * (3 - 2 * w);
+    const side = this.duelCamSide;
+    const lx = Math.cos(p.yaw) * side;
+    const lz = -Math.sin(p.yaw) * side;
+    const back = 63 - 3 * ws;
+    const height = 23 + 2 * ws;
+    const lateral = 8 * ws;
+    const kPos = 1 - Math.exp(-3.2 * dt);
+    const kTgt = 1 - Math.exp(-6.5 * dt);
+    this.camPos.x += (p.x - fx * back + lx * lateral - this.camPos.x) * kPos;
+    this.camPos.y += (p.y + height - this.camPos.y) * kPos;
+    this.camPos.z += (p.z - fz * back + lz * lateral - this.camPos.z) * kPos;
+    const minCamY = sampleWave(this.waves, this.camPos.x, this.camPos.z, time, ampScale).y + 4.5;
+    if (this.camPos.y < minCamY) this.camPos.y += (minCamY - this.camPos.y) * Math.min(1, 8 * dt);
 
-    const aheadX = p.x + fx * 20;
+    const aheadX = p.x + fx * 18;
     const aheadY = p.y + 4;
-    const aheadZ = p.z + fz * 20;
-    const targetX = aheadX + (e.x - aheadX) * 0.3;
-    const targetY = aheadY + (e.y + 4 - aheadY) * 0.3;
-    const targetZ = aheadZ + (e.z - aheadZ) * 0.3;
+    const aheadZ = p.z + fz * 18;
+    let blend = 0.36 + 0.12 * ws;
+    if (duel.outcome === 'win') blend = Math.min(0.55, blend + 0.1);
+    const targetX = aheadX + (e.x - aheadX) * blend;
+    const targetY = aheadY + (e.y + 4.5 - aheadY) * blend;
+    const targetZ = aheadZ + (e.z - aheadZ) * blend;
     this.camTarget.x += (targetX - this.camTarget.x) * kTgt;
     this.camTarget.y += (targetY - this.camTarget.y) * kTgt;
     this.camTarget.z += (targetZ - this.camTarget.z) * kTgt;
 
-    this.shake = Math.max(0, this.shake - dt * 2.4);
+    this.shake = Math.max(0, this.shake - dt * 2.8);
+    this.fovKick = Math.max(0, this.fovKick - dt * 5);
     const sh = this.shake * this.shake;
-    this.camera.position.set(
-      this.camPos.x + (Math.random() - 0.5) * sh * 0.8,
-      this.camPos.y + (Math.random() - 0.5) * sh * 0.6,
-      this.camPos.z + (Math.random() - 0.5) * sh * 0.8,
-    );
-    this.camera.fov += (58 - this.camera.fov) * kPos;
+    const jx = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.7 : 0;
+    const jy = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.5 : 0;
+    const jz = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.7 : 0;
+    this.camera.position.set(this.camPos.x + jx, this.camPos.y + jy, this.camPos.z + jz);
+    const fovTarget = 58 + 4 * ws + (duel.outcome ? 2 : 0) + this.fovKick * 1.4;
+    this.camera.fov += (fovTarget - this.camera.fov) * kPos;
     this.camera.updateProjectionMatrix();
     this.camera.lookAt(
-      this.camTarget.x + (Math.random() - 0.5) * sh * 0.3,
-      this.camTarget.y + (Math.random() - 0.5) * sh * 0.2,
-      this.camTarget.z + (Math.random() - 0.5) * sh * 0.3,
+      this.camTarget.x + jx * 0.4,
+      this.camTarget.y + jy * 0.4,
+      this.camTarget.z + jz * 0.4,
     );
 
-    this.updateEnvironment(dt, time, storm, ampScale, flash, p.x, p.z);
+    this.updateEnvironment(dt, time, storm, ampScale, flash, p.x, p.z, 'duel');
 
-    const place = (group: THREE.Group, s: ShipState): void => {
-      const sink = s.sinkT;
-      group.position.set(s.x, s.y - sink * sink * 18, s.z);
-      group.rotation.y = s.yaw;
-      group.rotation.x = -s.pitch + sink * 0.3;
-      group.rotation.z = s.roll + sink * 1.1 * (s.side === 'player' ? 1 : -1);
-      group.visible = sink < 0.98;
-    };
+    // Ship visuals + env uniforms.
     if (this.duelShips) {
+      const env = this.duelEnv;
+      env.time = time;
+      env.flash = flash;
+      env.keyDir.copy(this.sunDir);
+      env.keyColor.copy(DUEL_KEY_COLOR);
+      env.rimDir.copy(DUEL_MOON_DIR);
+      env.rimColor.copy(DUEL_RIM_COLOR);
+      env.ambient.copy(DUEL_AMBIENT);
+      env.fogColor.copy(this.fog.color);
+      env.fogDensity = 0.0018;
+      env.flashColor.copy(DUEL_FLASH_COLOR);
+      const place = (vis: TallShipVisual, s: ShipState): void => {
+        const sink = s.sinkT;
+        const g = vis.group;
+        g.position.set(s.x, s.y - sink * sink * 24, s.z);
+        g.rotation.y = s.yaw;
+        g.rotation.x = -s.pitch + sink * 0.35;
+        g.rotation.z = s.roll + sink * 1.15 * (s.side === 'player' ? 1 : -1);
+        g.visible = sink < 0.99;
+        vis.update(env, s.dead ? 0 : s.speed, s.hull / 100);
+      };
       place(this.duelShips.player, p);
       place(this.duelShips.enemy, e);
     }
 
-    for (let i = 0; i < this.shellPool.length; i++) {
-      const mesh = this.shellPool[i];
-      const shl = duel.shells[i];
-      if (shl) {
-        mesh.visible = true;
-        mesh.position.set(shl.x, shl.y, shl.z);
-      } else {
-        mesh.visible = false;
-      }
+    // Storm wall alert + lightning bolt fade.
+    if (this.stormWallUniforms) {
+      const pr = Math.hypot(p.x, p.z);
+      this.stormWallUniforms.uTime.value = time;
+      this.stormWallUniforms.uAlert.value = Math.max(0, Math.min(1, (pr - (ARENA_RADIUS - 70)) / 60));
+      this.stormWallUniforms.uFlash.value = flash;
+      this.stormWallUniforms.uFogColor.value.copy(this.fog.color);
+    }
+    if (this.boltTimer > 0 && this.bolt && this.boltMat) {
+      this.boltTimer = Math.max(0, this.boltTimer - dt);
+      const age = 0.24 - this.boltTimer;
+      const pulse = Math.max(Math.exp(-16 * age), 0.55 * Math.exp(-Math.pow((age - 0.075) / 0.02, 2)));
+      this.boltMat.opacity = Math.max(0, Math.min(1, pulse));
+      this.bolt.visible = this.boltTimer > 0;
+    } else if (this.bolt) {
+      this.bolt.visible = false;
     }
 
-    // Simple stern wakes for both ships.
-    const ships = [p, e];
-    for (let si = 0; si < 2; si++) {
-      const s = ships[si];
-      if (s.dead || s.speed < 2) {
-        this.wakeAccumDuel[si] = 0;
-        continue;
+    // FX: damage smoke/fire, wakes, sinking debris.
+    if (this.fx) {
+      const fxs = this.fx;
+      const ships: [ShipState, number][] = [
+        [p, 0],
+        [e, 1],
+      ];
+      for (const [s, si] of ships) {
+        const sx = Math.sin(s.yaw);
+        const sz = Math.cos(s.yaw);
+        const wx = Math.cos(s.yaw);
+        const wz = -Math.sin(s.yaw);
+        if (s.dead) {
+          if (!this.sinkFxDone[si] && s.sinkT > 0.12) {
+            this.sinkFxDone[si] = true;
+            fxs.plankBurst(s.x, s.y + 1.0, s.z, 10);
+            fxs.waterSplash(s.x, s.y + 0.2, s.z, 1.4);
+            this.addShake(0.25);
+          }
+          if (s.sinkT < 0.88) {
+            this.wakeAccumDuel[si] += 16 * dt;
+            while (this.wakeAccumDuel[si] >= 1) {
+              this.wakeAccumDuel[si] -= 1;
+              const a = Math.random() * Math.PI * 2;
+              const r = 7 + Math.random() * 10;
+              fxs.foam(s.x + Math.cos(a) * r, s.y, s.z + Math.sin(a) * r, 1.5 + Math.random() * 0.8, 1.6 + Math.random(), 0.5);
+            }
+          }
+          continue;
+        }
+        const hull = s.hull;
+        if (hull < 60) {
+          const rate = hull < 25 ? 11 : hull < 45 ? 6 : 2.5;
+          this.smokeAccumDuel[si] += rate * dt;
+          while (this.smokeAccumDuel[si] >= 1) {
+            this.smokeAccumDuel[si] -= 1;
+            const fwd = -3 + Math.random() * 8;
+            fxs.smokePuff(
+              s.x + sx * fwd + (Math.random() - 0.5) * 3,
+              s.y + 4.2,
+              s.z + sz * fwd + (Math.random() - 0.5) * 3,
+              hull < 25 ? 0.16 : 0.25,
+              hull < 25 ? 1.25 : 0.95,
+            );
+          }
+        } else {
+          this.smokeAccumDuel[si] = 0;
+        }
+        if (hull < 38) {
+          this.fireAccumDuel[si] += 14 * dt;
+          while (this.fireAccumDuel[si] >= 1) {
+            this.fireAccumDuel[si] -= 1;
+            const fwd = -2 + Math.random() * 6;
+            fxs.flame(s.x + sx * fwd + (Math.random() - 0.5) * 2.2, s.y + 3.6 + Math.random() * 1.4, s.z + sz * fwd + (Math.random() - 0.5) * 2.2, 1.1);
+            if (Math.random() < 0.35) fxs.smokePuff(s.x + sx * fwd, s.y + 5.5, s.z + sz * fwd, 0.12, 1.3);
+          }
+        } else {
+          this.fireAccumDuel[si] = 0;
+        }
+        // Foam wake + bow spray.
+        if (s.speed > 1.5) {
+          this.wakeAccumDuel[si] += (3 + s.speed * 1.7) * dt;
+          while (this.wakeAccumDuel[si] >= 1) {
+            this.wakeAccumDuel[si] -= 1;
+            const lat = (Math.random() - 0.5) * 2 * (2.0 + s.speed * 0.12);
+            const sternFwd = -14 - Math.random() * 3;
+            fxs.foam(
+              s.x + sx * sternFwd + wx * lat,
+              s.y,
+              s.z + sz * sternFwd + wz * lat,
+              0.75 + s.speed * 0.13,
+              1.5 + Math.random() * 0.8,
+              0.34,
+              -sx * 0.4,
+              -sz * 0.4,
+            );
+          }
+        } else {
+          this.wakeAccumDuel[si] = 0;
+        }
+        if (s.speed > 4) {
+          this.sprayAccumDuel[si] += (s.speed / 11) * 2.4 * dt;
+          while (this.sprayAccumDuel[si] >= 1) {
+            this.sprayAccumDuel[si] -= 1;
+            const bowX = s.x + sx * 15.5;
+            const bowZ = s.z + sz * 15.5;
+            const bowY = sampleWave(this.waves, bowX, bowZ, time, ampScale).y + 0.4;
+            fxs.spray(bowX, bowY, bowZ, sx, sz, s.speed / 11);
+          }
+        } else {
+          this.sprayAccumDuel[si] = 0;
+        }
       }
-      this.wakeAccumDuel[si] += (8 + s.speed * 0.8) * dt;
-      const sxf = Math.sin(s.yaw);
-      const szf = Math.cos(s.yaw);
-      const rx = Math.cos(s.yaw);
-      const rz = -Math.sin(s.yaw);
-      while (this.wakeAccumDuel[si] >= 1) {
-        this.wakeAccumDuel[si] -= 1;
-        const i = this.wakeCursor;
-        this.wakeCursor = (this.wakeCursor + 1) % this.wakeLife.length;
-        const side = Math.random() < 0.5 ? -1 : 1;
-        const lateral = side * (2.5 + Math.random() * 2.5);
-        const o = i * 3;
-        this.wakePositions[o] = s.x - sxf * 15 + rx * lateral;
-        this.wakePositions[o + 1] = s.y - 0.2;
-        this.wakePositions[o + 2] = s.z - szf * 15 + rz * lateral;
-        this.wakeVel[o] = -sxf * (0.6 + Math.random()) + rx * side * 0.5;
-        this.wakeVel[o + 1] = 0.2 + Math.random() * 0.5;
-        this.wakeVel[o + 2] = -szf * (0.6 + Math.random()) + rz * side * 0.5;
-        this.wakeLife[i] = 0.9 + Math.random() * 0.9;
-      }
-    }
-    for (let i = 0; i < this.wakeLife.length; i++) {
-      if (this.wakeLife[i] <= 0) continue;
-      this.wakeLife[i] -= dt;
-      const o = i * 3;
-      if (this.wakeLife[i] <= 0) {
-        this.wakePositions[o + 1] = -999;
-        continue;
-      }
-      this.wakeVel[o + 1] -= 1.2 * dt;
-      this.wakePositions[o] += this.wakeVel[o] * dt;
-      this.wakePositions[o + 1] += this.wakeVel[o + 1] * dt;
-      this.wakePositions[o + 2] += this.wakeVel[o + 2] * dt;
-    }
-    (this.wake.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
 
-    this.renderer.render(this.scene, this.camera);
+      // Point light pool: 2 muzzle flashes + 2 deck fires.
+      for (let i = 0; i < 2; i++) {
+        const ship = i === 0 ? p : e;
+        const idx = ship.side === 'player' ? 0 : 1;
+        this.muzzleLightT[idx] = Math.max(0, this.muzzleLightT[idx] - dt);
+        const fl = this.pointLights[idx];
+        if (fl) {
+          const sx = Math.sin(ship.yaw);
+          const sz = Math.cos(ship.yaw);
+          const lx = Math.cos(ship.yaw) * this.duelCamSide;
+          const lz = -Math.sin(ship.yaw) * this.duelCamSide;
+          fl.position.set(ship.x + lx * 6 + sx * 2, ship.y + 2.0, ship.z + lz * 6 + sz * 2);
+          fl.intensity = 150 * (this.muzzleLightT[idx] / 0.1);
+        }
+      }
+      for (let i = 0; i < 2; i++) {
+        const ship = i === 0 ? p : e;
+        const fl = this.pointLights[2 + i];
+        if (!fl) continue;
+        if (!ship.dead && ship.hull < 38) {
+          const flicker = 0.75 + 0.25 * Math.sin(time * 17 + i * 2.3) * Math.sin(time * 7.1 + i);
+          fl.position.set(ship.x, ship.y + 4.5, ship.z);
+          fl.intensity = 22 * flicker;
+        } else {
+          fl.intensity = 0;
+        }
+      }
+
+      // Live shell tracers + trails.
+      const up = this.tmpVec2.set(0, 1, 0);
+      const dir = this.tmpVec.set(0, 0, 1);
+      for (let i = 0; i < this.shellPool.length; i++) {
+        const mesh = this.shellPool[i];
+        const shl = duel.shells[i];
+        if (shl) {
+          mesh.visible = true;
+          mesh.position.set(shl.x, shl.y, shl.z);
+          dir.set(shl.vx, shl.vy, shl.vz).normalize();
+          mesh.quaternion.setFromUnitVectors(up, dir);
+          if (Math.random() < 0.55) fxs.shellTrail(shl.x, shl.y, shl.z);
+        } else {
+          mesh.visible = false;
+        }
+      }
+
+      fxs.update(dt, time, (x, z) => sampleWave(this.waves, x, z, time, ampScale).y);
+    }
+
+    if (this.postfx) {
+      if (this.postfxEnabled) this.postfx.render();
+      else this.renderer.render(this.scene, this.camera);
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
+  private postfxEnabled = true;
+
+  setPostFX(on: boolean): void {
+    this.postfxEnabled = on;
   }
 }

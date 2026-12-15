@@ -19,9 +19,9 @@ How it works:
 - The **closeout wall** behind you keeps accelerating. When the gap hits zero you are swallowed; a hard landing is a wipeout. Either way, results come with **Save Postcard** (PNG) and **Copy Link** (`?seed=...#s=score`).
 - Best score is saved locally per swell.
 
-### Broadside Duel (greybox D1–D5)
+### Broadside Duel
 
-New mode at `/duel` (multi-page `duel.html`): 1v1 sailing duel against an AI ship in a storm arena. Greybox only — box tall ships, no art pass yet.
+Mode at `/duel` (multi-page `duel.html`): 1v1 sailing duel against an AI ship in a storm arena. Procedural tall ships with billowing sails, rigging, lanterns, storm VFX, cannon broadsides, damage smoke/fire and sinking.
 
 - **W / S** — throttle target 0–100% · **A / D** — rudder (left / right)
 - **Space / click** — fire the loaded broadside that bears (target 60–120° off the bow, 25–150 m)
@@ -52,9 +52,10 @@ npx wrangler@4 pages deploy dist --project-name galetide --branch main
 ## Stack
 
 - Vite + TypeScript (strict) + three.js 0.187, classic `WebGLRenderer` + WebGL2 GLSL
-- 6-wave Gerstner sum shared between vertex shader and CPU physics sampler; `makeOneWaveSet` adds a dominant swell rolling in from ahead for One Wave
-- Fixed 60 Hz sim: `src/sim/surf.ts` (One Wave tuck/pop/pocket/closeout) and `src/sim/boat.ts`/`course.ts`/`hazards.ts`/`par.ts` (legacy Storm Race)
-- Procedural sky/storm, closeout wall shader, rain, splash/wake particles, lightning, WebAudio (no files)
+- 6-wave Gerstner sum shared between vertex shader and CPU physics sampler; `makeOneWaveSet` adds a dominant swell rolling in from ahead for One Wave; `makeDuelWaveSet` uses longer swell for 35 m tall ships
+- Fixed 60 Hz sim: `src/sim/surf.ts` (One Wave), `src/sim/duel.ts` (Broadside Duel: kinematic sailing, broadside arc/lead/shells, damage/sink, AI FSM) and `src/sim/boat.ts`/`course.ts`/`hazards.ts`/`par.ts` (legacy Storm Race)
+- Procedural tall ships (`src/render/ship.ts`, `textures.ts`), pooled instanced-billboard FX (`src/render/fx.ts`), gameplay-neutral bloom (`src/render/postfx.ts`), sky/storm, ocean foam/SSS, storm wall, rain/lightning, WebAudio synth (no asset files)
+- `?low=1` on `/duel` forces the low-quality path (no bloom, reduced particles)
 - Quantized transform-sample ghosts (10 Hz, int16, deflate-raw) in `localStorage` and URL `#g=` (legacy race)
 
 ## License

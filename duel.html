@@ -2,13 +2,13 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#0a1219" />
     <meta
       name="description"
-      content="GALETIDE — Broadside Duel. Greybox pirate ship duel in a storm."
+      content="GALETIDE — Broadside Duel. A storm-ocean tall-ship duel in your browser."
     />
-    <title>GALETIDE — Broadside Duel (Greybox)</title>
+    <title>GALETIDE — Broadside Duel</title>
     <link
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a1219'/%3E%3Cpath d='M3 20c4-5 8-5 12 0s8 5 14 0v4c-6 5-10 5-14 0s-8-5-12 0z' fill='%236fe3f2'/%3E%3C/svg%3E"
@@ -16,19 +16,41 @@
   </head>
   <body>
     <canvas id="scene"></canvas>
+    <svg aria-hidden="true" class="svg-sprite">
+      <symbol id="i-ship" viewBox="0 0 24 24">
+        <path d="M3 15h18l-3 5H7l-4-5zm3-1V8l6-3v9h7l-1 1H6z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-cannon" viewBox="0 0 24 24">
+        <path d="M3 10h13l3-2v4l-3 2H3v-4zm0 5h8v3H3v-3zm13-1h2v3h-2v-3z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-compass" viewBox="0 0 24 24">
+        <path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4L12 2z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24">
+        <path d="M6 15l6-7 6 7-1.8 1.6L12 11.8l-4.2 4.8L6 15z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-sea" viewBox="0 0 24 24">
+        <path d="M2 14c2.5-2.6 5-2.6 7.5 0s5 2.6 7.5 0 4-2 5-1v2.5c-2 1.2-4 1.2-6 0s-4-1.2-6.5 0-5 1.2-7.5 0V14z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-wave" viewBox="0 0 24 24">
+        <path d="M2 15c2.5-3 5-3 7.5 0s5 3 7.5 0 4-2.5 5-1.5V17c-2 1.5-4 1.5-6 .2s-4-1.4-6.5 0-5 1.2-7.5-.2V15z" fill="currentColor" />
+      </symbol>
+    </svg>
+    <div id="hud-vignette"></div>
+    <div id="hit-vignette"></div>
 
     <div id="duel-hud" hidden>
       <div class="duel-hulls">
         <div class="hull-block">
           <div class="hull-head">
-            <span class="label">YOUR SHIP</span>
+            <span class="label"><svg class="icon" aria-hidden="true"><use href="#i-ship" /></svg>YOUR SHIP</span>
             <span id="hull-player-num" class="value">100</span>
           </div>
           <div class="hull-bar"><div id="hull-player" class="hull-fill"></div></div>
         </div>
         <div class="hull-block enemy">
           <div class="hull-head">
-            <span class="label">ENEMY</span>
+            <span class="label">ENEMY<svg class="icon" aria-hidden="true"><use href="#i-ship" /></svg></span>
             <span id="hull-enemy-num" class="value">100</span>
           </div>
           <div class="hull-bar"><div id="hull-enemy" class="hull-fill enemy"></div></div>
@@ -37,8 +59,8 @@
 
       <div class="duel-bottom">
         <div id="port-box" class="broadside">
-          <span class="label">PORT</span>
-          <div id="port-pips" class="pips"><span></span><span></span><span></span><span></span></div>
+          <span class="label"><svg class="icon" aria-hidden="true"><use href="#i-cannon" /></svg>PORT</span>
+          <div id="port-pips" class="pips" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
           <span id="port-state" class="side-state">READY</span>
         </div>
         <div class="ship-info">
@@ -50,18 +72,24 @@
           <div class="info-row">
             <span id="duel-speed" class="value">0 kn</span>
             <span id="duel-hdg" class="value">HDG 000°</span>
-            <span class="vane" title="Dominant sea direction"><span id="sea-vane">↑</span></span>
+            <span class="vane" title="Dominant sea direction">
+              <span id="sea-vane"><svg class="icon" aria-hidden="true"><use href="#i-compass" /></svg></span>
+            </span>
           </div>
         </div>
         <div id="star-box" class="broadside">
-          <span class="label">STARBOARD</span>
-          <div id="star-pips" class="pips"><span></span><span></span><span></span><span></span></div>
+          <span class="label">STARBOARD<svg class="icon" aria-hidden="true"><use href="#i-cannon" /></svg></span>
+          <div id="star-pips" class="pips" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
           <span id="star-state" class="side-state">READY</span>
         </div>
       </div>
 
-      <div id="enemy-arrow" hidden>▲</div>
-      <div id="duel-toast" class="toast"></div>
+      <div id="enemy-arrow" hidden><svg class="icon" aria-hidden="true"><use href="#i-chevron" /></svg></div>
+      <div id="enemy-marker" hidden>
+        <span class="marker-ring"></span>
+        <span id="enemy-marker-dist" class="marker-dist">80m</span>
+      </div>
+      <div id="duel-toast" class="toast" role="status" aria-live="polite"></div>
       <div class="duel-controls">
         W/S throttle · A/D steer · SPACE / click fire · R restart · ESC pause
       </div>
@@ -69,8 +97,9 @@
 
     <div id="countdown" class="duel-countdown" hidden>READY</div>
 
-    <div id="duel-pause" class="overlay" hidden>
+    <div id="duel-pause" class="overlay" hidden role="dialog" aria-modal="true" aria-label="Paused">
       <div class="panel">
+        <svg class="panel-icon" aria-hidden="true"><use href="#i-compass" /></svg>
         <p class="sub">PAUSED</p>
         <div class="actions">
           <button id="resume-btn" class="primary">RESUME</button>
@@ -78,8 +107,9 @@
       </div>
     </div>
 
-    <div id="duel-result" class="overlay" hidden>
+    <div id="duel-result" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="duel-result-title">
       <div class="panel">
+        <svg class="panel-icon" aria-hidden="true"><use href="#i-ship" /></svg>
         <p class="sub" id="duel-result-sub">VICTORY</p>
         <h2 id="duel-result-title">ENEMY SHIP SUNK</h2>
         <div class="stats">

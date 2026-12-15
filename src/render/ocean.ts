@@ -40,6 +40,9 @@ void main() {
     dv += vec3(-qak * d.x * d.y, yak * d.y, -qak * d.y * d.y);
   }
 
+  // Analytic Jacobian of the horizontal displacement; 1 - J peaks on compressed crests.
+  float jac = du.x * dv.z - du.z * dv.x;
+  vFoam = clamp(1.0 - jac, 0.0, 1.0);
   vNormal = normalize(cross(dv, du));
   vWorld = p;
   vDist = length(p - cameraPosition);
@@ -55,9 +58,14 @@ uniform vec3 uSkyHorizon;
 uniform vec3 uFogColor;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
+uniform vec3 uSSSColor;
+uniform vec3 uFoamColor;
+uniform vec3 uFlashDir;
+uniform vec2 uWind;
 uniform float uTime;
 uniform float uStorm;
 uniform float uFlash;
+uniform float uChop;
 
 varying vec3 vWorld;
 varying vec3 vNormal;
@@ -83,31 +91,53 @@ float noise(vec2 p) {
 
 void main() {
   vec3 n = normalize(vNormal);
+  float nearFade = exp(-vDist * 0.032);
   float n1 = noise(vWorld.xz * 0.16 + vec2(uTime * 0.05, 0.0));
   float n2 = noise(vWorld.xz * 0.42 + vec2(0.0, uTime * 0.09));
-  n = normalize(n + vec3((n1 - 0.5) * 0.42, 0.0, (n2 - 0.5) * 0.42));
+  float perturb = (0.28 + 0.16 * uStorm) * (0.35 + 0.65 * nearFade);
+  n = normalize(n + vec3((n1 - 0.5) * perturb, 0.0, (n2 - 0.5) * perturb));
 
   vec3 viewDir = normalize(cameraPosition - vWorld);
-  float fresnel = pow(1.0 - clamp(dot(n, viewDir), 0.0, 1.0), 4.0);
+  float ndv = clamp(dot(n, viewDir), 0.0, 1.0);
+  float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
 
   vec3 refl = reflect(-viewDir, n);
   vec3 skyCol = mix(uSkyHorizon, uSkyTop, clamp(refl.y * 1.15, 0.0, 1.0));
 
   vec3 baseCol = mix(uDeep, uShallow, clamp(n.y * 0.5 + 0.15, 0.0, 1.0));
-  vec3 col = mix(baseCol, skyCol, clamp(0.12 + fresnel * 0.88, 0.0, 1.0));
 
+  // Foam calibrated to the wave set's compression range (uChop ~ sum Q*k*A).
+  float normFoam = vFoam / max(uChop, 0.05);
+  float crest = smoothstep(0.32, 0.92, normFoam);
+  float patchN = noise(vWorld.xz * vec2(0.22, 0.09) + uWind * uTime * 0.05);
+  float streak = noise(vWorld.xz * vec2(1.05, 0.3) + uWind * uTime * 0.18);
+  float foam = smoothstep(0.34, 0.72, crest * (0.55 + 0.55 * streak) + patchN * 0.18 * uStorm);
+  foam *= 0.45 + 0.55 * uStorm;
+
+  // Backlit crest glow (fake subsurface) before foam takes over.
+  float back = pow(clamp(-dot(viewDir, uSunDir), 0.0, 1.0), 3.0);
+  float face = smoothstep(0.0, 0.55, 1.0 - n.y);
+  vec3 col = baseCol;
+  col += uSSSColor * back * face * (0.35 * crest + 0.65 * vFoam / max(uChop, 0.05)) * (0.8 + 1.2 * uFlash) * 0.55;
+
+  vec3 colMixed = mix(col, skyCol, clamp(fresnel, 0.0, 1.0));
+  col = colMixed;
+
+  // Storm-widened specular + lightning glint.
+  float gloss = mix(220.0, 72.0, uStorm);
   vec3 h = normalize(uSunDir + viewDir);
-  float spec = pow(max(dot(n, h), 0.0), 160.0);
+  float spec = pow(max(dot(n, h), 0.0), gloss) * (gloss + 2.0) * 0.04 * (1.0 - foam * 0.8);
   col += uSunColor * spec * (0.55 - 0.2 * uStorm);
+  vec3 hf = normalize(uFlashDir + viewDir);
+  col += vec3(0.65, 0.78, 1.0) * pow(max(dot(n, hf), 0.0), 96.0) * uFlash * 2.2;
 
-  // Foam: Jacobian folding from the vertex shader, broken up by drifting noise.
-  float streak = noise(vWorld.xz * vec2(0.55, 0.22) + vec2(uTime * 0.14, 0.0));
-  float foam = smoothstep(0.16, 0.48, vFoam * 0.9 + (streak - 0.5) * 0.28);
-  vec3 foamCol = vec3(0.62, 0.71, 0.76) * (0.5 + 0.5 * uStorm);
-  col = mix(col, foamCol, foam * 0.88);
+  // Foam lighting.
+  vec3 foamLit = uFoamColor * (0.45 + 0.55 * max(dot(n, uSunDir), 0.0)) * (0.72 + 0.45 * uStorm);
+  foamLit += vec3(0.65, 0.76, 0.9) * uFlash * 0.55;
+  col = mix(col, foamLit, foam * 0.9);
 
   // Rising spray haze under heavy weather.
-  float haze = smoothstep(18.0, 140.0, vDist) * uStorm * 0.16;
+  float haze = smoothstep(18.0, 140.0, vDist) * uStorm * 0.14;
   col = mix(col, uFogColor, haze);
 
   float fog = 1.0 - exp(-vDist * 0.0021);
@@ -136,7 +166,12 @@ export interface OceanHandle {
     uFogColor: { value: THREE.Color };
     uSunDir: { value: THREE.Vector3 };
     uSunColor: { value: THREE.Color };
+    uSSSColor: { value: THREE.Color };
+    uFoamColor: { value: THREE.Color };
+    uFlashDir: { value: THREE.Vector3 };
+    uWind: { value: THREE.Vector2 };
     uFlash: { value: number };
+    uChop: { value: number };
   };
 }
 
@@ -182,9 +217,11 @@ export function createOcean(waves: WaveSet): OceanHandle {
 
   const waveA: THREE.Vector4[] = [];
   const waveB: THREE.Vector4[] = [];
+  let chop = 0;
   for (let i = 0; i < WAVE_COUNT; i++) {
     waveA.push(new THREE.Vector4(waves.dx[i], waves.dz[i], waves.amp[i], waves.wl[i]));
     waveB.push(new THREE.Vector4(waves.q[i], waves.phase[i], 0, 0));
+    chop += waves.q[i] * ((Math.PI * 2) / waves.wl[i]) * waves.amp[i];
   }
 
   const uniforms: OceanHandle['uniforms'] = {
@@ -200,7 +237,12 @@ export function createOcean(waves: WaveSet): OceanHandle {
     uFogColor: { value: new THREE.Color(0x223546) },
     uSunDir: { value: new THREE.Vector3(0.35, 0.55, -0.65).normalize() },
     uSunColor: { value: new THREE.Color(0xa9c4d8) },
+    uSSSColor: { value: new THREE.Color(0x1b6f73) },
+    uFoamColor: { value: new THREE.Color(0xb4c4c8) },
+    uFlashDir: { value: new THREE.Vector3(0.35, 0.55, -0.65).normalize() },
+    uWind: { value: new THREE.Vector2(waves.dx[0], waves.dz[0]) },
     uFlash: { value: 0 },
+    uChop: { value: Math.max(0.05, chop) },
   };
 
   const material = new THREE.ShaderMaterial({

@@ -1,0 +1,583 @@
+import * as THREE from 'three';
+import { getFxAtlas } from './textures.ts';
+
+// Pooled instanced-billboard FX: two draw calls (alpha + additive) backed by a canvas atlas.
+// Particles are simulated in fixed SoA-ish object pools and written into dynamic instance attributes.
+
+const TILE_GLOW = 0;
+const TILE_STAR = 1;
+const TILE_SMOKE = 2;
+const TILE_SPLASH = 3;
+const TILE_RING = 4;
+const TILE_SPARK = 5;
+const TILE_FLAME = 6;
+const TILE_SPLINTER = 7;
+
+interface Particle {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  life: number;
+  s0x: number;
+  s0y: number;
+  s1x: number;
+  s1y: number;
+  rot: number;
+  rotV: number;
+  tile: number;
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+  drag: number;
+  grav: number;
+  wind: number;
+  water: boolean;
+  fadeIn: number;
+}
+
+interface PendingMuzzle {
+  delay: number;
+  x: number;
+  y: number;
+  z: number;
+  lx: number;
+  lz: number;
+  owner: 'player' | 'enemy';
+}
+
+interface Batch {
+  mesh: THREE.Mesh;
+  geometry: THREE.InstancedBufferGeometry;
+  material: THREE.ShaderMaterial;
+  center: Float32Array;
+  size: Float32Array;
+  rot: Float32Array;
+  tile: Float32Array;
+  color: Float32Array;
+  attrs: {
+    center: THREE.InstancedBufferAttribute;
+    size: THREE.InstancedBufferAttribute;
+    rot: THREE.InstancedBufferAttribute;
+    tile: THREE.InstancedBufferAttribute;
+    color: THREE.InstancedBufferAttribute;
+  };
+}
+
+function makeParticle(): Particle {
+  return {
+    x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, age: 0, life: 1,
+    s0x: 1, s0y: 1, s1x: 1, s1y: 1, rot: 0, rotV: 0, tile: 0,
+    r: 1, g: 1, b: 1, a: 1, drag: 0, grav: 0, wind: 0, water: false, fadeIn: 0.08,
+  };
+}
+
+function createBatch(scene: THREE.Scene, atlas: THREE.Texture, additive: boolean, cap: number): Batch {
+  const base = new THREE.PlaneGeometry(1, 1);
+  const geometry = new THREE.InstancedBufferGeometry();
+  geometry.index = base.index;
+  geometry.setAttribute('position', base.getAttribute('position'));
+  geometry.setAttribute('uv', base.getAttribute('uv'));
+  const center = new Float32Array(cap * 3);
+  const size = new Float32Array(cap * 2);
+  const rot = new Float32Array(cap);
+  const tile = new Float32Array(cap);
+  const color = new Float32Array(cap * 4);
+  const mk = (arr: Float32Array, n: number) => {
+    const a = new THREE.InstancedBufferAttribute(arr, n);
+    a.setUsage(THREE.DynamicDrawUsage);
+    return a;
+  };
+  const attrs = {
+    center: mk(center, 3),
+    size: mk(size, 2),
+    rot: mk(rot, 1),
+    tile: mk(tile, 1),
+    color: mk(color, 4),
+  };
+  geometry.setAttribute('aCenter', attrs.center);
+  geometry.setAttribute('aSize', attrs.size);
+  geometry.setAttribute('aRot', attrs.rot);
+  geometry.setAttribute('aTile', attrs.tile);
+  geometry.setAttribute('aColor', attrs.color);
+  geometry.instanceCount = 0;
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: {
+      uAtlas: { value: atlas },
+      uFogColor: { value: new THREE.Color(0x263b4b) },
+      uFogDensity: { value: 0.0018 },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 aCenter;
+      attribute vec2 aSize;
+      attribute float aRot;
+      attribute float aTile;
+      attribute vec4 aColor;
+      varying vec2 vUv;
+      varying vec4 vCol;
+      varying float vDist;
+      void main() {
+        vec4 mv = modelViewMatrix * vec4(aCenter, 1.0);
+        float c = cos(aRot);
+        float s = sin(aRot);
+        vec2 p = position.xy * aSize;
+        mv.xy += mat2(c, -s, s, c) * p;
+        gl_Position = projectionMatrix * mv;
+        vec2 cell = vec2(mod(aTile, 4.0), floor(aTile / 4.0));
+        vUv = (cell + vec2(uv.x, 1.0 - uv.y) * 0.96 + 0.02) * vec2(0.25, 0.5);
+        vCol = aColor;
+        vDist = -mv.z;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D uAtlas;
+      uniform vec3 uFogColor;
+      uniform float uFogDensity;
+      varying vec2 vUv;
+      varying vec4 vCol;
+      varying float vDist;
+      void main() {
+        vec4 t = texture2D(uAtlas, vUv);
+        if (t.a < 0.012) discard;
+        vec3 rgb = t.rgb * vCol.rgb;
+        float fog = 1.0 - exp(-uFogDensity * vDist);
+        rgb = mix(rgb, uFogColor, fog * 0.55);
+        gl_FragColor = vec4(rgb, t.a * vCol.a);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = additive ? 12 : 11;
+  mesh.visible = false;
+  scene.add(mesh);
+  return { mesh, geometry, material, center, size, rot, tile, color, attrs };
+}
+
+export interface FxQuality {
+  low: boolean;
+}
+
+export class FxSystem {
+  private alphaBatch: Batch;
+  private addBatch: Batch;
+  private alphaPool: Particle[] = [];
+  private addPool: Particle[] = [];
+  private alphaCount = 0;
+  private addCount = 0;
+  private pending: PendingMuzzle[] = [];
+  private low: boolean;
+  private windX = 0;
+  private windZ = 0;
+
+  constructor(scene: THREE.Scene, quality: FxQuality = { low: false }) {
+    const atlas = getFxAtlas();
+    this.low = quality.low;
+    this.alphaBatch = createBatch(scene, atlas, false, 512);
+    this.addBatch = createBatch(scene, atlas, true, 256);
+    for (let i = 0; i < 512; i++) this.alphaPool.push(makeParticle());
+    for (let i = 0; i < 256; i++) this.addPool.push(makeParticle());
+  }
+
+  setQuality(low: boolean): void {
+    this.low = low;
+  }
+
+  setWind(x: number, z: number): void {
+    this.windX = x;
+    this.windZ = z;
+  }
+
+  reset(): void {
+    this.alphaCount = 0;
+    this.addCount = 0;
+    this.pending.length = 0;
+    this.alphaBatch.geometry.instanceCount = 0;
+    this.addBatch.geometry.instanceCount = 0;
+    this.alphaBatch.mesh.visible = false;
+    this.addBatch.mesh.visible = false;
+  }
+
+  private countN(n: number): number {
+    return this.low ? Math.max(1, Math.round(n * 0.5)) : n;
+  }
+
+  private spawnAdd(
+    x: number, y: number, z: number,
+    vx: number, vy: number, vz: number,
+    life: number, tile: number,
+    s0x: number, s0y: number, s1x: number, s1y: number,
+    r: number, g: number, b: number, a: number,
+    grav = 0, drag = 0, wind = 0, rot = Math.random() * Math.PI * 2, rotV = 0,
+  ): void {
+    if (this.addCount >= this.addPool.length) return;
+    const p = this.addPool[this.addCount++];
+    p.x = x; p.y = y; p.z = z;
+    p.vx = vx; p.vy = vy; p.vz = vz;
+    p.age = 0; p.life = life;
+    p.s0x = s0x; p.s0y = s0y; p.s1x = s1x; p.s1y = s1y;
+    p.rot = rot; p.rotV = rotV; p.tile = tile;
+    p.r = r; p.g = g; p.b = b; p.a = a;
+    p.drag = drag; p.grav = grav; p.wind = wind; p.water = false; p.fadeIn = 0.06;
+  }
+
+  private spawnAlpha(
+    x: number, y: number, z: number,
+    vx: number, vy: number, vz: number,
+    life: number, tile: number,
+    s0x: number, s0y: number, s1x: number, s1y: number,
+    r: number, g: number, b: number, a: number,
+    grav = 0, drag = 0, wind = 0, rot = Math.random() * Math.PI * 2, rotV = 0,
+    water = false, fadeIn = 0.08,
+  ): void {
+    if (this.alphaCount >= this.alphaPool.length) return;
+    const p = this.alphaPool[this.alphaCount++];
+    p.x = x; p.y = y; p.z = z;
+    p.vx = vx; p.vy = vy; p.vz = vz;
+    p.age = 0; p.life = life;
+    p.s0x = s0x; p.s0y = s0y; p.s1x = s1x; p.s1y = s1y;
+    p.rot = rot; p.rotV = rotV; p.tile = tile;
+    p.r = r; p.g = g; p.b = b; p.a = a;
+    p.drag = drag; p.grav = grav; p.wind = wind; p.water = water; p.fadeIn = fadeIn;
+  }
+
+  /** Queue a 4-gun staggered broadside from a ship's side. */
+  broadside(x: number, y: number, z: number, yaw: number, side: 1 | -1, owner: 'player' | 'enemy'): void {
+    const fx = Math.sin(yaw);
+    const fz = Math.cos(yaw);
+    const lx = Math.cos(yaw) * side;
+    const lz = -Math.sin(yaw) * side;
+    const offsets = [-5.25, -1.75, 1.75, 5.25];
+    for (let g = 0; g < 4; g++) {
+      const off = offsets[g];
+      this.pending.push({
+        delay: g * 0.032,
+        x: x + lx * 5.1 + fx * off,
+        y: y + 1.45,
+        z: z + lz * 5.1 + fz * off,
+        lx,
+        lz,
+        owner,
+      });
+    }
+  }
+
+  private fireMuzzle(m: PendingMuzzle): void {
+    const { x, y, z, lx, lz } = m;
+    const pwr = m.owner === 'player' ? 1 : 0.8;
+    // Bright core + star.
+    this.spawnAdd(x + lx * 0.4, y, z + lz * 0.4, lx * 2, 0.4, lz * 2, 0.10, TILE_GLOW, 1.6, 1.6, 4.4 * pwr, 4.4 * pwr, 3.2, 1.8, 0.7, 0.9, 0, 0, 0, Math.random() * 6.28, 2);
+    this.spawnAdd(x + lx * 0.8, y, z + lz * 0.8, lx * 4, 0.6, lz * 4, 0.09, TILE_STAR, 1.8 * pwr, 1.8 * pwr, 6.0 * pwr, 6.0 * pwr, 3.8, 2.5, 1.1, 0.95, 0, 0, 0, Math.random() * 6.28, 3);
+    // Embers.
+    const embers = this.countN(5);
+    for (let i = 0; i < embers; i++) {
+      const spread = (Math.random() - 0.5) * 22;
+      const tx = -lz;
+      const tz = lx;
+      const sp = 10 + Math.random() * 14;
+      this.spawnAdd(
+        x + lx * 1.0, y, z + lz * 1.0,
+        lx * sp + tx * spread * 0.35, 2 + Math.random() * 6, lz * sp + tz * spread * 0.35,
+        0.45 + Math.random() * 0.6, TILE_SPARK,
+        0.28, 0.8, 0.1, 0.32,
+        3.2, 1.6, 0.45, 0.9,
+        8, 1.2, 0,
+      );
+    }
+    // Powder smoke puffs drifting outboard.
+    const puffs = this.countN(2);
+    for (let i = 0; i < puffs; i++) {
+      const tx = -lz;
+      const tz = lx;
+      const lat = (Math.random() - 0.5) * 2.4;
+      const out = 9 + Math.random() * 6;
+      this.spawnAlpha(
+        x + lx * (1.2 + Math.random() * 1.4) + tx * lat,
+        y + (Math.random() - 0.3) * 0.8,
+        z + lz * (1.2 + Math.random() * 1.4) + tz * lat,
+        lx * out + tx * (Math.random() - 0.5) * 4,
+        1.0 + Math.random() * 1.6,
+        lz * out + tz * (Math.random() - 0.5) * 4,
+        2.1 + Math.random() * 1.2, TILE_SMOKE,
+        1.4, 1.4, 5.2 + Math.random() * 2.0, 5.2 + Math.random() * 2.0,
+        0.30, 0.34, 0.38, 0.36 * pwr,
+        0, 1.8, 0.55,
+        Math.random() * 6.28, (Math.random() - 0.5) * 0.5,
+        false, 0.12,
+      );
+    }
+  }
+
+  woodHit(x: number, y: number, z: number, nx: number, nz: number): void {
+    this.spawnAdd(x, y, z, nx * 2, 1, nz * 2, 0.13, TILE_GLOW, 0.7, 0.7, 3.0, 3.0, 3.2, 2.0, 0.9, 0.95, 0, 0, 0, Math.random() * 6.28, 2);
+    const sparks = this.countN(7);
+    for (let i = 0; i < sparks; i++) {
+      const tx = -nz;
+      const tz = nx;
+      const sp = 6 + Math.random() * 12;
+      const side = (Math.random() - 0.5) * 10;
+      this.spawnAdd(
+        x, y, z,
+        nx * sp + tx * side, 2 + Math.random() * 8, nz * sp + tz * side,
+        0.35 + Math.random() * 0.45, TILE_SPARK,
+        0.26, 0.75, 0.08, 0.22,
+        3.4, 1.9, 0.55, 0.95,
+        13, 0.8, 0,
+      );
+    }
+    const chips = this.countN(5);
+    for (let i = 0; i < chips; i++) {
+      const sp = 3 + Math.random() * 8;
+      const tx = -nz;
+      const tz = nx;
+      const side = (Math.random() - 0.5) * 8;
+      this.spawnAlpha(
+        x, y, z,
+        nx * sp + tx * side, 3 + Math.random() * 7, nz * sp + tz * side,
+        0.8 + Math.random() * 0.7, TILE_SPLINTER,
+        0.75, 0.2, 0.5, 0.14,
+        0.46, 0.31, 0.19, 0.95,
+        15, 0.4, 0,
+        Math.random() * 6.28, (Math.random() - 0.5) * 14,
+        false, 0.02,
+      );
+    }
+    const dust = this.countN(2);
+    for (let i = 0; i < dust; i++) {
+      this.spawnAlpha(
+        x + nx * 0.4, y + 0.2, z + nz * 0.4,
+        nx * (1 + Math.random() * 2), 0.5 + Math.random() * 1.2, nz * (1 + Math.random() * 2),
+        0.8 + Math.random() * 0.5, TILE_SMOKE,
+        0.8, 0.8, 2.6, 2.6,
+        0.42, 0.37, 0.32, 0.32,
+        0, 1.5, 0.4,
+        Math.random() * 6.28, 0,
+        false, 0.1,
+      );
+    }
+  }
+
+  /** Tall water column + expanding foam ring + droplets + mist. */
+  waterSplash(x: number, y: number, z: number, scale = 1): void {
+    const s = scale;
+    this.spawnAlpha(
+      x, y + 2.0 * s, z, 0, 2.2, 0,
+      0.95, TILE_SPLASH,
+      1.1 * s, 1.0 * s, 3.0 * s, 8.5 * s,
+      0.66, 0.76, 0.82, 0.82,
+      -4, 0.6, 0,
+      0, 0, false, 0.06,
+    );
+    this.spawnAlpha(
+      x, y + 0.2, z, 0, 0, 0,
+      0.95, TILE_RING,
+      1.4 * s, 1.4 * s, 7.5 * s, 7.5 * s,
+      0.70, 0.80, 0.86, 0.55,
+      0, 0, 0, 0, 0, false, 0.05,
+    );
+    const drops = this.countN(8);
+    for (let i = 0; i < drops; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 2 + Math.random() * 6;
+      this.spawnAdd(
+        x, y + 0.4, z,
+        Math.cos(a) * r, 6 + Math.random() * 7 * s, Math.sin(a) * r,
+        0.5 + Math.random() * 0.45, TILE_SPARK,
+        0.28 * s, 0.85 * s, 0.1 * s, 0.3 * s,
+        1.3, 1.7, 2.1, 0.9,
+        14, 0.3, 0,
+      );
+    }
+    const mists = this.countN(2);
+    for (let i = 0; i < mists; i++) {
+      this.spawnAlpha(
+        x + (Math.random() - 0.5) * 2 * s, y + 0.8, z + (Math.random() - 0.5) * 2 * s,
+        (Math.random() - 0.5) * 2, 0.8 + Math.random(), (Math.random() - 0.5) * 2,
+        1.0 + Math.random() * 0.6, TILE_SMOKE,
+        1.6 * s, 1.6 * s, 5.2 * s, 5.2 * s,
+        0.60, 0.69, 0.75, 0.22,
+        0, 1.0, 0.5,
+        Math.random() * 6.28, 0,
+        false, 0.1,
+      );
+    }
+  }
+
+  /** Foam patch riding the wave surface. */
+  foam(x: number, y: number, z: number, size: number, life: number, alpha: number, driftX = 0, driftZ = 0): void {
+    this.spawnAlpha(
+      x, y, z, driftX, 0, driftZ,
+      life, TILE_SMOKE,
+      0.7 * size, 0.7 * size, 2.0 * size, 2.0 * size,
+      0.74, 0.83, 0.88, alpha,
+      0, 0.2, 0.15,
+      Math.random() * 6.28, (Math.random() - 0.5) * 0.4,
+      true, 0.1,
+    );
+  }
+
+  /** Tiny glowing tracer bead left behind a shell. */
+  shellTrail(x: number, y: number, z: number): void {
+    this.spawnAdd(
+      x, y, z, 0, 0.1, 0,
+      0.22, TILE_GLOW,
+      0.55, 0.55, 0.12, 0.12,
+      2.6, 1.7, 0.7, 0.55,
+      0, 0, 0,
+    );
+  }
+
+  /** Small bow spray burst. */
+  spray(x: number, y: number, z: number, dx: number, dz: number, strength: number): void {
+    const n = this.countN(3);
+    for (let i = 0; i < n; i++) {
+      const side = (Math.random() - 0.5) * 4;
+      const tx = -dz;
+      const tz = dx;
+      this.spawnAdd(
+        x, y, z,
+        dx * (2 + Math.random() * 3 * strength) + tx * side,
+        2.5 + Math.random() * 3.5 * strength,
+        dz * (2 + Math.random() * 3 * strength) + tz * side,
+        0.45 + Math.random() * 0.4, TILE_SPARK,
+        0.25, 0.6, 0.1, 0.25,
+        1.0, 1.35, 1.65, 0.75,
+        10, 0.5, 0,
+      );
+    }
+  }
+
+  smokePuff(x: number, y: number, z: number, dark: number, size = 1): void {
+    this.spawnAlpha(
+      x + (Math.random() - 0.5) * 1.6, y, z + (Math.random() - 0.5) * 1.6,
+      (Math.random() - 0.5) * 1.2, 2.6 + Math.random() * 2.2, (Math.random() - 0.5) * 1.2,
+      2.2 + Math.random() * 1.4, TILE_SMOKE,
+      1.0 * size, 1.0 * size, 4.6 * size, 4.6 * size,
+      dark, dark * 1.08, dark * 1.16, 0.34,
+      0, 0.7, 0.7,
+      Math.random() * 6.28, (Math.random() - 0.5) * 0.3,
+      false, 0.15,
+    );
+  }
+
+  flame(x: number, y: number, z: number, scale = 1): void {
+    this.spawnAdd(
+      x + (Math.random() - 0.5) * 0.8 * scale, y, z + (Math.random() - 0.5) * 0.8 * scale,
+      (Math.random() - 0.5) * 1.2, 1.4 + Math.random() * 1.8, (Math.random() - 0.5) * 1.2,
+      0.35 + Math.random() * 0.3, TILE_FLAME,
+      0.9 * scale, 1.2 * scale, 1.3 * scale, 2.0 * scale,
+      3.4, 1.45, 0.32, 0.85,
+      0, 0.8, 0.3,
+      Math.random() * 0.6 - 0.3, (Math.random() - 0.5) * 1.5,
+    );
+  }
+
+  plankBurst(x: number, y: number, z: number, count: number): void {
+    const n = this.countN(count);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 3 + Math.random() * 7;
+      this.spawnAlpha(
+        x + (Math.random() - 0.5) * 4, y + 0.3, z + (Math.random() - 0.5) * 4,
+        Math.cos(a) * sp, 4 + Math.random() * 7, Math.sin(a) * sp,
+        1.4 + Math.random() * 1.2, TILE_SPLINTER,
+        1.0, 0.28, 0.7, 0.18,
+        0.42, 0.29, 0.18, 0.95,
+        13, 0.3, 0.2,
+        Math.random() * 6.28, (Math.random() - 0.5) * 9,
+        false, 0.02,
+      );
+    }
+  }
+
+  update(dt: number, _time: number, waterY?: (x: number, z: number) => number): void {
+    // Staggered muzzle queue.
+    for (let i = this.pending.length - 1; i >= 0; i--) {
+      const m = this.pending[i];
+      m.delay -= dt;
+      if (m.delay <= 0) {
+        this.fireMuzzle(m);
+        this.pending.splice(i, 1);
+      }
+    }
+    this.stepPool(this.alphaPool, this.alphaCount, this.alphaBatch, dt, waterY);
+    this.alphaCount = this.countAfterStep;
+    this.stepPool(this.addPool, this.addCount, this.addBatch, dt, waterY);
+    this.addCount = this.countAfterStep;
+  }
+
+  private countAfterStep = 0;
+
+  private stepPool(pool: Particle[], count: number, batch: Batch, dt: number, waterY?: (x: number, z: number) => number): void {
+    let i = 0;
+    while (i < count) {
+      const p = pool[i];
+      p.age += dt;
+      if (p.age >= p.life) {
+        count--;
+        pool[i] = pool[count];
+        pool[count] = p;
+        continue;
+      }
+      if (p.drag > 0) {
+        const k = Math.exp(-p.drag * dt);
+        p.vx *= k;
+        p.vy *= k;
+        p.vz *= k;
+      }
+      p.vy -= p.grav * dt;
+      p.x += (p.vx + this.windX * p.wind) * dt;
+      p.y += p.vy * dt;
+      p.z += (p.vz + this.windZ * p.wind) * dt;
+      p.rot += p.rotV * dt;
+      if (p.water && waterY) p.y = waterY(p.x, p.z) + 0.06;
+      i++;
+    }
+    this.countAfterStep = count;
+    if (count === 0) {
+      batch.geometry.instanceCount = 0;
+      batch.mesh.visible = false;
+      return;
+    }
+    batch.mesh.visible = true;
+    for (let n = 0; n < count; n++) {
+      const p = pool[n];
+      const t = p.age / p.life;
+      const o3 = n * 3;
+      const o2 = n * 2;
+      const o4 = n * 4;
+      batch.center[o3] = p.x;
+      batch.center[o3 + 1] = p.y;
+      batch.center[o3 + 2] = p.z;
+      batch.size[o2] = p.s0x + (p.s1x - p.s0x) * t;
+      batch.size[o2 + 1] = p.s0y + (p.s1y - p.s0y) * t;
+      batch.rot[n] = p.rot;
+      batch.tile[n] = p.tile;
+      const fadeIn = Math.min(1, t / Math.max(0.001, p.fadeIn));
+      const fadeOut = 1 - Math.pow(t, 1.6);
+      const alpha = p.a * fadeIn * fadeOut;
+      batch.color[o4] = p.r;
+      batch.color[o4 + 1] = p.g;
+      batch.color[o4 + 2] = p.b;
+      batch.color[o4 + 3] = alpha;
+    }
+    batch.attrs.center.needsUpdate = true;
+    batch.attrs.size.needsUpdate = true;
+    batch.attrs.rot.needsUpdate = true;
+    batch.attrs.tile.needsUpdate = true;
+    batch.attrs.color.needsUpdate = true;
+    batch.geometry.instanceCount = count;
+  }
+}

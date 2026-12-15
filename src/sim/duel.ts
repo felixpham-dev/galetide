@@ -94,7 +94,7 @@ export interface DuelInput {
 export interface DuelEvents {
   fired: { owner: ShipSide; side: BroadsideSide; x: number; y: number; z: number }[];
   hits: { x: number; y: number; z: number; target: ShipSide; damage: number }[];
-  splashes: { x: number; y: number; z: number }[];
+  splashes: { x: number; y: number; z: number; owner: ShipSide; near: boolean }[];
 }
 
 export interface BallisticSolution {
@@ -378,7 +378,9 @@ function updateShells(duel: DuelState, dt: number, events: DuelEvents): void {
     if (!consumed) {
       const waveY = sampleWave(duel.waves, sh.x, sh.z, duel.t, duel.ampScale).y;
       if (sh.y <= waveY + 0.2) {
-        events.splashes.push({ x: sh.x, y: waveY, z: sh.z });
+        const target = sh.owner === 'player' ? duel.enemy : duel.player;
+        const near = Math.hypot(sh.x - target.x, sh.z - target.z) < 18;
+        events.splashes.push({ x: sh.x, y: waveY, z: sh.z, owner: sh.owner, near });
         consumed = true;
       }
     }
