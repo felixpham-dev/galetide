@@ -2,7 +2,7 @@
 
 A 60–90 second storm boat-racing game on a procedural Gerstner ocean. No assets, no backend, no accounts — one static Three.js bundle, free on Cloudflare Pages.
 
-**Live:** https://galetide.pages.dev (after first deploy)
+**Live:** https://galetide.pages.dev
 
 ## Play
 
