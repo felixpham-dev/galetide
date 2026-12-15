@@ -1,0 +1,22 @@
+{
+  "name": "galetide",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Storm boat racing on a procedural Gerstner ocean — static Three.js, free on Cloudflare Pages.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173",
+    "check": "node --experimental-strip-types scripts/selfcheck.ts"
+  },
+  "dependencies": {
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/three": "0.187.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.4"
+  }
+}

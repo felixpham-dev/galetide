@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import { mulberry32, hashSeed, dailySeed } from '../src/sim/rng.ts';
+import { makeWaveSet, sampleWave, WAVE_COUNT, G, type WaveSet } from '../src/sim/waves.ts';
+import { makeCourse, gateTest, GATE_COUNT } from '../src/sim/course.ts';
+import { createBoat, stepBoat, FIXED_DT, type BoatState } from '../src/sim/boat.ts';
+import {
+  packGhost,
+  unpackGhost,
+  ghostAt,
+  encodeGhost,
+  decodeGhost,
+  GHOST_HZ,
+  type GhostSample,
+} from '../src/sim/ghost.ts';
+
+let checks = 0;
+function ok(cond: boolean, msg: string): void {
+  assert.ok(cond, msg);
+  checks++;
+}
+function approx(a: number, b: number, eps: number, msg: string): void {
+  assert.ok(Math.abs(a - b) <= eps, `${msg} (${a} vs ${b}, eps ${eps})`);
+  checks++;
+}
+
+// --- rng ---
+{
+  const a = mulberry32(42);
+  const b = mulberry32(42);
+  const seqA = [a(), a(), a()];
+  const seqB = [b(), b(), b()];
+  assert.deepEqual(seqA, seqB);
+  ok(seqA.every((v) => v >= 0 && v < 1), 'mulberry32 in [0,1)');
+  ok(hashSeed('galetide') !== hashSeed('galetide!'), 'hashSeed differs');
+  const d = dailySeed(new Date(Date.UTC(2026, 11, 15, 23, 59)));
+  ok(d === 20261215, `dailySeed UTC (${d})`);
+}
+
+// --- waves ---
+{
+  const set: WaveSet = makeWaveSet(20261215);
+  ok(set.dx.length === WAVE_COUNT && set.q.length === WAVE_COUNT, 'wave arrays sized');
+  const dirLen = Math.hypot(set.dx[0], set.dz[0]);
+  approx(dirLen, 1, 1e-5, 'wave direction unit');
+  let chop = 0;
+  for (let i = 0; i < WAVE_COUNT; i++) {
+    chop += set.q[i] * set.wl[i] * 0 + set.q[i] * ((2 * Math.PI) / set.wl[i]) * set.amp[i];
+    ok(set.wl[i] > 0 && set.amp[i] > 0 && set.q[i] > 0, 'wave params positive');
+  }
+  ok(chop < 1, `sum Q*k*A < 1 (${chop.toFixed(3)})`);
+
+  let maxAmp = 0;
+  for (let i = 0; i < WAVE_COUNT; i++) maxAmp += set.amp[i];
+  const s1 = sampleWave(set, 12.5, -40.2, 3.7, 1.0);
+  const s2 = sampleWave(set, 12.5, -40.2, 3.7, 1.0);
+  approx(s1.y, s2.y, 1e-9, 'wave sample deterministic');
+  ok(Number.isFinite(s1.y) && Number.isFinite(s1.nx) && Number.isFinite(s1.nz), 'sample finite');
+  approx(Math.hypot(s1.nx, s1.ny, s1.nz), 1, 1e-6, 'normal unit length');
+  ok(s1.ny > 0.5, 'normal points up');
+  ok(Math.abs(s1.y) <= maxAmp + 0.01, 'wave height bounded by amplitude sum');
+  const sScaled = sampleWave(set, 12.5, -40.2, 3.7, 2.0);
+  ok(Number.isFinite(sScaled.y) && Math.abs(sScaled.y) <= maxAmp * 2 + 0.01, 'scaled wave bounded');
+  ok(Math.abs(sScaled.y - s1.y) > 0.05, 'storm scale changes height');
+  const sTime = sampleWave(set, 12.5, -40.2, 4.7, 1.0);
+  ok(Math.abs(sTime.y - s1.y) > 1e-4, 'wave evolves with time');
+  // Continuity: small step should not jump the surface.
+  const sNear = sampleWave(set, 12.6, -40.2, 3.7, 1.0);
+  ok(Math.abs(sNear.y - s1.y) < 1.5, 'wave surface continuous');
+  ok(G > 9 && G < 10, 'gravity sane');
+}
+
+// --- course ---
+{
+  const c1 = makeCourse(20261215);
+  const c2 = makeCourse(20261215);
+  ok(c1.gates.length === GATE_COUNT, 'gate count');
+  ok(c1.gates.every((g, i) => g.index === i), 'gate indices');
+  ok(
+    c1.gates.every((g, i) => g.x === c2.gates[i].x && g.z === c2.gates[i].z && g.yaw === c2.gates[i].yaw),
+    'course deterministic from seed',
+  );
+  const c3 = makeCourse(20261216);
+  ok(c1.gates[0].x !== c3.gates[0].x || c1.gates[0].z !== c3.gates[0].z, 'course varies by seed');
+  const g = c1.gates[0];
+  const fx = Math.sin(g.yaw);
+  const fz = Math.cos(g.yaw);
+  const behind = { x: g.x - fx * 10, z: g.z - fz * 10 };
+  const through = { x: g.x + fx * 10, z: g.z + fz * 10 };
+  ok(gateTest(g, behind, through) === 'pass', 'gate pass through center');
+  const offsetX = -fz * 12;
+  const offsetZ = fx * 12;
+  ok(
+    gateTest(g, { x: behind.x + offsetX, z: behind.z + offsetZ }, { x: through.x + offsetX, z: through.z + offsetZ }) ===
+      'miss',
+    'gate miss when far off-center',
+  );
+  ok(gateTest(g, through, behind) === null, 'gate ignores reverse crossing');
+}
+
+// --- boat ---
+{
+  const waves = makeWaveSet(20261215);
+  const b: BoatState = createBoat(0, 0, 0.45, Math.PI);
+  let wiped = false;
+  let landed = false;
+  let maxSpeed = 0;
+  for (let i = 0; i < 600; i++) {
+    const ev = stepBoat(b, { steer: 0, boost: false }, waves, i * FIXED_DT, 0.62, FIXED_DT);
+    if (ev.wipedOut) wiped = true;
+    if (ev.landed) landed = true;
+    maxSpeed = Math.max(maxSpeed, b.speed);
+    assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z), 'boat finite');
+  }
+  ok(b.speed > 8, `boat accelerates (${b.speed.toFixed(1)} m/s)`);
+  ok(Math.abs(b.z) > 30, 'boat moves forward');
+  ok(Number.isFinite(b.pitch) && Math.abs(b.pitch) < 1.2, 'boat pitch bounded');
+
+  // Boost drains meter and reaches higher speed.
+  const b2 = createBoat(0, 0, 0.45, Math.PI);
+  const before = b2.boostMeter;
+  for (let i = 0; i < 300; i++) {
+    stepBoat(b2, { steer: 0, boost: true }, waves, i * FIXED_DT, 0.62, FIXED_DT);
+  }
+  ok(b2.boostMeter < before, 'boost drains meter');
+  ok(b2.speed > b.speed, `boost is faster (${b2.speed.toFixed(1)} vs ${b.speed.toFixed(1)})`);
+
+  // Steering rotates heading.
+  const b3 = createBoat(0, 0, 0.45, Math.PI);
+  for (let i = 0; i < 120; i++) {
+    stepBoat(b3, { steer: 1, boost: false }, waves, i * FIXED_DT, 0.62, FIXED_DT);
+  }
+  ok(b3.yaw < Math.PI - 0.2, 'positive steer turns right (yaw decreases)');
+
+  // Wipeout locks input and recovers.
+  const b4 = createBoat(0, 0, 0.45, Math.PI);
+  b4.wipeout = 0.05;
+  let sawRecover = false;
+  for (let i = 0; i < 120; i++) {
+    const ev = stepBoat(b4, { steer: 1, boost: true }, waves, i * FIXED_DT, 0.62, FIXED_DT);
+    if (ev.recovered) sawRecover = true;
+  }
+  ok(sawRecover, 'wipeout recovers');
+  ok(b4.wipeout === 0 && b4.invuln >= 0, 'boat active after recovery');
+  ok(!b4.airborne && Number.isFinite(b4.y), 'boat floating after recovery');
+  void wiped;
+  void landed;
+  void maxSpeed;
+}
+
+// --- ghost ---
+{
+  const samples: GhostSample[] = [];
+  for (let i = 0; i < 60; i++) {
+    samples.push({
+      x: i * 3.25 - 87.6,
+      y: 1.2 + Math.sin(i) * 2,
+      z: -i * 4.1 + 33.3,
+      yaw: -Math.PI + i * 0.05,
+      pitch: 0.12 * Math.sin(i * 0.4),
+      roll: 0.2 * Math.cos(i * 0.3),
+    });
+  }
+  const packed = packGhost(samples);
+  ok(packed.length === samples.length * 9, 'ghost packed length');
+  const back = unpackGhost(packed);
+  ok(back.length === samples.length, 'ghost unpacked length');
+  for (let i = 0; i < samples.length; i++) {
+    approx(back[i].x, samples[i].x, 0.3, 'ghost x precision');
+    approx(back[i].y, samples[i].y, 0.021, 'ghost y precision');
+    approx(back[i].z, samples[i].z, 0.3, 'ghost z precision');
+    approx(back[i].yaw, samples[i].yaw, 0.02, 'ghost yaw precision');
+  }
+
+  const duration = (samples.length - 1) / GHOST_HZ;
+  const ghost = { samples: back, duration };
+  const mid = ghostAt(ghost, 0.1);
+  ok(mid !== null, 'ghostAt returns sample');
+  if (mid) approx(mid.x, (back[0].x + back[1].x) / 2, 0.11, 'ghost interpolation midpoint');
+  ok(ghostAt(ghost, duration + 1) === null, 'ghost hidden after finish');
+
+  const code = await encodeGhost(samples, duration);
+  ok(code.startsWith('v2'), 'ghost code versioned');
+  const decoded = await decodeGhost(code);
+  ok(decoded !== null, 'ghost code decodes');
+  if (decoded) {
+    approx(decoded.duration, duration, 0.011, 'ghost duration round-trip');
+    ok(decoded.samples.length === samples.length, 'ghost sample count preserved');
+    approx(decoded.samples[10].x, samples[10].x, 0.3, 'ghost x round-trip');
+    approx(decoded.samples[10].yaw, samples[10].yaw, 0.02, 'ghost yaw round-trip');
+  }
+  ok((await decodeGhost('v2z.bad.!!!')) === null, 'rejects malformed code');
+  ok((await decodeGhost('hello')) === null, 'rejects garbage');
+
+  // A full-length run should stay compact enough for a URL fragment.
+  const long: GhostSample[] = [];
+  for (let i = 0; i < 90 * GHOST_HZ; i++) {
+    const t = i / GHOST_HZ;
+    long.push({
+      x: Math.sin(t * 0.25) * 40,
+      y: 1.5 + Math.sin(t * 1.2) * 2,
+      z: -t * 9,
+      yaw: Math.PI + Math.sin(t * 0.35) * 0.5,
+      pitch: Math.sin(t * 1.0) * 0.2,
+      roll: Math.cos(t * 1.0) * 0.2,
+    });
+  }
+  const longCode = await encodeGhost(long, 90);
+  ok(longCode.length < 4000, `90 s ghost code compact (${longCode.length} chars)`);
+}
+
+console.log(`selfcheck: ${checks} assertions passed`);
