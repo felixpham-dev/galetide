@@ -528,8 +528,8 @@ export class GameView {
   }
 
   resetCameraSurf(x: number, y: number, z: number): void {
-    this.camPos.set(x, y + 4.6, z + 11.5);
-    this.camTarget.set(x, y + 1.2, z - 3);
+    this.camPos.set(x, y + 4.6, z - 11.5);
+    this.camTarget.set(x, y + 1.2, z + 6);
     this.shake = 0;
   }
 
@@ -577,12 +577,13 @@ export class GameView {
     const kPos = 1 - Math.exp(-6.5 * dt);
     const kTgt = 1 - Math.exp(-8.5 * dt);
     if (surf) {
+      // Chase camera behind the boat moving forward (+z), matching player expectation.
       this.camPos.x += (boat.x - this.camPos.x) * kPos;
       this.camPos.y += (boat.y + 4.6 - this.camPos.y) * kPos;
-      this.camPos.z += (boat.z + 11.5 - this.camPos.z) * kPos;
+      this.camPos.z += (boat.z - 11.5 - this.camPos.z) * kPos;
       this.camTarget.x += (boat.x - this.camTarget.x) * kTgt;
       this.camTarget.y += (boat.y + 1.2 - this.camTarget.y) * kTgt;
-      this.camTarget.z += (boat.z - 3 - this.camTarget.z) * kTgt;
+      this.camTarget.z += (boat.z + 6 - this.camTarget.z) * kTgt;
     } else {
       const follow = 11.8 + Math.min(speed * 0.09, 3);
       this.camPos.x += (boat.x - fx * follow - this.camPos.x) * kPos;
