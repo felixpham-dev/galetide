@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import type { WaveSet } from '../sim/waves.ts';
+import { sampleWave, type WaveSet } from '../sim/waves.ts';
+import { ARENA_RADIUS, type DuelState, type ShipState } from '../sim/duel.ts';
 import type { BoatState } from '../sim/boat.ts';
 import type { GhostSample } from '../sim/ghost.ts';
 import type { Course, Gate } from '../sim/course.ts';
@@ -225,6 +226,95 @@ function createBoatMesh(ghost = false): BoatMesh {
   return { group, boostGlow };
 }
 
+// Greybox tall ship: box hull with raised stern, three masts and flat sails. Replaced by the
+// procedural lofted hull in the art pass (post day-5 gate).
+function createDuelShipMesh(isPlayer: boolean): THREE.Group {
+  const group = new THREE.Group();
+  group.rotation.order = 'YXZ';
+
+  const hullMat = new THREE.MeshStandardMaterial({
+    color: isPlayer ? 0x1d4d5c : 0x5c2222,
+    roughness: 0.78,
+    metalness: 0.08,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: isPlayer ? 0x2f6b7a : 0x7a3030,
+    roughness: 0.55,
+    metalness: 0.2,
+  });
+  const mastMat = new THREE.MeshStandardMaterial({ color: 0x2a2119, roughness: 0.85 });
+  const sailMat = new THREE.MeshStandardMaterial({
+    color: isPlayer ? 0xc4d8de : 0xc9b8a4,
+    roughness: 0.92,
+    side: THREE.DoubleSide,
+  });
+  const darkMat = new THREE.MeshBasicMaterial({ color: isPlayer ? 0x0b1c22 : 0x220c0c });
+
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(8, 3.6, 30), hullMat);
+  hull.position.y = 0.8;
+  group.add(hull);
+
+  const bow = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.6, 7), hullMat);
+  bow.position.set(0, 0.55, 18);
+  group.add(bow);
+
+  const sternCastle = new THREE.Mesh(new THREE.BoxGeometry(7.2, 2.8, 8), trimMat);
+  sternCastle.position.set(0, 3.8, -10);
+  group.add(sternCastle);
+
+  const forecastle = new THREE.Mesh(new THREE.BoxGeometry(5.4, 1.5, 4.5), trimMat);
+  forecastle.position.set(0, 3.2, 11.5);
+  group.add(forecastle);
+
+  // Gunport stripe so broadsides read at a glance.
+  for (const side of [1, -1]) {
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.7, 22), darkMat);
+    stripe.position.set(side * 4.05, 1.4, 0);
+    group.add(stripe);
+  }
+
+  const masts: [number, number, number, number][] = [
+    [-8, 19, 11, 6.5],
+    [1, 22.5, 12, 7.5],
+    [9, 18, 9.5, 5.5],
+  ];
+  for (const [mz, height, sailW, sailH] of masts) {
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.34, height, 6), mastMat);
+    mast.position.set(0, 2.5 + height / 2, mz);
+    group.add(mast);
+
+    const yard = new THREE.Mesh(new THREE.BoxGeometry(sailW + 1.2, 0.28, 0.28), mastMat);
+    const topY = 2.5 + height * 0.78;
+    yard.position.set(0, topY, mz);
+    group.add(yard);
+
+    const sail = new THREE.Mesh(new THREE.PlaneGeometry(sailW, sailH), sailMat);
+    sail.position.set(0, topY - sailH / 2 - 0.35, mz + 0.25);
+    group.add(sail);
+
+    const flag = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.4, 1.3),
+      new THREE.MeshBasicMaterial({ color: isPlayer ? 0x6fe3f2 : 0xff6a4a, side: THREE.DoubleSide }),
+    );
+    flag.position.set(0, 2.5 + height + 0.4, mz - 1.25);
+    group.add(flag);
+  }
+
+  const bowsprit = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.22, 10, 6), mastMat);
+  bowsprit.rotation.x = Math.PI / 2;
+  bowsprit.position.set(0, 3.6, 22);
+  group.add(bowsprit);
+
+  const sternLight = new THREE.Mesh(
+    new THREE.SphereGeometry(0.28, 8, 6),
+    new THREE.MeshBasicMaterial({ color: 0xffe0a0 }),
+  );
+  sternLight.position.set(0, 5.4, -13.8);
+  group.add(sternLight);
+
+  return group;
+}
+
 interface GateMesh {
   mesh: THREE.Mesh;
   gate: Gate;
@@ -277,12 +367,20 @@ export class GameView {
   private lowBuoys: THREE.Mesh[] = [];
   private highRings: THREE.Mesh[] = [];
 
+  private waves: WaveSet;
+  private duelShips: { player: THREE.Group; enemy: THREE.Group } | null = null;
+  private shellPool: THREE.Mesh[] = [];
+  private wakeAccumDuel = [0, 0];
+  private tmpVec = new THREE.Vector3();
+  private tmpVec2 = new THREE.Vector3();
+
   private camPos = new THREE.Vector3();
   private camTarget = new THREE.Vector3();
   private shake = 0;
   private sunDir = new THREE.Vector3(0.35, 0.55, -0.65).normalize();
 
   constructor(canvas: HTMLCanvasElement, waves: WaveSet) {
+    this.waves = waves;
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
@@ -619,33 +717,7 @@ export class GameView {
         : -boat.steer * 0.04 * Math.min(speed / 18, 1) - boat.roll * 0.12,
     );
 
-    // Storm palette + lighting.
-    mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_STORM.top, storm);
-    mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_STORM.horizon, storm);
-    mixColor(tmpColorC, PALETTE_CALM.fog, PALETTE_STORM.fog, storm);
-    this.fog.color.copy(tmpColorC);
-    mixColor(this.ocean.uniforms.uDeep.value, PALETTE_CALM.deep, PALETTE_STORM.deep, storm);
-    mixColor(this.ocean.uniforms.uShallow.value, PALETTE_CALM.shallow, PALETTE_STORM.shallow, storm);
-    this.ocean.uniforms.uSkyTop.value.copy(tmpColorA);
-    this.ocean.uniforms.uSkyHorizon.value.copy(tmpColorB);
-    this.ocean.uniforms.uFogColor.value.copy(tmpColorC);
-    this.ocean.uniforms.uSunDir.value.copy(this.sunDir);
-    this.ocean.uniforms.uSunColor.value.set(0xa9c4d8);
-    this.ocean.uniforms.uTime.value = time;
-    this.ocean.uniforms.uStorm.value = ampScale;
-    this.ocean.uniforms.uCenter.value.set(boat.x, boat.z);
-    this.ocean.uniforms.uFlash.value = flash;
-
-    this.sky.uniforms.uTop.value.copy(tmpColorA);
-    this.sky.uniforms.uHorizon.value.copy(tmpColorB);
-    this.sky.uniforms.uFogColor.value.copy(tmpColorC);
-    this.sky.uniforms.uTime.value = time;
-    this.sky.uniforms.uStorm.value = storm;
-    this.sky.uniforms.uFlash.value = flash;
-    this.sky.mesh.position.copy(this.camera.position);
-
-    this.hemi.intensity = 0.62 - 0.26 * storm + flash * 1.5;
-    this.sun.intensity = 0.72 - 0.38 * storm + flash * 0.9;
+    this.updateEnvironment(dt, time, storm, ampScale, flash, boat.x, boat.z);
 
     // Boat + ghost transforms.
     this.boat.group.position.set(boat.x, boat.y, boat.z);
@@ -760,26 +832,65 @@ export class GameView {
     }
     (this.wake.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
 
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  private updateEnvironment(
+    dt: number,
+    time: number,
+    storm: number,
+    ampScale: number,
+    flash: number,
+    cx: number,
+    cz: number,
+  ): void {
+    mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_STORM.top, storm);
+    mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_STORM.horizon, storm);
+    mixColor(tmpColorC, PALETTE_CALM.fog, PALETTE_STORM.fog, storm);
+    this.fog.color.copy(tmpColorC);
+    mixColor(this.ocean.uniforms.uDeep.value, PALETTE_CALM.deep, PALETTE_STORM.deep, storm);
+    mixColor(this.ocean.uniforms.uShallow.value, PALETTE_CALM.shallow, PALETTE_STORM.shallow, storm);
+    this.ocean.uniforms.uSkyTop.value.copy(tmpColorA);
+    this.ocean.uniforms.uSkyHorizon.value.copy(tmpColorB);
+    this.ocean.uniforms.uFogColor.value.copy(tmpColorC);
+    this.ocean.uniforms.uSunDir.value.copy(this.sunDir);
+    this.ocean.uniforms.uSunColor.value.set(0xa9c4d8);
+    this.ocean.uniforms.uTime.value = time;
+    this.ocean.uniforms.uStorm.value = ampScale;
+    this.ocean.uniforms.uCenter.value.set(cx, cz);
+    this.ocean.uniforms.uFlash.value = flash;
+
+    this.sky.uniforms.uTop.value.copy(tmpColorA);
+    this.sky.uniforms.uHorizon.value.copy(tmpColorB);
+    this.sky.uniforms.uFogColor.value.copy(tmpColorC);
+    this.sky.uniforms.uTime.value = time;
+    this.sky.uniforms.uStorm.value = storm;
+    this.sky.uniforms.uFlash.value = flash;
+    this.sky.mesh.position.copy(this.camera.position);
+
+    this.hemi.intensity = 0.62 - 0.26 * storm + flash * 1.5;
+    this.sun.intensity = 0.72 - 0.38 * storm + flash * 0.9;
+
     // Rain around the camera.
     const rainMat = this.rain.material as THREE.PointsMaterial;
     rainMat.opacity = 0.08 + storm * 0.5;
     if (storm > 0.03) {
       const fall = (20 + storm * 16) * dt;
-      const cx = this.camera.position.x;
-      const cy = this.camera.position.y;
-      const cz = this.camera.position.z;
+      const camX = this.camera.position.x;
+      const camY = this.camera.position.y;
+      const camZ = this.camera.position.z;
       for (let i = 0; i < this.rainPositions.length; i += 3) {
         this.rainPositions[i + 1] -= fall;
         this.rainPositions[i] += 2.2 * dt;
         this.rainPositions[i + 2] -= 1.1 * dt;
         if (
-          this.rainPositions[i + 1] < cy - 10 ||
-          Math.abs(this.rainPositions[i] - cx) > 45 ||
-          Math.abs(this.rainPositions[i + 2] - cz) > 45
+          this.rainPositions[i + 1] < camY - 10 ||
+          Math.abs(this.rainPositions[i] - camX) > 45 ||
+          Math.abs(this.rainPositions[i + 2] - camZ) > 45
         ) {
-          this.rainPositions[i] = cx + (Math.random() - 0.5) * 70;
-          this.rainPositions[i + 1] = cy + 8 + Math.random() * 14;
-          this.rainPositions[i + 2] = cz + (Math.random() - 0.5) * 70;
+          this.rainPositions[i] = camX + (Math.random() - 0.5) * 70;
+          this.rainPositions[i + 1] = camY + 8 + Math.random() * 14;
+          this.rainPositions[i + 2] = camZ + (Math.random() - 0.5) * 70;
         }
       }
       (this.rain.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
@@ -800,6 +911,190 @@ export class GameView {
       this.splashPositions[o + 2] += this.splashVel[o + 2] * dt;
     }
     (this.splash.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  enableDuel(): void {
+    this.boat.group.visible = false;
+    this.ghost.group.visible = false;
+    this.closeout.visible = false;
+    for (const b of this.lowBuoys) b.visible = false;
+    for (const r of this.highRings) r.visible = false;
+    if (this.duelShips) return;
+
+    const player = createDuelShipMesh(true);
+    const enemy = createDuelShipMesh(false);
+    this.scene.add(player);
+    this.scene.add(enemy);
+    this.duelShips = { player, enemy };
+
+    const arena = new THREE.Group();
+    const wall = new THREE.Mesh(
+      new THREE.CylinderGeometry(ARENA_RADIUS, ARENA_RADIUS, 44, 96, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0x4f94a6,
+        transparent: true,
+        opacity: 0.07,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    wall.position.y = 14;
+    arena.add(wall);
+    const ringGeo = new THREE.RingGeometry(ARENA_RADIUS - 4, ARENA_RADIUS, 128);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ring = new THREE.Mesh(
+      ringGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x6fe3f2,
+        transparent: true,
+        opacity: 0.32,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    ring.position.y = 1.4;
+    arena.add(ring);
+    this.scene.add(arena);
+
+    const shellGeo = new THREE.SphereGeometry(0.42, 6, 5);
+    const shellMat = new THREE.MeshBasicMaterial({ color: 0xffd27a });
+    for (let i = 0; i < 48; i++) {
+      const shell = new THREE.Mesh(shellGeo, shellMat);
+      shell.visible = false;
+      shell.frustumCulled = false;
+      this.scene.add(shell);
+      this.shellPool.push(shell);
+    }
+  }
+
+  resetCameraDuel(duel: DuelState): void {
+    const p = duel.player;
+    const fx = Math.sin(p.yaw);
+    const fz = Math.cos(p.yaw);
+    this.camPos.set(p.x - fx * 68, p.y + 21, p.z - fz * 68);
+    this.camTarget.set(p.x + fx * 20, p.y + 4, p.z + fz * 20);
+    this.shake = 0;
+  }
+
+  projectPoint(x: number, y: number, z: number): { x: number; y: number; visible: boolean; infront: boolean } {
+    this.camera.updateMatrixWorld();
+    const local = this.tmpVec.set(x, y, z).applyMatrix4(this.camera.matrixWorldInverse);
+    const infront = local.z < 0;
+    const ndc = this.tmpVec2.set(x, y, z).project(this.camera);
+    const px = (ndc.x * 0.5 + 0.5) * window.innerWidth;
+    const py = (-ndc.y * 0.5 + 0.5) * window.innerHeight;
+    const visible = infront && Math.abs(ndc.x) <= 0.95 && Math.abs(ndc.y) <= 0.95;
+    return { x: px, y: py, visible, infront };
+  }
+
+  updateDuel(dt: number, duel: DuelState, time: number, storm: number, ampScale: number, flash: number): void {
+    const p = duel.player;
+    const e = duel.enemy;
+    const fx = Math.sin(p.yaw);
+    const fz = Math.cos(p.yaw);
+
+    const kPos = 1 - Math.exp(-4.5 * dt);
+    const kTgt = 1 - Math.exp(-7 * dt);
+    this.camPos.x += (p.x - fx * 68 - this.camPos.x) * kPos;
+    this.camPos.y += (p.y + 21 - this.camPos.y) * kPos;
+    this.camPos.z += (p.z - fz * 68 - this.camPos.z) * kPos;
+    const minCamY = sampleWave(this.waves, this.camPos.x, this.camPos.z, time, ampScale).y + 3;
+    if (this.camPos.y < minCamY) this.camPos.y = minCamY;
+
+    const aheadX = p.x + fx * 20;
+    const aheadY = p.y + 4;
+    const aheadZ = p.z + fz * 20;
+    const targetX = aheadX + (e.x - aheadX) * 0.3;
+    const targetY = aheadY + (e.y + 4 - aheadY) * 0.3;
+    const targetZ = aheadZ + (e.z - aheadZ) * 0.3;
+    this.camTarget.x += (targetX - this.camTarget.x) * kTgt;
+    this.camTarget.y += (targetY - this.camTarget.y) * kTgt;
+    this.camTarget.z += (targetZ - this.camTarget.z) * kTgt;
+
+    this.shake = Math.max(0, this.shake - dt * 2.4);
+    const sh = this.shake * this.shake;
+    this.camera.position.set(
+      this.camPos.x + (Math.random() - 0.5) * sh * 0.8,
+      this.camPos.y + (Math.random() - 0.5) * sh * 0.6,
+      this.camPos.z + (Math.random() - 0.5) * sh * 0.8,
+    );
+    this.camera.fov += (58 - this.camera.fov) * kPos;
+    this.camera.updateProjectionMatrix();
+    this.camera.lookAt(
+      this.camTarget.x + (Math.random() - 0.5) * sh * 0.3,
+      this.camTarget.y + (Math.random() - 0.5) * sh * 0.2,
+      this.camTarget.z + (Math.random() - 0.5) * sh * 0.3,
+    );
+
+    this.updateEnvironment(dt, time, storm, ampScale, flash, p.x, p.z);
+
+    const place = (group: THREE.Group, s: ShipState): void => {
+      const sink = s.sinkT;
+      group.position.set(s.x, s.y - sink * sink * 18, s.z);
+      group.rotation.y = s.yaw;
+      group.rotation.x = -s.pitch + sink * 0.3;
+      group.rotation.z = s.roll + sink * 1.1 * (s.side === 'player' ? 1 : -1);
+      group.visible = sink < 0.98;
+    };
+    if (this.duelShips) {
+      place(this.duelShips.player, p);
+      place(this.duelShips.enemy, e);
+    }
+
+    for (let i = 0; i < this.shellPool.length; i++) {
+      const mesh = this.shellPool[i];
+      const shl = duel.shells[i];
+      if (shl) {
+        mesh.visible = true;
+        mesh.position.set(shl.x, shl.y, shl.z);
+      } else {
+        mesh.visible = false;
+      }
+    }
+
+    // Simple stern wakes for both ships.
+    const ships = [p, e];
+    for (let si = 0; si < 2; si++) {
+      const s = ships[si];
+      if (s.dead || s.speed < 2) {
+        this.wakeAccumDuel[si] = 0;
+        continue;
+      }
+      this.wakeAccumDuel[si] += (8 + s.speed * 0.8) * dt;
+      const sxf = Math.sin(s.yaw);
+      const szf = Math.cos(s.yaw);
+      const rx = Math.cos(s.yaw);
+      const rz = -Math.sin(s.yaw);
+      while (this.wakeAccumDuel[si] >= 1) {
+        this.wakeAccumDuel[si] -= 1;
+        const i = this.wakeCursor;
+        this.wakeCursor = (this.wakeCursor + 1) % this.wakeLife.length;
+        const side = Math.random() < 0.5 ? -1 : 1;
+        const lateral = side * (2.5 + Math.random() * 2.5);
+        const o = i * 3;
+        this.wakePositions[o] = s.x - sxf * 15 + rx * lateral;
+        this.wakePositions[o + 1] = s.y - 0.2;
+        this.wakePositions[o + 2] = s.z - szf * 15 + rz * lateral;
+        this.wakeVel[o] = -sxf * (0.6 + Math.random()) + rx * side * 0.5;
+        this.wakeVel[o + 1] = 0.2 + Math.random() * 0.5;
+        this.wakeVel[o + 2] = -szf * (0.6 + Math.random()) + rz * side * 0.5;
+        this.wakeLife[i] = 0.9 + Math.random() * 0.9;
+      }
+    }
+    for (let i = 0; i < this.wakeLife.length; i++) {
+      if (this.wakeLife[i] <= 0) continue;
+      this.wakeLife[i] -= dt;
+      const o = i * 3;
+      if (this.wakeLife[i] <= 0) {
+        this.wakePositions[o + 1] = -999;
+        continue;
+      }
+      this.wakeVel[o + 1] -= 1.2 * dt;
+      this.wakePositions[o] += this.wakeVel[o] * dt;
+      this.wakePositions[o + 1] += this.wakeVel[o + 1] * dt;
+      this.wakePositions[o + 2] += this.wakeVel[o + 2] * dt;
+    }
+    (this.wake.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
 
     this.renderer.render(this.scene, this.camera);
   }

@@ -10,6 +10,7 @@ export default defineConfig({
       input: {
         index: `${root}index.html`,
         race: `${root}race.html`,
+        duel: `${root}duel.html`,
       },
     },
   },

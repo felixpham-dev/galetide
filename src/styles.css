@@ -493,6 +493,214 @@ button:active {
   word-break: break-all;
 }
 
+/* ---------- Duel greybox ---------- */
+
+#duel-hud {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.duel-hulls {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(680px, calc(100% - 32px));
+  display: flex;
+  gap: 18px;
+  padding: 10px 16px;
+  background: var(--glass);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  backdrop-filter: blur(10px);
+}
+
+.hull-block {
+  flex: 1;
+}
+
+.hull-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 5px;
+}
+
+.hull-head .value {
+  font-size: 15px;
+}
+
+.hull-bar {
+  height: 9px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.hull-fill {
+  height: 100%;
+  width: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #3fd3e6, #8ff0fc);
+  transition: width 0.1s linear;
+}
+
+.hull-fill.enemy {
+  background: linear-gradient(90deg, #ff7a5c, #ffb36b);
+}
+
+.hull-fill.low {
+  background: linear-gradient(90deg, #ff3b30, #ffb36b);
+}
+
+.duel-bottom {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.broadside {
+  width: 150px;
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  text-align: center;
+  background: var(--glass);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  backdrop-filter: blur(10px);
+}
+
+.pips {
+  display: flex;
+  gap: 6px;
+}
+
+.pips span {
+  width: 16px;
+  height: 8px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.pips span.ready {
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(111, 227, 242, 0.45);
+}
+
+.side-state {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--muted);
+}
+
+.broadside.fire {
+  border-color: rgba(90, 240, 140, 0.85);
+  box-shadow: 0 0 22px rgba(80, 230, 130, 0.32);
+}
+
+.broadside.fire .pips span.ready {
+  background: #6dff9d;
+  box-shadow: 0 0 10px rgba(90, 255, 150, 0.65);
+}
+
+.broadside.fire .side-state {
+  color: #7dffa8;
+}
+
+.ship-info {
+  width: 190px;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: var(--glass);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  backdrop-filter: blur(10px);
+}
+
+.info-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.ship-info .bar {
+  height: 7px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+#throttle-fill {
+  height: 100%;
+  width: 50%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), var(--warm));
+  transition: width 0.08s linear;
+}
+
+.vane {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  color: var(--accent);
+  font-size: 13px;
+}
+
+.vane span {
+  display: inline-block;
+}
+
+.duel-controls {
+  position: absolute;
+  left: 50%;
+  bottom: 4px;
+  transform: translateX(-50%);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: rgba(138, 163, 181, 0.75);
+  white-space: nowrap;
+}
+
+#enemy-arrow {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  font-size: 22px;
+  color: #ff7a5c;
+  text-shadow: 0 0 12px rgba(255, 90, 60, 0.6);
+}
+
+.duel-countdown {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  font-size: clamp(64px, 14vw, 140px);
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: var(--ink);
+  text-shadow: 0 8px 40px rgba(0, 0, 0, 0.65);
+}
+
 /* ---------- Touch ---------- */
 
 #touch {

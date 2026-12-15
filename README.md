@@ -19,6 +19,16 @@ How it works:
 - The **closeout wall** behind you keeps accelerating. When the gap hits zero you are swallowed; a hard landing is a wipeout. Either way, results come with **Save Postcard** (PNG) and **Copy Link** (`?seed=...#s=score`).
 - Best score is saved locally per swell.
 
+### Broadside Duel (greybox D1–D5)
+
+New mode at `/duel` (multi-page `duel.html`): 1v1 sailing duel against an AI ship in a storm arena. Greybox only — box tall ships, no art pass yet.
+
+- **W / S** — throttle target 0–100% · **A / D** — rudder (left / right)
+- **Space / click** — fire the loaded broadside that bears (target 60–120° off the bow, 25–150 m)
+- **R** — instant restart · **Esc** — pause
+- Hold a broadside on the enemy to fire; turn bow-on while reloading to deny theirs. 100 hull, 6 damage per ball, 4 guns/side, 5 s reload. First to sink the other wins.
+- Greybox go/kill gate (day 5) still needs a human playtest — see `docs/PIRATE_PIVOT.md` §8.
+
 ### Legacy mode
 
 The earlier 12-gate **Storm Race** is still available at [`race.html`](https://galetide.pages.dev/race.html) or by opening `?mode=race`. It has 12 gates (standard / narrow / amber crest gates), rock hazards with beacons, boost, extreme SURGE, combo, rival ghost and split deltas — see git history through commit `6d005d9` for its controls.
@@ -28,8 +38,8 @@ The earlier 12-gate **Storm Race** is still available at [`race.html`](https://g
 ```bash
 npm install
 npm run dev       # local dev server
-npm run check     # assert-based sim self-check (waves, boat, course, ghost, surf)
-npm run build     # tsc --noEmit && vite build → dist/ (index.html + race.html)
+npm run check     # assert-based sim self-check (waves, boat, course, ghost, surf, duel)
+npm run build     # tsc --noEmit && vite build → dist/ (index.html + race.html + duel.html)
 ```
 
 ## Deploy (Cloudflare Pages, free tier)

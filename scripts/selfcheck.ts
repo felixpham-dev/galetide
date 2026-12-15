@@ -3,12 +3,28 @@ import { mulberry32, hashSeed, dailySeed } from '../src/sim/rng.ts';
 import {
   makeWaveSet,
   makeOneWaveSet,
+  makeDuelWaveSet,
   sampleWave,
   WAVE_COUNT,
   G,
   type WaveSet,
 } from '../src/sim/waves.ts';
 import { makeSurf, stepSurf, SURF_FIXED_DT } from '../src/sim/surf.ts';
+import {
+  makeDuel,
+  stepDuel,
+  solveBallistic,
+  pickFireSide,
+  bearingTo,
+  DUEL_FIXED_DT,
+  ARENA_RADIUS,
+  BROADSIDE_RELOAD,
+  SHELL_SPEED,
+  SHIP_SPEED_MAX,
+  SINK_TIME,
+  wrapAngle,
+  type DuelState,
+} from '../src/sim/duel.ts';
 import { makeCourse, gateTest, gateCrossing, stormTargetFor, GATE_COUNT } from '../src/sim/course.ts';
 import { createBoat, stepBoat, FIXED_DT, type BoatState } from '../src/sim/boat.ts';
 import {
@@ -500,6 +516,310 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   approx(a.z, b.z, 1e-9, 'surf deterministic z');
   approx(a.score, b.score, 1e-9, 'surf deterministic score');
   approx(a.y, b.y, 1e-9, 'surf deterministic y');
+}
+
+// --- duel waves ---
+{
+  const dw = makeDuelWaveSet(20261215);
+  const dw2 = makeDuelWaveSet(20261215);
+  let chop = 0;
+  for (let i = 0; i < WAVE_COUNT; i++) {
+    chop += dw.q[i] * ((2 * Math.PI) / dw.wl[i]) * dw.amp[i];
+    ok(
+      dw.wl[i] === dw2.wl[i] && dw.amp[i] === dw2.amp[i] && dw.phase[i] === dw2.phase[i],
+      'duel wave set deterministic',
+    );
+  }
+  ok(chop < 1, `duel sum Q*k*A < 1 (${chop.toFixed(3)})`);
+  ok(dw.wl[0] > 110 && dw.wl[0] < 130, `duel dominant wavelength ~120m (${dw.wl[0].toFixed(1)})`);
+  const period = (2 * Math.PI) / Math.sqrt((G * 2 * Math.PI) / dw.wl[0]);
+  ok(period > 8, `duel dominant period > 8s (${period.toFixed(2)})`);
+  let maxAmp = 0;
+  for (let i = 0; i < WAVE_COUNT; i++) maxAmp += dw.amp[i];
+  const s = sampleWave(dw, 10, -20, 1.5, 0.9);
+  ok(Number.isFinite(s.y) && Math.abs(s.y) <= maxAmp * 0.9 + 0.01, 'duel wave sample bounded');
+}
+
+// --- duel sim ---
+{
+  const dw = makeDuelWaveSet(20261215);
+  const dt = DUEL_FIXED_DT;
+  const place = (d: DuelState, px: number, pz: number, pyaw: number, ex: number, ez: number, eyaw: number) => {
+    d.player.x = px;
+    d.player.z = pz;
+    d.player.yaw = pyaw;
+    d.player.speed = 0;
+    d.player.throttle = 0;
+    d.player.reloadPort = 0;
+    d.player.reloadStar = 0;
+    d.enemy.x = ex;
+    d.enemy.z = ez;
+    d.enemy.yaw = eyaw;
+    d.enemy.speed = 0;
+    d.enemy.throttle = 0;
+    d.enemy.reloadPort = 0;
+    d.enemy.reloadStar = 0;
+  };
+
+  // Initial layout: 110 m apart, bow-on, full hull, both batteries loaded.
+  const init = makeDuel(dw, 1);
+  approx(Math.hypot(init.enemy.x - init.player.x, init.enemy.z - init.player.z), 110, 0.01, 'duel starts 110m apart');
+  ok(init.player.hull === 100 && init.enemy.hull === 100, 'duel starts at full hull');
+  ok(init.player.reloadPort === 0 && init.enemy.reloadPort === 0, 'duel starts loaded');
+  approx(bearingTo(init.player, init.enemy.x, init.enemy.z), 0, 1e-6, 'duel starts bow-on');
+
+  // Broadside arc + range gating (port = +x at yaw 0).
+  {
+    const d = makeDuel(dw, 2);
+    place(d, 0, 0, 0, 80, 0, 0);
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 1, 'port broadside bears at +90 deg / 80m');
+    d.enemy.x = -80;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === -1, 'starboard broadside bears at -90 deg');
+    d.enemy.x = 0;
+    d.enemy.z = 80;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'bow-on target is outside broadside arc');
+    d.enemy.x = 0;
+    d.enemy.z = -80;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'stern-on target is outside broadside arc');
+    const r = 80;
+    d.enemy.x = r * Math.sin((60 * Math.PI) / 180);
+    d.enemy.z = r * Math.cos((60 * Math.PI) / 180);
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 1, 'arc includes 60 deg edge');
+    d.enemy.x = r * Math.sin((50 * Math.PI) / 180);
+    d.enemy.z = r * Math.cos((50 * Math.PI) / 180);
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'arc rejects 50 deg');
+    d.enemy.x = r * Math.sin((130 * Math.PI) / 180);
+    d.enemy.z = r * Math.cos((130 * Math.PI) / 180);
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'arc rejects 130 deg');
+    d.enemy.x = 10;
+    d.enemy.z = 0;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'range rejects target closer than 25m');
+    d.enemy.x = 200;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'range rejects target beyond 150m');
+    d.enemy.x = 140;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 1, 'range accepts 140m');
+  }
+
+  // Player fire: 4 guns, port reload 5s, starboard stays loaded.
+  {
+    const d = makeDuel(dw, 3);
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    const ev = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+    ok(ev.fired.length === 1 && ev.fired[0].owner === 'player' && ev.fired[0].side === 1, 'player fires port broadside');
+    ok(d.shells.length === 4, 'broadside spawns 4 shells');
+    approx(d.player.reloadPort, BROADSIDE_RELOAD, 1e-9, 'port reload starts at 5s');
+    ok(d.player.reloadStar === 0, 'starboard reload independent');
+    const ev2 = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+    ok(ev2.fired.length === 0, 'port cannot fire again while reloading');
+    // Rotate target to starboard; the other battery fires immediately.
+    d.enemy.x = -80;
+    d.enemy.z = 0;
+    const ev3 = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+    ok(ev3.fired.length === 1 && ev3.fired[0].side === -1, 'starboard fires while port reloads');
+    approx(d.player.reloadStar, BROADSIDE_RELOAD, 1e-6, 'starboard reload starts at 5s');
+    ok(d.player.reloadPort > 0 && d.player.reloadPort < BROADSIDE_RELOAD, 'port reload ticking down');
+  }
+
+  // Reload returns after 5.0s.
+  {
+    const d = makeDuel(dw, 4);
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+    for (let i = 0; i < 294; i++) stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+    ok(d.player.reloadPort > 0, 'reload not finished before 5s');
+    for (let i = 0; i < 10; i++) stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+    ok(d.player.reloadPort === 0, 'reload finishes after 5s');
+  }
+
+  // Ballistic solution with gravity.
+  {
+    const sol = solveBallistic(0, 2, 0, 80, 2, 0, SHELL_SPEED);
+    ok(sol !== null, 'ballistic solution exists');
+    if (sol) {
+      approx(Math.hypot(sol.vx, sol.vy, sol.vz), SHELL_SPEED, 1e-6, 'shell speed preserved');
+      const x = sol.vx * sol.time;
+      const y = 2 + sol.vy * sol.time - 0.5 * G * sol.time * sol.time;
+      approx(x, 80, 1e-4, 'ballistic lands at aim x');
+      approx(y, 2, 1e-4, 'ballistic lands at aim height');
+    }
+    const high = solveBallistic(0, 2, 0, 70, 12, 30, SHELL_SPEED);
+    ok(high !== null, 'elevated ballistic solution exists');
+    if (high) {
+      const t = high.time ?? 0;
+      const x = high.vx * t;
+      const y = 2 + high.vy * t - 0.5 * G * t * t;
+      const z = high.vz * t;
+      approx(x, 70, 1e-4, 'elevated ballistic x');
+      approx(y, 12, 1e-4, 'elevated ballistic y');
+      approx(z, 30, 1e-4, 'elevated ballistic z');
+      void t;
+    }
+    ok(solveBallistic(0, 2, 0, 0.1, 2, 0, SHELL_SPEED) === null, 'ballistic rejects near-zero range');
+  }
+
+  // Lead: moving target pulls shell velocity ahead along its motion.
+  {
+    const makeLead = (moving: boolean) => {
+      const d = makeDuel(dw, 555);
+      place(d, 0, 0, 0, 80, 0, 0);
+      d.ai.tick = 1e9;
+      d.enemy.reloadPort = 999;
+      d.enemy.reloadStar = 999;
+      d.enemy.speed = moving ? 5 : 0;
+      d.enemy.throttle = moving ? 5 / SHIP_SPEED_MAX : 0;
+      stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+      let sum = 0;
+      for (const sh of d.shells) sum += sh.vz;
+      return sum / Math.max(1, d.shells.length);
+    };
+    const stat = makeLead(false);
+    const move = makeLead(true);
+    ok(move - stat > 2, `lead adds forward velocity (${stat.toFixed(2)} -> ${move.toFixed(2)})`);
+  }
+
+  // Damage per hit, sinking, win.
+  {
+    const d = makeDuel(dw, 20261215);
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    let totalHits = 0;
+    let salvos = 0;
+    for (let s = 0; s < 40 && !d.enemy.dead; s++) {
+      d.player.reloadPort = 0;
+      d.player.reloadStar = 0;
+      const ev0 = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+      if (ev0.fired.length > 0) salvos++;
+      totalHits += ev0.hits.length;
+      for (let k = 0; k < 180 && !d.enemy.dead; k++) {
+        const ev = stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+        totalHits += ev.hits.length;
+      }
+    }
+    ok(salvos > 0, 'player salvos fired in damage test');
+    ok(totalHits > 0, 'shells hit the broadside target');
+    ok(totalHits <= 17, `enemy sunk within 17 hits (${totalHits})`);
+    ok(d.enemy.dead && d.outcome === 'win', 'enemy sinks and player wins');
+    ok(d.enemy.hull === Math.max(0, 100 - totalHits * 6), `each hit deals 6 damage (hull ${d.enemy.hull})`);
+    ok(d.player.hull === 100, 'enemy stayed silent while disabled');
+    const after = stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+    ok(after.fired.length === 0, 'no firing after outcome');
+    for (let i = 0; i < Math.ceil((SINK_TIME + 0.2) / dt); i++) {
+      stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+    }
+    ok(d.enemy.sinkT > 0.95, 'sinking completes in SINK_TIME');
+  }
+
+  // AI: approaches, presents broadside, fires; stays in arena; crosses while reloading.
+  {
+    const d = makeDuel(dw, 42);
+    let enemyFired = false;
+    let sawBroadside = false;
+    let maxR = 0;
+    for (let i = 0; i < 60 * 25; i++) {
+      const ev = stepDuel(d, { throttle: 0.3, rudder: 0, fire: false }, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) enemyFired = true;
+      if (d.ai.state === 'broadside') sawBroadside = true;
+      maxR = Math.max(maxR, Math.hypot(d.enemy.x, d.enemy.z));
+    }
+    ok(enemyFired, 'AI fires within 25s');
+    ok(sawBroadside, 'AI presents broadside');
+    ok(maxR <= ARENA_RADIUS + 1e-6, `AI stays inside arena (${maxR.toFixed(1)})`);
+  }
+
+  // AI reload-window: both batteries empty -> cross, reload done -> broadside.
+  {
+    const d = makeDuel(dw, 43);
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.ai.state = 'broadside';
+    d.ai.tick = 0;
+    d.enemy.reloadPort = 3;
+    d.enemy.reloadStar = 3;
+    const dirToPlayer = Math.atan2(d.player.x - d.enemy.x, d.player.z - d.enemy.z);
+    const yawBefore = d.enemy.yaw;
+    stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+    ok((d.ai.state as string) === 'cross', 'AI enters cross when both batteries reload');
+    ok(
+      Math.abs(wrapAngle(dirToPlayer - d.enemy.yaw)) < Math.abs(wrapAngle(dirToPlayer - yawBefore)),
+      'AI turns bow toward player while crossing',
+    );
+    d.enemy.reloadPort = 0;
+    d.ai.tick = 0;
+    stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+    ok((d.ai.state as string) === 'broadside', 'AI returns to broadside when a battery is ready');
+  }
+
+  // Arena clamp + boundary steer-in.
+  {
+    const d = makeDuel(dw, 44);
+    place(d, 0, 300, 0, 500, 0, Math.PI / 2);
+    d.ai.tick = 1e9;
+    d.enemy.speed = 11;
+    d.enemy.throttle = 1;
+    stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+    ok(Math.hypot(d.enemy.x, d.enemy.z) <= ARENA_RADIUS + 1e-6, 'arena clamps ships at radius');
+
+    const b = makeDuel(dw, 45);
+    place(b, 0, 315, 0, 315, 0, Math.PI / 2);
+    b.ai.tick = 0;
+    b.enemy.speed = 11;
+    b.enemy.throttle = 1;
+    let maxDotCenter = -1;
+    let maxR = 0;
+    for (let i = 0; i < 60 * 15; i++) {
+      stepDuel(b, { throttle: 0, rudder: 0, fire: false }, dt);
+      const r = Math.hypot(b.enemy.x, b.enemy.z);
+      maxR = Math.max(maxR, r);
+      const fx = Math.sin(b.enemy.yaw);
+      const fz = Math.cos(b.enemy.yaw);
+      if (r > 290) {
+        const dot = (fx * -b.enemy.x + fz * -b.enemy.z) / r;
+        if (dot > maxDotCenter) maxDotCenter = dot;
+      }
+    }
+    ok(maxR <= ARENA_RADIUS + 1e-6, 'AI stays inside arena wall');
+    ok(maxDotCenter > 0.8, `AI steers back toward center near boundary (${maxDotCenter.toFixed(2)})`);
+  }
+
+  // Buoyancy stays clamped and finite.
+  {
+    const d = makeDuel(dw, 46);
+    for (let i = 0; i < 600; i++) stepDuel(d, { throttle: 0.7, rudder: i < 300 ? 1 : -1, fire: false }, dt);
+    ok(Number.isFinite(d.player.y) && Number.isFinite(d.player.pitch) && Number.isFinite(d.player.roll), 'ship state finite');
+    ok(Math.abs(d.player.pitch) <= (10 * Math.PI) / 180 + 1e-9, 'pitch clamped to 10 deg');
+    ok(Math.abs(d.player.roll) <= (8 * Math.PI) / 180 + 1e-9, 'roll clamped to 8 deg');
+    ok(Math.hypot(d.player.x, d.player.z) <= ARENA_RADIUS + 1e-6, 'player clamped to arena');
+  }
+
+  // Determinism: same seed + same inputs => same state.
+  {
+    const run = () => {
+      const d = makeDuel(dw, 777);
+      for (let i = 0; i < 360; i++) {
+        stepDuel(
+          d,
+          { throttle: i < 180 ? 0.8 : 0.4, rudder: i < 100 ? 1 : i < 220 ? -1 : 0, fire: i === 30 || i === 250 },
+          dt,
+        );
+      }
+      return d;
+    };
+    const a = run();
+    const b = run();
+    approx(a.player.x, b.player.x, 1e-9, 'duel deterministic player x');
+    approx(a.player.z, b.player.z, 1e-9, 'duel deterministic player z');
+    approx(a.enemy.x, b.enemy.x, 1e-9, 'duel deterministic enemy x');
+    approx(a.enemy.hull, b.enemy.hull, 1e-9, 'duel deterministic hull');
+    ok(a.shells.length === b.shells.length, 'duel deterministic shells count');
+    approx(a.player.hull, b.player.hull, 1e-9, 'duel deterministic player hull');
+  }
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

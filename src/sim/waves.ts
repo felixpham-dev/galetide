@@ -81,6 +81,34 @@ export function makeOneWaveSet(seed: number): WaveSet {
   return set;
 }
 
+// Long, steep-free swell sized for 35 m tall ships (crests longer than the hull).
+const DUEL_WL = [120, 80, 48, 30, 20, 13];
+const DUEL_AMP = [1.7, 0.8, 0.45, 0.25, 0.14, 0.07];
+
+export function makeDuelWaveSet(seed: number): WaveSet {
+  const rnd = mulberry32(seed ^ 0x9e3779b9);
+  const wind = (rnd() - 0.5) * 0.6;
+  const set: WaveSet = {
+    dx: new Float32Array(WAVE_COUNT),
+    dz: new Float32Array(WAVE_COUNT),
+    amp: new Float32Array(WAVE_COUNT),
+    wl: new Float32Array(WAVE_COUNT),
+    q: new Float32Array(WAVE_COUNT),
+    phase: new Float32Array(WAVE_COUNT),
+  };
+  for (let i = 0; i < WAVE_COUNT; i++) {
+    const spread = 0.25 + i * 0.14;
+    const angle = wind + (rnd() - 0.5) * 2 * spread;
+    set.dx[i] = Math.sin(angle);
+    set.dz[i] = Math.cos(angle);
+    set.amp[i] = DUEL_AMP[i] * (0.95 + rnd() * 0.1);
+    set.wl[i] = DUEL_WL[i] * (0.95 + rnd() * 0.1);
+    set.q[i] = 0.66 + rnd() * 0.08;
+    set.phase[i] = rnd() * Math.PI * 2;
+  }
+  return set;
+}
+
 export function makeWaveSetFromSeedString(seed: string): WaveSet {
   let h = 2166136261;
   for (let i = 0; i < seed.length; i++) {

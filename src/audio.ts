@@ -124,6 +124,7 @@ export class GameAudio {
     airborne: boolean,
     extreme: boolean,
     dt: number,
+    engine = true,
   ): void {
     const ctx = this.ctx;
     if (!ctx || !this.oceanGain || !this.windGain || !this.rainGain || !this.engineGain) return;
@@ -145,7 +146,7 @@ export class GameAudio {
     }
     this.rainGain.gain.setTargetAtTime(Math.max(0, storm - 0.25) * 0.2, t, 0.3);
     this.engineGain.gain.setTargetAtTime(
-      airborne ? 0.02 : 0.045 + speedN * 0.05 + (boosting ? 0.04 : 0) + (extreme ? 0.06 : 0),
+      !engine ? 0 : airborne ? 0.02 : 0.045 + speedN * 0.05 + (boosting ? 0.04 : 0) + (extreme ? 0.06 : 0),
       t,
       0.08,
     );
@@ -259,6 +260,30 @@ export class GameAudio {
       osc.start(t + delay);
       osc.stop(t + delay + 0.35);
     }
+  }
+
+  cannon(power = 1): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const t = ctx.currentTime;
+    this.burst(0.55, 'lowpass', 260, 0.34 * power, 0.8);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(110, t);
+    osc.frequency.exponentialRampToValueAtTime(42, t + 0.35);
+    gain.gain.setValueAtTime(0.3 * power, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start(t);
+    osc.stop(t + 0.5);
+  }
+
+  hitWood(): void {
+    this.burst(0.22, 'bandpass', 480, 0.3, 1.4);
+    this.burst(0.12, 'highpass', 1800, 0.14, 0.7);
   }
 
   thunder(delay = 0.25): void {

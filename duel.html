@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0a1219" />
+    <meta
+      name="description"
+      content="GALETIDE — Broadside Duel. Greybox pirate ship duel in a storm."
+    />
+    <title>GALETIDE — Broadside Duel (Greybox)</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a1219'/%3E%3Cpath d='M3 20c4-5 8-5 12 0s8 5 14 0v4c-6 5-10 5-14 0s-8-5-12 0z' fill='%236fe3f2'/%3E%3C/svg%3E"
+    />
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+
+    <div id="duel-hud" hidden>
+      <div class="duel-hulls">
+        <div class="hull-block">
+          <div class="hull-head">
+            <span class="label">YOUR SHIP</span>
+            <span id="hull-player-num" class="value">100</span>
+          </div>
+          <div class="hull-bar"><div id="hull-player" class="hull-fill"></div></div>
+        </div>
+        <div class="hull-block enemy">
+          <div class="hull-head">
+            <span class="label">ENEMY</span>
+            <span id="hull-enemy-num" class="value">100</span>
+          </div>
+          <div class="hull-bar"><div id="hull-enemy" class="hull-fill enemy"></div></div>
+        </div>
+      </div>
+
+      <div class="duel-bottom">
+        <div id="port-box" class="broadside">
+          <span class="label">PORT</span>
+          <div id="port-pips" class="pips"><span></span><span></span><span></span><span></span></div>
+          <span id="port-state" class="side-state">READY</span>
+        </div>
+        <div class="ship-info">
+          <div class="info-row">
+            <span class="label">THROTTLE</span>
+            <span id="throttle-val" class="value">50%</span>
+          </div>
+          <div class="bar"><div id="throttle-fill"></div></div>
+          <div class="info-row">
+            <span id="duel-speed" class="value">0 kn</span>
+            <span id="duel-hdg" class="value">HDG 000°</span>
+            <span class="vane" title="Dominant sea direction"><span id="sea-vane">↑</span></span>
+          </div>
+        </div>
+        <div id="star-box" class="broadside">
+          <span class="label">STARBOARD</span>
+          <div id="star-pips" class="pips"><span></span><span></span><span></span><span></span></div>
+          <span id="star-state" class="side-state">READY</span>
+        </div>
+      </div>
+
+      <div id="enemy-arrow" hidden>▲</div>
+      <div id="duel-toast" class="toast"></div>
+      <div class="duel-controls">
+        W/S throttle · A/D steer · SPACE / click fire · R restart · ESC pause
+      </div>
+    </div>
+
+    <div id="countdown" class="duel-countdown" hidden>READY</div>
+
+    <div id="duel-pause" class="overlay" hidden>
+      <div class="panel">
+        <p class="sub">PAUSED</p>
+        <div class="actions">
+          <button id="resume-btn" class="primary">RESUME</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="duel-result" class="overlay" hidden>
+      <div class="panel">
+        <p class="sub" id="duel-result-sub">VICTORY</p>
+        <h2 id="duel-result-title">ENEMY SHIP SUNK</h2>
+        <div class="stats">
+          <div><span class="label">DUEL TIME</span><span id="res-time" class="value">—</span></div>
+          <div><span class="label">HULL LEFT</span><span id="res-hull" class="value">—</span></div>
+          <div><span class="label">SALVOS</span><span id="res-salvos" class="value">—</span></div>
+          <div><span class="label">HITS</span><span id="res-hits" class="value">—</span></div>
+        </div>
+        <div class="actions">
+          <button id="duel-again" class="primary">SAIL AGAIN</button>
+        </div>
+        <p class="status">R — instant rematch</p>
+      </div>
+    </div>
+
+    <script type="module" src="/src/duelMain.ts"></script>
+  </body>
+</html>
