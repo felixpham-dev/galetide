@@ -66,7 +66,7 @@
 
       <div class="duel-bottom">
         <div id="port-box" class="broadside">
-          <span class="label"><svg class="icon" aria-hidden="true"><use href="#i-cannon" /></svg>PORT</span>
+          <span class="label"><span class="dir-arrow" aria-hidden="true">◀</span><svg class="icon" aria-hidden="true"><use href="#i-cannon" /></svg>LEFT GUNS</span>
           <div id="port-pips" class="pips" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
           <span id="port-state" class="side-state">READY</span>
         </div>
@@ -85,7 +85,7 @@
           </div>
         </div>
         <div id="star-box" class="broadside">
-          <span class="label">STARBOARD<svg class="icon" aria-hidden="true"><use href="#i-cannon" /></svg></span>
+          <span class="label"><svg class="icon" aria-hidden="true"><use href="#i-cannon" /></svg>RIGHT GUNS<span class="dir-arrow" aria-hidden="true">▶</span></span>
           <div id="star-pips" class="pips" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
           <span id="star-state" class="side-state">READY</span>
         </div>
@@ -100,18 +100,63 @@
       </div>
       <div id="duel-toast" class="toast" role="status" aria-live="polite"></div>
       <div class="duel-controls">
-        W/S throttle · A/D steer · TAP SPACE/click = broadside · HOLD = double-shot · R restart · ESC pause
+        A/D steer · W/S speed · SPACE / click fire · HOLD = double · C camera
       </div>
     </div>
 
     <div id="countdown" class="duel-countdown" hidden>READY</div>
 
-    <div id="duel-pause" class="overlay" hidden role="dialog" aria-modal="true" aria-label="Paused">
-      <div class="panel">
+    <div id="duel-pause" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="pause-title">
+      <div class="panel" tabindex="-1">
         <svg class="panel-icon" aria-hidden="true"><use href="#i-compass" /></svg>
-        <p class="sub">PAUSED</p>
+        <p class="sub" id="pause-title">PAUSED</p>
         <div class="actions">
           <button id="resume-btn" class="primary">RESUME</button>
+          <button id="skip-practice-btn" class="secondary" type="button" hidden>SKIP PRACTICE</button>
+        </div>
+        <div id="pause-settings" class="pause-settings">
+          <div class="pause-row pause-row-toggle">
+            <button id="setting-casual" class="toggle-btn" type="button" aria-pressed="true">CASUAL ASSIST: ON</button>
+          </div>
+          <div class="pause-row">
+            <span class="pause-label" aria-hidden="true">QUALITY</span>
+            <div class="seg-group" role="group" aria-label="Quality">
+              <button id="quality-auto" class="seg-btn" type="button" aria-pressed="false">AUTO</button>
+              <button id="quality-high" class="seg-btn" type="button" aria-pressed="false">HIGH</button>
+              <button id="quality-medium" class="seg-btn" type="button" aria-pressed="false">MED</button>
+              <button id="quality-low" class="seg-btn" type="button" aria-pressed="false">LOW</button>
+            </div>
+          </div>
+          <div class="pause-row">
+            <span class="pause-label" aria-hidden="true">MOTION</span>
+            <div class="seg-group" role="group" aria-label="Motion">
+              <button id="motion-auto" class="seg-btn" type="button" aria-pressed="false">AUTO</button>
+              <button id="motion-reduce" class="seg-btn" type="button" aria-pressed="false">REDUCE</button>
+              <button id="motion-full" class="seg-btn" type="button" aria-pressed="false">FULL</button>
+            </div>
+          </div>
+          <div class="pause-row">
+            <span class="pause-label" aria-hidden="true">SHAKE</span>
+            <div class="seg-group" role="group" aria-label="Shake">
+              <button id="shake-off" class="seg-btn" type="button" aria-pressed="false">OFF</button>
+              <button id="shake-low" class="seg-btn" type="button" aria-pressed="false">LOW</button>
+              <button id="shake-full" class="seg-btn" type="button" aria-pressed="false">FULL</button>
+            </div>
+          </div>
+          <div class="pause-row">
+            <label class="pause-label" for="sound-range">SOUND</label>
+            <div class="sound-control">
+              <input id="sound-range" type="range" min="0" max="100" step="5" value="55" aria-label="Sound volume" />
+              <span id="sound-val" class="value">55</span>
+            </div>
+          </div>
+        </div>
+        <div id="pause-controls" class="pause-controls">
+          <p><strong>STANDARD</strong> — W/S or ↑/↓ throttle · A/D or ←/→ steer</p>
+          <p class="control-casual"><strong>CASUAL</strong> — auto-sail cruise; W boost · S brake · release = cruise</p>
+          <p><strong>SPACE / click</strong> — broadside · Hold 0.45s, release — double-shot</p>
+          <p><strong>Q/E</strong> look · <strong>C</strong> view (Chase/Wide/Tactical) · <strong>V</strong> recenter · <strong>Z/X</strong> zoom</p>
+          <p><strong>R</strong> restart · <strong>ESC</strong> pause · Mouse / left click fires only; it does not steer or aim.</p>
         </div>
       </div>
     </div>

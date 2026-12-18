@@ -3,8 +3,9 @@ import { GameView } from './render/scene.ts';
 import { GameAudio } from './audio.ts';
 import { makeDuelWaveSet } from './sim/waves.ts';
 import {
-  broadsideBears,
   bearingTo,
+  BROADSIDE_MIN_RANGE,
+  BROADSIDE_MAX_RANGE,
   CINDER_BLAST_RADIUS,
   DEFAULT_PLAYER_MODS,
   DOUBLE_HOLD_TIME,
@@ -12,6 +13,7 @@ import {
   lowHullTempestActive,
   lowHullThreshold,
   makeDuel,
+  playerBroadsideBears,
   stepDuel,
   wrapAngle,
   type BroadsideSide,
@@ -33,8 +35,10 @@ import {
 import { dailySeed } from './sim/rng.ts';
 import { GHOST_HZ, encodeGhost, ghostAt, type Ghost, type GhostSample } from './sim/ghost.ts';
 import {
+  DUEL_DAILY_CASUAL_KEY,
   DUEL_DAILY_KEY,
   DUEL_GHOST_MAX_SAMPLES,
+  DUEL_GHOST_VERSION,
   buildChallengeUrl,
   compareDuelResults,
   currentDailyStreak,
@@ -48,6 +52,37 @@ import {
   type DuelDailyState,
   type DuelOutcomeMeta,
 } from './sim/duelGhost.ts';
+import {
+  DUEL_CASUAL_KEY,
+  DUEL_MOTION_KEY,
+  DUEL_QUALITY_KEY,
+  DUEL_SHAKE_KEY,
+  DUEL_SOUND_KEY,
+  DUEL_ONBOARDED_KEY,
+  bootQuality,
+  commitPendingQuality,
+  effectiveReduceMotion,
+  encodeCasualMode,
+  encodeMotionPref,
+  encodeQualityPref,
+  encodeShakePref,
+  encodeSoundVolume,
+  makeQualityMonitor,
+  observeQualityFrame,
+  parseCasualMode,
+  parseMotionPref,
+  parseOnboarded,
+  parseQualityPref,
+  parseShakePref,
+  parseSoundVolume,
+  qualityPostfx,
+  setQualityPreference,
+  shakeScale,
+  type DuelMotionPref,
+  type DuelQualityPref,
+  type DuelQualityTier,
+  type DuelShakePref,
+} from './sim/duelSettings.ts';
 
 const ids = {
   canvas: 'scene',
@@ -106,6 +141,20 @@ const ids = {
   shareBtn: 'share-btn',
   postcardBtn: 'postcard-btn',
   shareStatus: 'share-status',
+  skipPracticeBtn: 'skip-practice-btn',
+  settingCasual: 'setting-casual',
+  qualityAuto: 'quality-auto',
+  qualityHigh: 'quality-high',
+  qualityMedium: 'quality-medium',
+  qualityLow: 'quality-low',
+  motionAuto: 'motion-auto',
+  motionReduce: 'motion-reduce',
+  motionFull: 'motion-full',
+  shakeOff: 'shake-off',
+  shakeLow: 'shake-low',
+  shakeFull: 'shake-full',
+  soundRange: 'sound-range',
+  soundVal: 'sound-val',
 } as const;
 function el(id: keyof typeof ids): HTMLElement {
   const found = document.getElementById(ids[id]);
@@ -124,18 +173,55 @@ const seed =
     ? parseInt(seedParam, 10)
     : (isRun ? 20261215 : todaySeed);
 const isDaily = !isRun && seed === todaySeed;
-const lowQuality =
-  params.get('low') === '1' ||
-  window.matchMedia('(pointer: coarse)').matches ||
+const lowOverride = params.get('low') === '1';
+const coarsePointer = window.matchMedia('(pointer: coarse)').matches;
+const lowCores =
   ((navigator as Navigator & { hardwareConcurrency?: number }).hardwareConcurrency ?? 8) <= 4;
+let qualityPref: DuelQualityPref = parseQualityPref(readStoredRaw(DUEL_QUALITY_KEY));
+if (lowOverride) qualityPref = 'low';
+let currentQualityTier: DuelQualityTier = bootQuality(qualityPref, {
+  lowOverride,
+  coarse: coarsePointer,
+  lowCores,
+});
+const qualityMonitor = makeQualityMonitor(qualityPref, currentQualityTier);
+let motionPref: DuelMotionPref = parseMotionPref(readStoredRaw(DUEL_MOTION_KEY));
+let shakePref: DuelShakePref = parseShakePref(readStoredRaw(DUEL_SHAKE_KEY));
+let soundVolume = parseSoundVolume(readStoredRaw(DUEL_SOUND_KEY));
+let casualMode = parseCasualMode(readStoredRaw(DUEL_CASUAL_KEY));
+let onboarded = parseOnboarded(readStoredRaw(DUEL_ONBOARDED_KEY));
+const osMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+let reducedMotionActive = false;
+let linkCasualLock: boolean | null = null;
+const skipPracticeParam = params.get('practice') === '0';
+const forcePractice = params.get('practice') === '1';
+const hasFixedChallenge = isRun || location.hash.length > 1 || !!seedParam;
+let practiceMode =
+  !skipPracticeParam && !hasFixedChallenge && (forcePractice || !onboarded);
+let attemptCasual = !isRun && casualMode;
 
 const waves = makeDuelWaveSet(seed);
 const view = new GameView(el('canvas') as unknown as HTMLCanvasElement, waves);
-view.enableDuel({ low: lowQuality, postfx: !lowQuality });
+view.enableDuel({ low: currentQualityTier === 'low', postfx: qualityPostfx(currentQualityTier) });
+view.setDuelQuality(currentQualityTier);
 const audio = new GameAudio();
 
 const STORM = 0.85;
 
+function readStoredRaw(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function writeStoredRaw(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Storage unavailable; settings still apply for this page.
+  }
+}
 function readStoredInt(key: string): number | null {
   try {
     const raw = localStorage.getItem(key);
@@ -154,7 +240,7 @@ function writeStoredInt(key: string, value: number): void {
   }
 }
 
-let duel: DuelState = makeDuel(waves, seed, { hazards: true });
+let duel: DuelState = makeDuel(waves, seed, { hazards: true, casual: !isRun && casualMode });
 let phase: 'countdown' | 'racing' | 'sinking' | 'over' | 'refit' = 'countdown';
 let countdown = 1.5;
 let countdownTotal = 1.5;
@@ -192,6 +278,15 @@ let barkTimer = 0;
 let stageStarts = 0;
 let sessionTime = 0;
 const keys = new Set<string>();
+let camMode: 'chase' | 'wide' | 'tactical' = 'chase';
+let camLook = 0;
+let camZoom = 1;
+let coachActive = false;
+let coachOn = false;
+let coachStage = 0;
+let coachLine = -1;
+let coachLineShownAt = 0;
+let qualityWarmupUntil = 0;
 
 let runStage = 0;
 let runHull = 100;
@@ -204,23 +299,24 @@ function persistRun(): void {
   writeStoredInt(RUN_STREAK_KEY, runStreak);
 }
 
-function readDailyState(): DuelDailyState {
+function readDailyState(key: string): DuelDailyState {
   try {
-    const raw = localStorage.getItem(DUEL_DAILY_KEY);
+    const raw = localStorage.getItem(key);
     return raw ? normalizeDailyState(JSON.parse(raw)) : emptyDailyState();
   } catch {
     return emptyDailyState();
   }
 }
-function persistDaily(): void {
+function persistDaily(key: string, state: DuelDailyState): void {
   try {
-    localStorage.setItem(DUEL_DAILY_KEY, JSON.stringify(dailyState));
+    localStorage.setItem(key, JSON.stringify(state));
   } catch {
     // Storage unavailable; daily state still lives in memory for this page.
   }
 }
 
-let dailyState: DuelDailyState = readDailyState();
+let dailyState: DuelDailyState = readDailyState(DUEL_DAILY_KEY);
+let dailyCasualState: DuelDailyState = readDailyState(DUEL_DAILY_CASUAL_KEY);
 let raceTime = 0;
 let ghostSamples: GhostSample[] = [];
 let ghostSampleAcc = 0;
@@ -228,6 +324,7 @@ let ghostDuration = 0;
 let incoming: DecodedDuelChallenge = {
   version: null,
   versionOk: false,
+  assisted: false,
   result: null,
   ghost: null,
   ghostCode: null,
@@ -239,6 +336,42 @@ let shareUrl = '';
 let shareUrlPromise: Promise<string> | null = null;
 let shareGhostIncluded = false;
 
+function useCasualForAttempt(): boolean {
+  if (isRun) return false;
+  if (linkCasualLock !== null) return linkCasualLock;
+  return casualMode;
+}
+
+function applyComfort(): void {
+  reducedMotionActive = effectiveReduceMotion(motionPref, osMotionQuery.matches);
+  document.documentElement.dataset.motion = reducedMotionActive ? 'reduce' : 'full';
+  view.setDuelComfort(reducedMotionActive, shakeScale(shakePref));
+  if (reducedMotionActive) {
+    hitStop = 0;
+    hitStopCooldown = 0;
+  }
+}
+
+function markOnboarded(): void {
+  if (onboarded) return;
+  onboarded = true;
+  writeStoredRaw(DUEL_ONBOARDED_KEY, '1');
+}
+function finishPractice(): void {
+  if (!practiceMode) return;
+  markOnboarded();
+  practiceMode = false;
+}
+
+function flushPendingQuality(): void {
+  const next = commitPendingQuality(qualityMonitor, performance.now());
+  if (!next) return;
+  currentQualityTier = next;
+  view.setDuelQuality(next);
+  if (phase === 'over' || phase === 'racing') showToast(`QUALITY: ${next.toUpperCase()}`);
+  updatePauseUI();
+}
+
 function updateModeTag(): void {
   const tag = el('modeTag');
   if (isRun) {
@@ -246,12 +379,16 @@ function updateModeTag(): void {
     return;
   }
   tag.hidden = false;
-  if (isDaily) {
+  const casualNow = duel.playerCasual;
+  if (practiceMode) {
+    tag.textContent = `PRACTICE · ROOKIE${casualNow ? ' · CASUAL' : ''}`;
+  } else if (isDaily) {
     const label = dailyDateLabel(seed) ?? String(seed);
-    const streak = currentDailyStreak(dailyState, todaySeed);
-    tag.textContent = `DAILY DUEL · ${label}${streak > 0 ? ` · STREAK ${streak}` : ''}`;
+    const state = attemptCasual ? dailyCasualState : dailyState;
+    const streak = currentDailyStreak(state, todaySeed);
+    tag.textContent = `${attemptCasual ? 'CASUAL DAILY' : 'DAILY DUEL'} · ${label}${streak > 0 ? ` · STREAK ${streak}` : ''}`;
   } else {
-    tag.textContent = `BROADSIDE DUEL · SEED ${seed}`;
+    tag.textContent = `BROADSIDE DUEL · SEED ${seed}${casualNow ? ' · CASUAL' : ''}`;
   }
   tag.classList.toggle('daily', isDaily);
 }
@@ -269,6 +406,7 @@ function updateChallengeBanner(): void {
   } else {
     text = 'GHOST CHALLENGE — REPLAY';
   }
+  if (incoming.assisted) text += ' · CASUAL';
   if (incomingGhost) text += ' · GHOST SHIP ABOARD';
   else if (incoming.ghostDropped) text += ' · RESULT ONLY';
   b.textContent = text;
@@ -286,15 +424,16 @@ function currentMeta(outcome: 'win' | 'lose'): DuelOutcomeMeta {
 }
 
 function prepareShareLink(): void {
-  if (isRun || duel.outcome === null) {
+  if (isRun || practiceMode || duel.outcome === null) {
     shareUrl = '';
     shareUrlPromise = null;
     shareGhostIncluded = false;
     return;
   }
   const meta = currentMeta(duel.outcome);
+  const assisted = attemptCasual;
   const base = `${location.origin}${location.pathname}`;
-  const fallback = buildChallengeUrl(base, seed, meta, null);
+  const fallback = buildChallengeUrl(base, seed, meta, null, { assisted });
   shareUrl = fallback.url;
   shareGhostIncluded = false;
   const samples = ghostSamples;
@@ -306,7 +445,7 @@ function prepareShareLink(): void {
   shareUrlPromise = encodeGhost(samples, duration)
     .catch(() => null)
     .then((code) => {
-      const built = buildChallengeUrl(base, seed, meta, code);
+      const built = buildChallengeUrl(base, seed, meta, code, { assisted });
       shareUrl = built.url;
       shareGhostIncluded = built.ghostIncluded;
       return built.url;
@@ -476,6 +615,7 @@ async function loadIncomingChallenge(): Promise<void> {
     incoming = {
       version: null,
       versionOk: false,
+      assisted: false,
       result: null,
       ghost: null,
       ghostCode: null,
@@ -484,6 +624,166 @@ async function loadIncomingChallenge(): Promise<void> {
   }
   incomingMeta = incoming.result;
   incomingGhost = incoming.versionOk ? incoming.ghost : null;
+  linkCasualLock = incoming.versionOk ? incoming.assisted : null;
+}
+
+function setPressed(btn: HTMLElement, pressed: boolean): void {
+  btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+}
+
+function updatePauseUI(): void {
+  const casualBtn = el('settingCasual') as HTMLButtonElement;
+  const casualLocked = isRun || linkCasualLock !== null || practiceMode;
+  const shownCasual = practiceMode ? true : useCasualForAttempt();
+  casualBtn.hidden = isRun;
+  casualBtn.disabled = casualLocked;
+  casualBtn.textContent = practiceMode
+    ? 'CASUAL ASSIST: PRACTICE'
+    : `CASUAL ASSIST: ${shownCasual ? 'ON' : 'OFF'}`;
+  setPressed(casualBtn, shownCasual);
+  el('skipPracticeBtn').hidden = !practiceMode || isRun;
+
+  const qPref: DuelQualityPref = lowOverride ? 'low' : qualityPref;
+  const qualityButtons: [keyof typeof ids, DuelQualityPref][] = [
+    ['qualityAuto', 'auto'],
+    ['qualityHigh', 'high'],
+    ['qualityMedium', 'medium'],
+    ['qualityLow', 'low'],
+  ];
+  for (const [key, pref] of qualityButtons) {
+    const btn = el(key) as HTMLButtonElement;
+    setPressed(btn, qPref === pref);
+    btn.disabled = lowOverride;
+  }
+  const motionButtons: [keyof typeof ids, DuelMotionPref][] = [
+    ['motionAuto', 'auto'],
+    ['motionReduce', 'reduce'],
+    ['motionFull', 'full'],
+  ];
+  for (const [key, pref] of motionButtons) setPressed(el(key), motionPref === pref);
+  const shakeButtons: [keyof typeof ids, DuelShakePref][] = [
+    ['shakeOff', 'off'],
+    ['shakeLow', 'low'],
+    ['shakeFull', 'full'],
+  ];
+  for (const [key, pref] of shakeButtons) setPressed(el(key), shakePref === pref);
+  (el('soundRange') as HTMLInputElement).value = String(soundVolume);
+  el('soundVal').textContent = String(soundVolume);
+}
+
+function chooseQuality(pref: DuelQualityPref): void {
+  if (lowOverride) return;
+  qualityPref = pref;
+  writeStoredRaw(DUEL_QUALITY_KEY, encodeQualityPref(pref));
+  const tier = setQualityPreference(qualityMonitor, pref, performance.now());
+  if (tier) {
+    currentQualityTier = tier;
+    view.setDuelQuality(tier);
+  }
+  updatePauseUI();
+}
+function chooseMotion(pref: DuelMotionPref): void {
+  motionPref = pref;
+  writeStoredRaw(DUEL_MOTION_KEY, encodeMotionPref(pref));
+  applyComfort();
+  updatePauseUI();
+}
+function chooseShake(pref: DuelShakePref): void {
+  shakePref = pref;
+  writeStoredRaw(DUEL_SHAKE_KEY, encodeShakePref(pref));
+  applyComfort();
+  updatePauseUI();
+}
+function setSoundVolume(volume: number): void {
+  soundVolume = parseSoundVolume(encodeSoundVolume(volume));
+  writeStoredRaw(DUEL_SOUND_KEY, encodeSoundVolume(soundVolume));
+  audio.setVolume(soundVolume / 100);
+  updatePauseUI();
+}
+function chooseCasual(on: boolean): void {
+  if (isRun || linkCasualLock !== null || practiceMode) return;
+  casualMode = on;
+  writeStoredRaw(DUEL_CASUAL_KEY, encodeCasualMode(on));
+  document.body.classList.toggle('casual-mode', casualMode);
+  updatePauseUI();
+}
+
+function coachEnabled(): boolean {
+  if (isRun || location.hash.length > 1 || seedParam) return false;
+  if (params.get('tips') === '1') return true;
+  return practiceMode;
+}
+
+function hideCoachLine(): void {
+  el('captainBark').hidden = true;
+  el('captainBark').classList.remove('coach');
+  coachLine = -1;
+  coachActive = false;
+}
+
+function showCoachLine(stage: number): void {
+  const bark = el('captainBark');
+  const lines = attemptCasual
+    ? [
+        'Auto-sail holds cruise — W boosts, S brakes. A/D steers.',
+        'When a gun panel says FIRE, press SPACE or click.',
+        'Hold SPACE or click, then release, to fire a double-shot.',
+      ]
+    : [
+        'W/S sets speed, A/D steers. Keep a broadside toward the enemy.',
+        'When a gun panel says FIRE, press SPACE or click.',
+        'Hold SPACE or click, then release, to fire a double-shot.',
+      ];
+  bark.textContent = lines[stage] ?? '';
+  bark.classList.add('coach');
+  bark.hidden = false;
+  coachLine = stage;
+  coachActive = true;
+}
+
+function updateCoach(): void {
+  if (isRun || phase !== 'racing' || paused || !coachOn) return;
+  if (coachStage >= 3) return;
+  if (salvos >= 3 || raceTime >= 45) {
+    hideCoachLine();
+    coachStage = 3;
+    markOnboarded();
+    return;
+  }
+  if (coachStage === 0) {
+    if (coachLine !== 0) {
+      showCoachLine(0);
+      coachLineShownAt = raceTime;
+    }
+    if (raceTime - coachLineShownAt >= 4.5 || salvos > 0) {
+      hideCoachLine();
+      coachStage = 1;
+    }
+  } else if (coachStage === 1) {
+    if (coachLine !== 1) {
+      showCoachLine(1);
+      coachLineShownAt = raceTime;
+    }
+    if (salvos > 0) {
+      hideCoachLine();
+      coachStage = lastPlayerShotDouble ? 3 : 2;
+      if (coachStage >= 3) markOnboarded();
+    } else if (raceTime - coachLineShownAt >= 6) {
+      hideCoachLine();
+      coachStage = 3;
+      markOnboarded();
+    }
+  } else if (coachStage === 2) {
+    if (coachLine !== 2) {
+      showCoachLine(2);
+      coachLineShownAt = raceTime;
+    }
+    if (raceTime - coachLineShownAt >= 5.5 || salvos >= 3) {
+      hideCoachLine();
+      coachStage = 3;
+      markOnboarded();
+    }
+  }
 }
 
 function showToast(text: string, cls?: 'ahead' | 'behind' | 'perfect' | 'miss' | 'rake'): void {
@@ -518,16 +818,38 @@ function cancelHold(): void {
   fireChargeReadySent = false;
 }
 
+let frameAcc = 0;
+const SINK_DURATION = 1.2;
+const SINK_SKIP_AFTER = 0.3;
+
+function finishSink(): void {
+  if (phase !== 'sinking') return;
+  phase = 'over';
+  frameAcc = 0;
+  hitStop = 0;
+  sinkAudioPending = false;
+  showResult();
+}
+
 function startStage(initial = false): void {
+  flushPendingQuality();
   stageStarts++;
+  attemptCasual = practiceMode ? true : useCasualForAttempt();
   if (isRun) {
     duel = makeDuel(waves, stageSeed(seed, runStage), stageDuelOptions(runStage, runHull, runMods));
+  } else if (practiceMode) {
+    duel = makeDuel(waves, seed, {
+      casual: attemptCasual,
+      difficulty: 'rookie',
+      grace: 6,
+      hazards: false,
+    });
   } else {
-    duel = makeDuel(waves, seed, { hazards: true });
+    duel = makeDuel(waves, seed, { hazards: true, casual: attemptCasual });
   }
   view.setDuelEnemyKind(duel.preset.kind);
   phase = 'countdown';
-  countdown = initial ? 1.5 : 0.8;
+  countdown = initial ? 0.9 : 0.35;
   countdownTotal = countdown;
   paused = false;
   throttleTarget = 0.5;
@@ -564,8 +886,18 @@ function startStage(initial = false): void {
   fuseLitNotified = false;
   fuseAnnounced = false;
   barkTimer = isRun ? 6.0 : 0;
+  camMode = 'chase';
+  camLook = 0;
+  camZoom = 1;
+  coachOn = coachEnabled();
+  coachStage = 0;
+  coachLine = -1;
+  coachActive = false;
+  qualityWarmupUntil = performance.now() + 1500;
+  document.body.classList.toggle('casual-mode', !isRun && attemptCasual);
   view.setDuelGhost(null);
   view.resetCameraDuel(duel);
+  view.setDuelCamera(camMode, camLook, camZoom);
   el('hud').hidden = false;
   el('result').hidden = true;
   el('result').dataset.outcome = '';
@@ -586,20 +918,22 @@ function startStage(initial = false): void {
   el('resDaily').hidden = true;
   el('resChallenge').hidden = true;
   el('shareStatus').textContent = '';
-  el('shareBtn').hidden = isRun;
-  el('postcardBtn').hidden = false;
+  el('shareBtn').hidden = isRun || practiceMode;
+  el('postcardBtn').hidden = practiceMode;
+  const bark = el('captainBark');
+  bark.classList.remove('coach');
   if (isRun) {
     el('runHud').hidden = false;
-    const bark = el('captainBark');
     bark.textContent = RUN_STAGES[runStage].intro;
     bark.hidden = false;
   } else {
     el('runHud').hidden = true;
-    el('captainBark').hidden = true;
+    bark.hidden = true;
   }
   updateRunHud();
   updateModeTag();
   updateChallengeBanner();
+  updatePauseUI();
   updateHud();
   (document.activeElement as HTMLElement | null)?.blur?.();
 }
@@ -609,15 +943,17 @@ function restart(initial = false): void {
     runStage = 0;
     runHull = 100;
     runMods = { ...DEFAULT_PLAYER_MODS };
+  } else if (practiceMode && phase === 'over') {
+    finishPractice();
   }
   startStage(initial);
 }
 
 function requestHitStop(ms: number): void {
-  if (phase !== 'racing') return;
+  if (phase !== 'racing' || reducedMotionActive) return;
   if (hitStopCooldown > 0) return;
   hitStop = Math.max(hitStop, ms / 1000);
-  hitStopCooldown = 0.12;
+  hitStopCooldown = 0.06;
 }
 
 function handleEvents(events: DuelEvents): void {
@@ -737,22 +1073,23 @@ function handleEvents(events: DuelEvents): void {
   }
 
   if (events.hits.length > 0 || events.explosions.length > 0) {
-    let stopMs = 25;
+    let stopMs = 10;
     const lethal = duel.enemy.dead || duel.enemy.hull <= 0 || duel.player.dead || duel.player.hull <= 0;
-    if (lethal) stopMs = 80;
-    else if (events.explosions.length > 0) stopMs = 50;
-    else if (enemyHitCount > 0 && lastPlayerShotDouble) stopMs = 50;
+    if (lethal) stopMs = 35;
+    else if (events.explosions.length > 0) stopMs = 20;
+    else if (enemyHitCount > 0 && lastPlayerShotDouble) stopMs = 20;
     requestHitStop(stopMs);
   }
 }
 
 function showResult(): void {
   const win = duel.outcome === 'win';
+  flushPendingQuality();
   cancelHold();
   sinkAudioPending = false;
   fireQueued = false;
   fireQueuedDouble = false;
-  el('captainBark').hidden = true;
+  hideCoachLine();
   el('fireCharge').hidden = true;
   el('fireCharge').classList.remove('ready');
 
@@ -826,6 +1163,34 @@ function showResult(): void {
     return;
   }
 
+  if (practiceMode) {
+    markOnboarded();
+    el('result').dataset.outcome = win ? 'win' : 'loss';
+    el('resultSub').textContent = 'DRILL COMPLETE';
+    el('resultTitle').textContent = win ? 'YOU HAVE THE HELM' : 'KEEP YOUR FEET';
+    el('resCaptain').textContent = win
+      ? 'Practice rules: Rookie gunner, no hazards. Now try it against a live ship.'
+      : 'Practice rules: Rookie gunner, no hazards. Sail again when ready.';
+    el('resCaptain').hidden = false;
+    el('resStamp').hidden = true;
+    el('duelAgain').textContent = 'SAIL REAL DUEL';
+    el('resTime').textContent = `${raceTime.toFixed(1)}s`;
+    el('resHull').textContent = String(Math.max(0, Math.round(duel.player.hull)));
+    el('resSalvos').textContent = String(salvos);
+    el('resHits').textContent = String(hits);
+    el('resDaily').hidden = true;
+    el('resChallenge').hidden = true;
+    el('challengeBanner').hidden = true;
+    el('shareBtn').hidden = true;
+    el('postcardBtn').hidden = true;
+    el('shareStatus').textContent = '';
+    updateModeTag();
+    el('result').hidden = false;
+    audio.stinger(win);
+    el('duelAgain').focus();
+    return;
+  }
+
   el('resultSub').textContent = win ? 'VICTORY' : 'DEFEATED';
   el('resultTitle').textContent = win ? 'ENEMY SHIP SUNK' : 'YOUR SHIP SANK';
   el('result').dataset.outcome = win ? 'win' : 'loss';
@@ -839,29 +1204,41 @@ function showResult(): void {
 
   const meta = currentMeta(win ? 'win' : 'lose');
   if (isDaily) {
-    const rec = recordDailyResult(dailyState, todaySeed, meta.outcome, raceTime, meta.hull);
-    dailyState = rec.state;
-    persistDaily();
-    const first = dailyState.firstWin ? 'WIN' : 'LOSS';
-    const firstTime = dailyState.firstTime !== null ? ` ${dailyState.firstTime.toFixed(1)}s` : '';
+    const state = attemptCasual ? dailyCasualState : dailyState;
+    const rec = recordDailyResult(state, todaySeed, meta.outcome, raceTime, meta.hull);
+    if (attemptCasual) dailyCasualState = rec.state;
+    else dailyState = rec.state;
+    persistDaily(attemptCasual ? DUEL_DAILY_CASUAL_KEY : DUEL_DAILY_KEY, rec.state);
+    const first = rec.state.firstWin ? 'WIN' : 'LOSS';
+    const firstTime = rec.state.firstTime !== null ? ` ${rec.state.firstTime.toFixed(1)}s` : '';
+    const prefix = attemptCasual ? 'CASUAL DAILY' : 'DAILY';
+    const streakLabel = attemptCasual ? 'CASUAL STREAK' : 'STREAK';
     el('resDaily').textContent = rec.counted
-      ? `DAILY FIRST TRY — ${first} ${raceTime.toFixed(1)}s · HULL ${meta.hull} · STREAK ${dailyState.streak}`
-      : `DAILY PRACTICE — first try ${first}${firstTime} · STREAK ${dailyState.streak}`;
+      ? `${prefix} FIRST TRY — ${first} ${raceTime.toFixed(1)}s · HULL ${meta.hull} · ${streakLabel} ${rec.state.streak}`
+      : `${attemptCasual ? 'CASUAL' : 'DAILY'} PRACTICE — first try ${first}${firstTime} · ${streakLabel} ${rec.state.streak}`;
     el('resDaily').hidden = false;
   } else {
     el('resDaily').hidden = true;
   }
   if (incomingMeta) {
-    const cmp = compareDuelResults(meta, incomingMeta);
-    const target = `${incomingMeta.outcome === 'win' ? 'WIN' : 'LOSS'} · ${incomingMeta.time.toFixed(1)}s · ${incomingMeta.hull} hull`;
     const line = el('resChallenge');
-    line.className = `res-challenge${cmp > 0 ? ' win' : cmp < 0 ? ' loss' : ''}`;
-    line.textContent =
-      cmp > 0
-        ? `GHOST BEATEN — you ${raceTime.toFixed(1)}s / ${meta.hull} hull vs ghost ${target}`
-        : cmp < 0
-          ? `GHOST WON — you ${raceTime.toFixed(1)}s / ${meta.hull} hull vs ghost ${target}`
-          : `GHOST TIED — ${target}`;
+    if (incoming.versionOk && incoming.version === DUEL_GHOST_VERSION && incoming.assisted === attemptCasual) {
+      const cmp = compareDuelResults(meta, incomingMeta);
+      const target = `${incomingMeta.outcome === 'win' ? 'WIN' : 'LOSS'} · ${incomingMeta.time.toFixed(1)}s · ${incomingMeta.hull} hull`;
+      line.className = `res-challenge${cmp > 0 ? ' win' : cmp < 0 ? ' loss' : ''}`;
+      line.textContent =
+        cmp > 0
+          ? `GHOST BEATEN — you ${raceTime.toFixed(1)}s / ${meta.hull} hull vs ghost ${target}`
+          : cmp < 0
+            ? `GHOST WON — you ${raceTime.toFixed(1)}s / ${meta.hull} hull vs ghost ${target}`
+            : `GHOST TIED — ${target}`;
+    } else {
+      line.className = 'res-challenge';
+      line.textContent =
+        incoming.versionOk && incoming.version === DUEL_GHOST_VERSION
+          ? 'GHOST RESULT — UNRANKED (different ruleset)'
+          : 'GHOST RESULT — UNRANKED (incompatible version)';
+    }
     line.hidden = false;
   } else {
     el('resChallenge').hidden = true;
@@ -878,6 +1255,26 @@ function showResult(): void {
   el('duelAgain').focus();
 }
 
+function sideCue(
+  side: BroadsideSide,
+  ang: number,
+  minA: number,
+  maxA: number,
+): { angleBearing: boolean; deg: number; turn: 'LEFT' | 'RIGHT' } {
+  const eps = 1e-9;
+  const a = side === 1 ? ang : -ang;
+  const angleBearing = a >= minA - eps && a <= maxA + eps;
+  let aim: number;
+  if (side === 1) aim = ang < minA ? minA : ang > maxA ? maxA : ang;
+  else aim = ang > -minA ? -minA : ang < -maxA ? -maxA : ang;
+  const delta = wrapAngle(ang - aim);
+  return {
+    angleBearing,
+    deg: Math.max(1, Math.round((Math.abs(delta) * 180) / Math.PI)),
+    turn: delta >= 0 ? 'LEFT' : 'RIGHT',
+  };
+}
+
 function renderSide(
   ship: ShipState,
   enemy: ShipState,
@@ -888,7 +1285,10 @@ function renderSide(
 ): void {
   const reload = side === 1 ? ship.reloadPort : ship.reloadStar;
   const loaded = reload <= 0;
-  const bears = broadsideBears(ship, enemy.x, enemy.z, side);
+  const bears = playerBroadsideBears(duel, enemy.x, enemy.z, side);
+  const ang = bearingTo(ship, enemy.x, enemy.z);
+  const dist = Math.hypot(enemy.x - ship.x, enemy.z - ship.z);
+  const cue = sideCue(side, ang, duel.hand.minAngle, duel.hand.maxAngle);
   setPips(pipsKey, loaded);
   const box = el(boxKey);
   box.classList.toggle('fire', loaded && bears);
@@ -902,13 +1302,14 @@ function renderSide(
         : doubleReload.enemy.star;
   box.classList.toggle('double-reload', isDouble);
   if (loaded) {
-    if (bears) {
-      el(stateKey).textContent = 'FIRE';
+    if (!cue.angleBearing) {
+      el(stateKey).textContent = `TURN ${cue.turn} ${cue.deg}°`;
+    } else if (dist < BROADSIDE_MIN_RANGE) {
+      el(stateKey).textContent = 'TOO CLOSE';
+    } else if (dist > BROADSIDE_MAX_RANGE) {
+      el(stateKey).textContent = 'TOO FAR';
     } else {
-      const toT = Math.atan2(enemy.x - ship.x, enemy.z - ship.z);
-      const desired = toT - side * (Math.PI / 2);
-      const diff = wrapAngle(desired - ship.yaw);
-      el(stateKey).textContent = diff >= 0 ? 'TURN PORT' : 'TURN STBD';
+      el(stateKey).textContent = 'FIRE';
     }
   } else {
     el(stateKey).textContent = `${reload.toFixed(1)}s`;
@@ -973,12 +1374,32 @@ function updateHud(): void {
   el('vane').style.transform = `rotate(${((-seaAng * 180) / Math.PI).toFixed(1)}deg)`;
 
   const dist = Math.hypot(e.x - p.x, e.z - p.z);
-  const portBears = broadsideBears(p, e.x, e.z, 1);
-  const starBears = broadsideBears(p, e.x, e.z, -1);
-  const inArc = portBears || starBears;
-  const inRange = dist >= 25 && dist <= 150;
-  const ready =
-    (portBears && p.reloadPort <= 0) || (starBears && p.reloadStar <= 0);
+  const ang = bearingTo(p, e.x, e.z);
+  const minA = duel.hand.minAngle;
+  const maxA = duel.hand.maxAngle;
+  const portCue = sideCue(1, ang, minA, maxA);
+  const starCue = sideCue(-1, ang, minA, maxA);
+  const portAngle = portCue.angleBearing;
+  const starAngle = starCue.angleBearing;
+  const portBears = playerBroadsideBears(duel, e.x, e.z, 1);
+  const starBears = playerBroadsideBears(duel, e.x, e.z, -1);
+  const inArc = portAngle || starAngle;
+  const inRange = dist >= BROADSIDE_MIN_RANGE && dist <= BROADSIDE_MAX_RANGE;
+  const portReady = p.reloadPort <= 0;
+  const starReady = p.reloadStar <= 0;
+  const ready = (portBears && portReady) || (starBears && starReady);
+
+  let cueText = `ENEMY · ${Math.round(dist)}m`;
+  if (ready) {
+    cueText = 'FIRE [SPACE]';
+  } else if (inArc && !inRange) {
+    cueText = dist < BROADSIDE_MIN_RANGE ? 'TOO CLOSE' : 'TOO FAR';
+  } else if (!inArc && (portReady || starReady)) {
+    let pick = portCue;
+    if (portReady && starReady) pick = portCue.deg <= starCue.deg ? portCue : starCue;
+    else if (starReady) pick = starCue;
+    cueText = `TURN ${pick.turn} ${pick.deg}°`;
+  }
 
   document.body.classList.toggle(
     'low-hull',
@@ -1015,7 +1436,7 @@ function updateHud(): void {
       marker.classList.toggle('ready', ready);
       marker.classList.toggle('inarc', inArc && !ready);
       marker.classList.toggle('farrange', !inRange);
-      el('markerDist').textContent = `${Math.round(dist)}m`;
+      el('markerDist').textContent = cueText;
     } else {
       marker.hidden = true;
     }
@@ -1039,7 +1460,7 @@ function updateHud(): void {
       let ax: number;
       let ay: number;
       if (!proj.infront) {
-        const rel = bearingTo(p, e.x, e.z);
+        const rel = view.cameraBearingTo(e.x, e.z);
         ax = rel >= 0 ? 42 : w - 42;
         ay = h * 0.55;
       } else {
@@ -1058,17 +1479,41 @@ function updateHud(): void {
   updateRunHud();
 }
 
+function cycleCamera(): void {
+  const order: Array<'chase' | 'wide' | 'tactical'> = ['chase', 'wide', 'tactical'];
+  camMode = order[(order.indexOf(camMode) + 1) % order.length];
+  view.setDuelCamera(camMode, camLook, camZoom);
+  showToast(`CAMERA: ${camMode.toUpperCase()}`);
+}
+
+function trySkipTransition(): boolean {
+  if (paused) return false;
+  if (phase === 'countdown' && countdownTotal - countdown >= 0.12) {
+    countdown = Math.min(countdown, 0.001);
+    return true;
+  }
+  if (phase === 'sinking' && sinkTimer <= SINK_DURATION - SINK_SKIP_AFTER) {
+    finishSink();
+    return true;
+  }
+  return false;
+}
+
 function togglePause(): void {
   if (phase !== 'racing' && phase !== 'countdown' && phase !== 'sinking') return;
   paused = !paused;
   el('pause').hidden = !paused;
   if (paused) {
+    flushPendingQuality();
     keys.clear();
     cancelHold();
     fireQueued = false;
     fireQueuedDouble = false;
+    if (!isRun) hideCoachLine();
+    updatePauseUI();
     el('resumeBtn').focus();
   } else {
+    qualityWarmupUntil = performance.now() + 500;
     (document.activeElement as HTMLElement | null)?.blur?.();
   }
 }
@@ -1100,14 +1545,25 @@ function bindInput(): void {
   const isControl = (code: string) =>
     ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(code);
   window.addEventListener('keydown', (e) => {
-    const interactive = !!(e.target as Element | null)?.closest?.(
+    const target = e.target as Element | null;
+    const interactive = !!(target?.closest?.(
       'button, a, input, select, textarea, [contenteditable="true"]',
-    );
+    ));
+    const isTextInput = !!(target?.closest?.(
+      'input, select, textarea, [contenteditable="true"]',
+    ));
     if (isControl(e.code) && !interactive) e.preventDefault();
     audio.start();
     if (!interactive) keys.add(e.code);
     if (e.repeat) return;
+    if (e.code === 'Escape') {
+      togglePause();
+      return;
+    }
+    if (isTextInput) return;
     if (e.code === 'KeyR') {
+      if (paused || phase === 'refit') return;
+      if (interactive && phase !== 'over') return;
       cancelHold();
       if (isRun) {
         // Sinking is already decided and refit is mid-run: don't reroll/erase the run.
@@ -1119,19 +1575,52 @@ function bindInput(): void {
       } else {
         restart();
       }
-    } else if (e.code === 'Escape') {
-      togglePause();
-    } else if (interactive) {
       return;
-    } else if (e.code === 'Space') {
-      startHold('key');
-    } else if (e.code === 'Enter') {
-      if (phase === 'over') restart();
+    }
+    if (interactive) return;
+    if (e.code === 'Enter') {
+      if (trySkipTransition()) return;
+      if (phase === 'over' && !paused) restart();
+      return;
+    }
+    if (e.code === 'Space' || e.code === 'KeyF') {
+      if (trySkipTransition()) return;
+      if (phase === 'racing' && !paused) startHold('key');
+      return;
+    }
+    if (phase === 'racing' && !paused && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.code === 'KeyC') {
+        cycleCamera();
+        return;
+      }
+      if (e.code === 'KeyV') {
+        camMode = 'chase';
+        camLook = 0;
+        camZoom = 1;
+        view.setDuelCamera(camMode, camLook, camZoom);
+        showToast('CAMERA: CHASE');
+        return;
+      }
+    }
+    if (
+      e.code === 'KeyG' &&
+      !isRun &&
+      !paused &&
+      linkCasualLock === null &&
+      !practiceMode &&
+      phase !== 'racing' &&
+      phase !== 'sinking'
+    ) {
+      chooseCasual(!casualMode);
+      if (phase === 'countdown') startStage(true);
+      showToast(`CASUAL ASSIST: ${casualMode ? 'ON' : 'OFF'}`);
     }
   });
   window.addEventListener('keyup', (e) => {
     keys.delete(e.code);
-    if (e.code === 'Space') releaseFire(performance.now() - fireHoldStart, 'key');
+    if (e.code === 'Space' || e.code === 'KeyF') {
+      releaseFire(performance.now() - fireHoldStart, 'key');
+    }
   });
   window.addEventListener('blur', () => {
     keys.clear();
@@ -1142,9 +1631,14 @@ function bindInput(): void {
 
   window.addEventListener('pointerdown', (e) => {
     audio.start();
-    if (phase !== 'racing' || paused || e.button !== 0) return;
+    if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
-    if (target && target.closest('button, a, .overlay')) return;
+    if (target && target.closest('button, a, .overlay, input, select, textarea, label')) return;
+    if (trySkipTransition()) {
+      e.preventDefault();
+      return;
+    }
+    if (phase !== 'racing' || paused) return;
     startHold('pointer', e.pointerId);
     try {
       (e.target as Element | null)?.setPointerCapture?.(e.pointerId);
@@ -1170,6 +1664,58 @@ function bindInput(): void {
   el('resumeBtn').addEventListener('click', () => {
     audio.start();
     togglePause();
+  });
+  el('skipPracticeBtn').addEventListener('click', () => {
+    if (!practiceMode || isRun) return;
+    audio.start();
+    audio.uiConfirm();
+    finishPractice();
+    paused = false;
+    el('pause').hidden = true;
+    startStage(false);
+  });
+  el('settingCasual').addEventListener('click', () => {
+    audio.start();
+    chooseCasual(!casualMode);
+  });
+  const qualityChoices: [keyof typeof ids, DuelQualityPref][] = [
+    ['qualityAuto', 'auto'],
+    ['qualityHigh', 'high'],
+    ['qualityMedium', 'medium'],
+    ['qualityLow', 'low'],
+  ];
+  for (const [key, pref] of qualityChoices) {
+    el(key).addEventListener('click', () => {
+      audio.start();
+      chooseQuality(pref);
+    });
+  }
+  const motionChoices: [keyof typeof ids, DuelMotionPref][] = [
+    ['motionAuto', 'auto'],
+    ['motionReduce', 'reduce'],
+    ['motionFull', 'full'],
+  ];
+  for (const [key, pref] of motionChoices) {
+    el(key).addEventListener('click', () => {
+      audio.start();
+      chooseMotion(pref);
+    });
+  }
+  const shakeChoices: [keyof typeof ids, DuelShakePref][] = [
+    ['shakeOff', 'off'],
+    ['shakeLow', 'low'],
+    ['shakeFull', 'full'],
+  ];
+  for (const [key, pref] of shakeChoices) {
+    el(key).addEventListener('click', () => {
+      audio.start();
+      chooseShake(pref);
+    });
+  }
+  const soundRange = el('soundRange') as HTMLInputElement;
+  soundRange.addEventListener('input', () => {
+    audio.start();
+    setSoundVolume(parseInt(soundRange.value, 10));
   });
 
   const refitChoices: [keyof typeof ids, RefitId | 'repair'][] = [
@@ -1202,6 +1748,9 @@ function bindInput(): void {
 
 async function init(): Promise<void> {
   await loadIncomingChallenge();
+  applyComfort();
+  audio.setVolume(soundVolume / 100);
+  updatePauseUI();
   bindInput();
   restart(true);
 
@@ -1212,11 +1761,37 @@ async function init(): Promise<void> {
         seed,
         isDaily,
         raceTime,
+        practiceMode,
+        playerCasual: duel.playerCasual,
+        attemptCasual,
+        casualMode,
+        onboarded,
+        linkCasualLock,
+        coach: { on: coachOn, stage: coachStage, active: coachActive },
+        camera: { mode: camMode, lookYaw: camLook, zoom: camZoom },
+        quality: {
+          ...view.getDuelQuality(),
+          pref: qualityPref,
+          pending: qualityMonitor.pending,
+          changes: qualityMonitor.changes,
+        },
+        comfort: {
+          motionPref,
+          reduceMotion: reducedMotionActive,
+          shakePref,
+          shakeScale: shakeScale(shakePref),
+          soundVolume,
+        },
         dailyState: { ...dailyState, currentStreak: currentDailyStreak(dailyState, todaySeed) },
+        dailyCasualState: {
+          ...dailyCasualState,
+          currentStreak: currentDailyStreak(dailyCasualState, todaySeed),
+        },
         challenge: {
           result: incomingMeta ? { ...incomingMeta } : null,
           hasGhost: incomingGhost !== null,
           versionOk: incoming.versionOk,
+          assisted: incoming.assisted,
           ghostDropped: incoming.ghostDropped,
         },
         ghost: {
@@ -1275,15 +1850,69 @@ async function init(): Promise<void> {
         duel.enemy.reloadPort = ep;
         duel.enemy.reloadStar = es;
       },
+      feedQuality: (frames: number[], startMs = performance.now()) => {
+        let t = startMs;
+        for (const ms of frames) {
+          observeQualityFrame(qualityMonitor, ms, t, true);
+          t += ms;
+        }
+        return { pending: qualityMonitor.pending, changes: qualityMonitor.changes };
+      },
+      setQuality: (pref: DuelQualityPref) => {
+        chooseQuality(pref);
+        return currentQualityTier;
+      },
+      setCasual: (on: boolean) => {
+        if (isRun || linkCasualLock !== null || practiceMode) return false;
+        casualMode = on;
+        writeStoredRaw(DUEL_CASUAL_KEY, encodeCasualMode(on));
+        updatePauseUI();
+        return casualMode;
+      },
+      skipPractice: () => {
+        if (!practiceMode || isRun) return false;
+        finishPractice();
+        paused = false;
+        el('pause').hidden = true;
+        startStage(false);
+        return true;
+      },
     };
   }
 
   let last = performance.now();
-  let acc = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      keys.clear();
+      cancelHold();
+      fireQueued = false;
+      fireQueuedDouble = false;
+      hideCoachLine();
+    } else {
+      last = performance.now();
+      qualityWarmupUntil = last + 800;
+    }
+  });
+  osMotionQuery.addEventListener('change', () => {
+    if (motionPref === 'auto') {
+      applyComfort();
+      updatePauseUI();
+    }
+  });
   const frame = (now: number): void => {
-    const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+    const rawMs = Math.max(0, now - last);
+    const dt = Math.min(0.1, rawMs / 1000);
     last = now;
     sessionTime += dt;
+    observeQualityFrame(
+      qualityMonitor,
+      rawMs,
+      now,
+      phase === 'racing' &&
+        !paused &&
+        document.visibilityState === 'visible' &&
+        now >= qualityWarmupUntil,
+    );
 
     let hitStopping = false;
     if (!paused) {
@@ -1293,7 +1922,7 @@ async function init(): Promise<void> {
         hitStopCooldown = Math.max(0, hitStopCooldown - dt);
       }
       if (phase === 'sinking' && sinkAudioPending && hitStop <= 0) {
-        audio.sinking(2.2);
+        audio.sinking(SINK_DURATION);
         sinkAudioPending = false;
       }
 
@@ -1301,10 +1930,10 @@ async function init(): Promise<void> {
         countdown -= dt;
         if (countdown <= 0) {
           phase = 'racing';
-          acc = 0;
+          frameAcc = 0;
           raceTime = 0;
           ghostSampleAcc = 0;
-          if (!isRun) ghostSamples = [ghostSampleFromShip(duel.player)];
+          if (!isRun && !practiceMode) ghostSamples = [ghostSampleFromShip(duel.player)];
           el('countdown').hidden = true;
           showToast('SAIL!', 'perfect');
         } else {
@@ -1314,17 +1943,24 @@ async function init(): Promise<void> {
 
       const stepping = phase === 'countdown' || phase === 'racing' || phase === 'sinking';
       if (stepping && !hitStopping) {
-        acc += dt;
+        frameAcc += dt;
         let steps = 0;
-        while (acc >= DUEL_FIXED_DT && steps < 5) {
+        while (frameAcc >= DUEL_FIXED_DT && steps < 5) {
           if (phase === 'countdown') {
             handleEvents(stepDuel(duel, { throttle: 0, rudder: 0, fire: false, frozen: true }, DUEL_FIXED_DT));
           } else if (phase === 'racing') {
-            if (keys.has('KeyW') || keys.has('ArrowUp')) {
-              throttleTarget = Math.min(1, throttleTarget + 1.4 * DUEL_FIXED_DT);
-            }
-            if (keys.has('KeyS') || keys.has('ArrowDown')) {
-              throttleTarget = Math.max(0, throttleTarget - 1.8 * DUEL_FIXED_DT);
+            const up = keys.has('KeyW') || keys.has('ArrowUp');
+            const down = keys.has('KeyS') || keys.has('ArrowDown');
+            if (duel.playerCasual) {
+              const goal = down ? 0 : up ? 1 : 0.5;
+              const rate = goal > throttleTarget ? 4.0 : 5.0;
+              const delta = goal - throttleTarget;
+              const step = rate * DUEL_FIXED_DT;
+              throttleTarget += Math.abs(delta) <= step ? delta : Math.sign(delta) * step;
+              throttleTarget = Math.max(0, Math.min(1, throttleTarget));
+            } else {
+              if (up) throttleTarget = Math.min(1, throttleTarget + 1.4 * DUEL_FIXED_DT);
+              if (down) throttleTarget = Math.max(0, throttleTarget - 1.8 * DUEL_FIXED_DT);
             }
             let rudder = 0;
             if (keys.has('KeyA') || keys.has('ArrowLeft')) rudder += 1;
@@ -1335,7 +1971,7 @@ async function init(): Promise<void> {
             fireQueuedDouble = false;
             handleEvents(stepDuel(duel, { throttle: throttleTarget, rudder, fire, doubleShot }, DUEL_FIXED_DT));
             raceTime += DUEL_FIXED_DT;
-            if (!isRun && ghostSamples.length < DUEL_GHOST_MAX_SAMPLES) {
+            if (!isRun && !practiceMode && ghostSamples.length < DUEL_GHOST_MAX_SAMPLES) {
               ghostSampleAcc += DUEL_FIXED_DT;
               const interval = 1 / GHOST_HZ;
               while (ghostSampleAcc >= interval && ghostSamples.length < DUEL_GHOST_MAX_SAMPLES) {
@@ -1346,10 +1982,10 @@ async function init(): Promise<void> {
             if (duel.outcome) {
               ghostDuration = Math.max(raceTime, (ghostSamples.length - 1) / GHOST_HZ);
               phase = 'sinking';
-              sinkTimer = 2.2;
-              acc = 0;
+              sinkTimer = SINK_DURATION;
+              frameAcc = 0;
               if (hitStop > 0) sinkAudioPending = true;
-              else audio.sinking(2.2);
+              else audio.sinking(SINK_DURATION);
               showToast(duel.outcome === 'win' ? 'ENEMY SUNK' : 'SUNK', duel.outcome === 'win' ? 'perfect' : 'behind');
               break;
             }
@@ -1357,20 +1993,18 @@ async function init(): Promise<void> {
             handleEvents(stepDuel(duel, { throttle: 0, rudder: 0, fire: false }, DUEL_FIXED_DT));
             sinkTimer -= DUEL_FIXED_DT;
             if (sinkTimer <= 0) {
-              phase = 'over';
-              acc = 0;
-              showResult();
+              finishSink();
               break;
             }
           }
-          acc -= DUEL_FIXED_DT;
+          frameAcc -= DUEL_FIXED_DT;
           steps++;
           if (phase === 'racing' && hitStop > 0) {
-            acc = 0;
+            frameAcc = 0;
             break;
           }
         }
-        if (steps >= 5) acc = 0;
+        if (steps >= 5) frameAcc = 0;
       }
 
       // Lightning.
@@ -1406,14 +2040,28 @@ async function init(): Promise<void> {
       if (barkTimer <= 0) el('captainBark').hidden = true;
     }
 
+    if (phase === 'racing' && !paused) {
+      const lookRate = 1.8;
+      if (keys.has('KeyQ')) camLook = Math.max(-Math.PI / 3, camLook - lookRate * dt);
+      if (keys.has('KeyE')) camLook = Math.min(Math.PI / 3, camLook + lookRate * dt);
+      if (!keys.has('KeyQ') && !keys.has('KeyE')) {
+        camLook *= Math.exp(-6 * dt);
+        if (Math.abs(camLook) < 1e-4) camLook = 0;
+      }
+      if (keys.has('KeyZ')) camZoom = Math.max(0.75, camZoom - 0.7 * dt);
+      if (keys.has('KeyX')) camZoom = Math.min(1.35, camZoom + 0.7 * dt);
+    }
+
     const showTempest = lowHullTempestActive(duel) && phase !== 'over' && phase !== 'refit';
     const ghostPose =
       incomingGhost && (phase === 'countdown' || phase === 'racing')
         ? ghostAt(incomingGhost, phase === 'racing' ? raceTime : 0)
         : null;
     view.setDuelGhost(ghostPose);
+    view.setDuelCamera(camMode, camLook, camZoom);
     view.updateDuel(paused || hitStopping ? 0 : dt, duel, duel.t, stormCur, duel.ampScale, flash, showTempest);
     updateHud();
+    updateCoach();
 
     if (audio.ready) {
       const adt = paused || hitStopping ? 0 : dt;

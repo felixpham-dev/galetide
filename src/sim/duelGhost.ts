@@ -1,9 +1,10 @@
 import { decodeGhost, GHOST_HZ, ghostAt, type Ghost, type GhostSample } from './ghost.ts';
 
-export const DUEL_GHOST_VERSION = 1;
+export const DUEL_GHOST_VERSION = 2;
 export const DUEL_CHALLENGE_MAX_URL = 4000;
 export const DUEL_GHOST_MAX_SAMPLES = 5 * 60 * GHOST_HZ;
 export const DUEL_DAILY_KEY = 'galetide.duel.daily';
+export const DUEL_DAILY_CASUAL_KEY = 'galetide.duel.daily.casual';
 
 export interface DuelOutcomeMeta {
   outcome: 'win' | 'lose';
@@ -31,6 +32,7 @@ export interface DailyRecordResult {
 export interface DecodedDuelChallenge {
   version: number | null;
   versionOk: boolean;
+  assisted: boolean;
   result: DuelOutcomeMeta | null;
   ghost: Ghost | null;
   ghostCode: string | null;
@@ -205,11 +207,13 @@ export function buildChallengeUrl(
   seed: number,
   result: DuelOutcomeMeta,
   ghostCode: string | null,
+  opts?: { assisted?: boolean },
 ): { url: string; ghostIncluded: boolean; length: number } {
   const u = new URL(baseUrl);
   u.hash = '';
   u.searchParams.set('seed', String(seed));
-  const baseHash = `v=${DUEL_GHOST_VERSION}&r=${formatResultParam(result)}`;
+  const assisted = opts?.assisted === true;
+  const baseHash = `v=${DUEL_GHOST_VERSION}&r=${formatResultParam(result)}${assisted ? '&a=1' : ''}`;
   const withGhost = ghostCode ? `${baseHash}&g=${ghostCode}` : baseHash;
   u.hash = withGhost;
   let url = u.href;
@@ -230,7 +234,11 @@ export async function decodeDuelChallenge(
   const params = new URLSearchParams(raw);
   const vRaw = params.get('v');
   const version = vRaw !== null && /^\d+$/.test(vRaw) ? parseInt(vRaw, 10) : null;
-  const versionOk = version === expectedVersion;
+  const versionOk =
+    expectedVersion === DUEL_GHOST_VERSION
+      ? version === 1 || version === 2
+      : version === expectedVersion;
+  const assisted = versionOk && version === 2 && params.get('a') === '1';
   const result = parseResultParam(params.get('r'));
   let ghost: Ghost | null = null;
   let ghostCode: string | null = null;
@@ -262,5 +270,5 @@ export async function decodeDuelChallenge(
       }
     }
   }
-  return { version, versionOk, result, ghost, ghostCode, ghostDropped };
+  return { version, versionOk, assisted, result, ghost, ghostCode, ghostDropped };
 }

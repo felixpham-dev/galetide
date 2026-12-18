@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { sampleWave, type WaveSet } from '../sim/waves.ts';
 import { ARENA_RADIUS, bearingTo, type BroadsideSide, type DuelState, type EnemyKind, type ShipState } from '../sim/duel.ts';
+import { qualityDpr } from '../sim/duelSettings.ts';
 import { LIGHTNING_RADIUS, LIGHTNING_TELEGRAPH, type Reef } from '../sim/hazards.ts';
 import { mulberry32 } from '../sim/rng.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
@@ -26,6 +27,9 @@ export interface SurfViewData {
   tuck: number;
   marks: SurfViewMark[];
 }
+
+export type DuelCameraMode = 'chase' | 'wide' | 'tactical';
+export type DuelQualityTier = 'high' | 'medium' | 'low';
 
 const closeoutVert = /* glsl */ `
 varying vec2 vUv;
@@ -290,6 +294,14 @@ function mixColor(out: THREE.Color, a: THREE.Color, b: THREE.Color, t: number): 
   return out.copy(a).lerp(b, t);
 }
 
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function smooth01(t: number): number {
+  return t * t * (3 - 2 * t);
+}
+
 function createHullGeometry(): THREE.BufferGeometry {
   const stations = [
     { z: -2.7, w: 0.78, keel: -0.18, top: 0.34 },
@@ -552,6 +564,18 @@ export class GameView {
   private camTarget = new THREE.Vector3();
   private shake = 0;
   private sunDir = new THREE.Vector3(0.35, 0.55, -0.65).normalize();
+  private duelCameraMode: DuelCameraMode = 'chase';
+  private duelLookYaw = 0;
+  private duelZoom = 1;
+  private duelLookYawSm = 0;
+  private duelZoomSm = 1;
+  private duelEnemyDist = 0;
+  private duelFov = 57;
+  private fovKickSm = 0;
+  private duelShakeTime = 0;
+  private duelQualityTier: DuelQualityTier = 'high';
+  private duelReduceMotion = false;
+  private duelShakeScale = 1;
 
   constructor(canvas: HTMLCanvasElement, waves: WaveSet) {
     this.waves = waves;
@@ -759,9 +783,82 @@ export class GameView {
     window.addEventListener('resize', () => this.onResize());
   }
 
+  private duelTierDpr(tier: DuelQualityTier): number {
+    return qualityDpr(tier, typeof window !== 'undefined' ? window.devicePixelRatio : 1);
+  }
+
+  private applyDuelQuality(): void {
+    const dpr = this.duelTierDpr(this.duelQualityTier);
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    const low = this.duelQualityTier === 'low';
+    if (low !== this.duelLow) {
+      this.duelLow = low;
+      this.reefSignature = '';
+    }
+    this.fx?.setQuality(low);
+    const wantPost = this.duelQualityTier === 'high' && this.postfxEnabled;
+    if (wantPost && !this.postfx && this.duelShips) {
+      try {
+        this.postfx = new PostFX(this.renderer, this.scene, this.camera);
+      } catch {
+        this.postfx = null;
+      }
+    }
+    if (this.postfx) {
+      this.postfx.setEnabled(wantPost);
+      this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
+    }
+  }
+
+  setDuelQuality(tier: DuelQualityTier): void {
+    if (tier !== 'high' && tier !== 'medium' && tier !== 'low') tier = 'high';
+    this.duelQualityTier = tier;
+    this.applyDuelQuality();
+  }
+
+  getDuelQuality(): { tier: DuelQualityTier; pixelRatio: number; postfx: boolean } {
+    return {
+      tier: this.duelQualityTier,
+      pixelRatio: this.renderer.getPixelRatio(),
+      postfx: this.duelQualityTier === 'high' && this.postfx !== null && this.postfxEnabled,
+    };
+  }
+
+  setDuelCamera(mode: DuelCameraMode, lookYaw: number, zoom: number): void {
+    if (mode !== 'chase' && mode !== 'wide' && mode !== 'tactical') mode = 'chase';
+    this.duelCameraMode = mode;
+    this.duelLookYaw = Number.isFinite(lookYaw)
+      ? Math.max(-Math.PI / 3, Math.min(Math.PI / 3, lookYaw))
+      : 0;
+    this.duelZoom = Number.isFinite(zoom) ? Math.max(0.75, Math.min(1.35, zoom)) : 1;
+  }
+
+  setDuelComfort(reduceMotion: boolean, shakeScale: number): void {
+    const next = Number.isFinite(shakeScale) ? Math.max(0, Math.min(1, shakeScale)) : 1;
+    const prev = this.duelShakeScale;
+    this.duelReduceMotion = !!reduceMotion;
+    this.duelShakeScale = next;
+    if (this.duelReduceMotion) {
+      this.shake = 0;
+      this.fovKick = 0;
+      this.fovKickSm = 0;
+      for (const r of this.recoil) {
+        r.roll = 0;
+        r.pitch = 0;
+        r.y = 0;
+      }
+      this.camera.fov = this.duelFov;
+      this.camera.updateProjectionMatrix();
+    } else if (prev > 0 && next !== prev) {
+      this.shake = Math.min(0.65, this.shake * (next / prev));
+    }
+  }
+
   private onResize(): void {
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(this.duelTierDpr(this.duelQualityTier));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     if (this.postfx) {
       this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
@@ -835,7 +932,9 @@ export class GameView {
   }
 
   addShake(amount: number): void {
-    this.shake = Math.min(1.4, this.shake + amount);
+    if (this.duelReduceMotion) return;
+    const cap = this.duelShips ? 0.65 : 1.4;
+    this.shake = Math.min(cap, this.shake + amount * this.duelShakeScale);
   }
 
   splashAt(x: number, y: number, z: number, count: number, power: number): void {
@@ -1215,6 +1314,23 @@ export class GameView {
 
   enableDuel(opts: { postfx?: boolean; low?: boolean } = {}): void {
     this.duelLow = !!opts.low;
+    this.duelQualityTier = opts.low ? 'low' : opts.postfx === false ? 'medium' : 'high';
+    this.duelCameraMode = 'chase';
+    this.duelLookYaw = 0;
+    this.duelZoom = 1;
+    this.duelLookYawSm = 0;
+    this.duelZoomSm = 1;
+    this.duelEnemyDist = 0;
+    this.duelFov = 57;
+    this.fovKick = 0;
+    this.fovKickSm = 0;
+    this.duelShakeTime = 0;
+    this.shake = 0;
+    for (const r of this.recoil) {
+      r.roll = 0;
+      r.pitch = 0;
+      r.y = 0;
+    }
     this.boat.group.visible = false;
     this.ghost.group.visible = false;
     this.duelGhostSample = null;
@@ -1225,7 +1341,10 @@ export class GameView {
     for (const g of this.gates) g.mesh.visible = false;
     for (const r of this.rocks) r.visible = false;
     this.rain.visible = false;
-    if (this.duelShips) return;
+    if (this.duelShips) {
+      this.applyDuelQuality();
+      return;
+    }
 
     // Duel-only lights (kept out of legacy modes so their shading stays untouched).
     this.rimLight = new THREE.DirectionalLight(0x74a6d0, 0);
@@ -1289,10 +1408,14 @@ export class GameView {
 
     this.setDuelEnemyKind('duel');
 
-    if (opts.postfx !== false) {
-      this.postfx = new PostFX(this.renderer, this.scene, this.camera);
-      this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
+    if (opts.postfx !== false && this.duelQualityTier === 'high' && !this.postfx) {
+      try {
+        this.postfx = new PostFX(this.renderer, this.scene, this.camera);
+      } catch {
+        this.postfx = null;
+      }
     }
+    this.applyDuelQuality();
 
     // Towering storm wall around the arena.
     this.stormWallUniforms = {
@@ -1544,6 +1667,8 @@ export class GameView {
     this.blastFlash = 0;
     this.boltTimer = 0;
     this.fovKick = 0;
+    this.fovKickSm = 0;
+    this.duelShakeTime = 0;
     this.strikeT = 0;
     this.strikeFlash = 0;
     this.duelShips?.enemy.setFuseGlow(0);
@@ -1571,6 +1696,7 @@ export class GameView {
   }
 
   duelRecoil(ship: ShipState, strength = 1, side?: BroadsideSide): void {
+    if (this.duelReduceMotion) return;
     const r = this.recoil[ship.side === 'player' ? 0 : 1];
     // Explicit side is authoritative; reload comparison is a fallback for hits.
     const rollSign = side !== undefined ? side : ship.reloadPort >= ship.reloadStar ? 1 : -1;
@@ -1580,7 +1706,8 @@ export class GameView {
   }
 
   hitKick(degrees: number): void {
-    this.fovKick = Math.max(0, Math.min(2.5, this.fovKick + degrees));
+    if (this.duelReduceMotion) return;
+    this.fovKick = Math.max(0, Math.min(1.0, this.fovKick + degrees));
   }
 
   broadsideFx(ship: ShipState, side: 1 | -1, double = false): void {
@@ -1740,9 +1867,29 @@ export class GameView {
     const p = duel.player;
     const fx = Math.sin(p.yaw);
     const fz = Math.cos(p.yaw);
-    this.camPos.set(p.x - fx * 63, p.y + 23, p.z - fz * 63);
+    let rx = p.x - fx * 63;
+    let rz = p.z - fz * 63;
+    const maxR = ARENA_RADIUS - 5;
+    const rr = Math.hypot(rx, rz);
+    if (rr > maxR) {
+      rx *= maxR / rr;
+      rz *= maxR / rr;
+    }
+    this.camPos.set(rx, p.y + 23, rz);
     this.camTarget.set(p.x + fx * 18, p.y + 4, p.z + fz * 18);
+    this.duelCameraMode = 'chase';
+    this.duelLookYaw = 0;
+    this.duelZoom = 1;
+    this.duelLookYawSm = 0;
+    this.duelZoomSm = 1;
+    this.duelEnemyDist = Math.hypot(duel.enemy.x - p.x, duel.enemy.z - p.z);
+    this.duelFov = 57;
+    this.camera.fov = 57;
+    this.camera.updateProjectionMatrix();
     this.shake = 0;
+    this.fovKick = 0;
+    this.fovKickSm = 0;
+    this.duelShakeTime = 0;
     const ang = bearingTo(p, duel.enemy.x, duel.enemy.z);
     this.duelCamSide = ang >= 0 ? 1 : -1;
     this.resetDuelFx();
@@ -1758,6 +1905,16 @@ export class GameView {
     const py = (-ndc.y * 0.5 + 0.5) * window.innerHeight;
     const visible = infront && Math.abs(ndc.x) <= 0.95 && Math.abs(ndc.y) <= 0.95;
     return { x: px, y: py, visible, infront };
+  }
+
+  /** Signed horizontal bearing (rad, positive = left on screen) from the active camera. */
+  cameraBearingTo(tx: number, tz: number): number {
+    const dir = this.camera.getWorldDirection(this.tmpVec);
+    const fx = dir.x;
+    const fz = dir.z;
+    const dx = tx - this.camera.position.x;
+    const dz = tz - this.camera.position.z;
+    return Math.atan2(fz * dx - fx * dz, fx * dx + fz * dz);
   }
 
   updateDuel(
@@ -1777,65 +1934,148 @@ export class GameView {
     this.blastFlash = Math.max(0, this.blastFlash - dt * 3.5);
     this.strikeFlash = Math.max(0, this.strikeFlash - dt * 4.5);
     this.strikeT = Math.max(0, this.strikeT - dt);
-    const vfxFlash = Math.min(2.2, flash + blastFlash + this.strikeFlash);
-    const fx = Math.sin(p.yaw);
-    const fz = Math.cos(p.yaw);
+    const vfxFlash = Math.min(2.2, flash + blastFlash + this.strikeFlash) * (this.duelReduceMotion ? 0.35 : 1);
+    const reduced = this.duelReduceMotion;
+    const lowQ = this.duelQualityTier === 'low';
 
-    // Bearing-adaptive chase framing: swing toward the enemy quarter when abeam.
+    // Auto framing: bounded angular look offset near the player, continuous side blend.
     const ang = bearingTo(p, e.x, e.z);
-    if (ang > 0.35) this.duelCamSide = 1;
-    else if (ang < -0.35) this.duelCamSide = -1;
-    const w = Math.max(0, Math.min(1, (Math.abs(ang) - 0.8) / 0.75));
-    const ws = w * w * (3 - 2 * w);
-    const side = this.duelCamSide;
-    const lx = Math.cos(p.yaw) * side;
-    const lz = -Math.sin(p.yaw) * side;
-    const back = 63 - 3 * ws;
-    const height = 23 + 2 * ws;
-    const lateral = 8 * ws;
+    const absAng = Math.abs(ang);
+    const wrapFade = 1 - smooth01(clamp01((absAng - 0.72 * Math.PI) / (0.24 * Math.PI)));
+    const enemyFocus = e.dead ? 0 : clamp01(1 - e.sinkT / 0.5);
+    const outcomeFade = duel.outcome ? clamp01(duel.outcomeT * 2.2) : 0;
+    const autos = reduced ? 0 : enemyFocus * (1 - outcomeFade);
+    const side = Math.tanh(ang / 0.25) * wrapFade;
+    this.duelCamSide = side >= 0 ? 1 : -1;
+    const ws = smooth01(clamp01((absAng - 0.8) / 0.75));
+
+    const rawDist = enemyFocus > 0 ? Math.hypot(e.x - p.x, e.z - p.z) : 0;
+    const kDist = 1 - Math.exp(-2.0 * dt);
+    this.duelEnemyDist += (rawDist - this.duelEnemyDist) * kDist;
+    const dist = this.duelEnemyDist;
+    const near = clamp01((55 - dist) / 35);
+    const far = clamp01((dist - 90) / 110);
+
+    const kInput = 1 - Math.exp(-6.0 * dt);
+    this.duelLookYawSm += (this.duelLookYaw - this.duelLookYawSm) * kInput;
+    this.duelZoomSm += (this.duelZoom - this.duelZoomSm) * kInput;
+    const lookYaw = this.duelLookYawSm;
+    const zoom = this.duelZoomSm;
+    const mode = this.duelCameraMode;
+
+    let desX: number;
+    let desY: number;
+    let desZ: number;
+    let tgtX: number;
+    let tgtY: number;
+    let tgtZ: number;
+    let fovWs: number;
+    if (mode === 'tactical') {
+      const midW = reduced ? 0 : 0.5 * enemyFocus * (1 - outcomeFade);
+      const focusX = p.x + (e.x - p.x) * midW;
+      const focusZ = p.z + (e.z - p.z) * midW;
+      const focusY = p.y + (e.y - p.y) * midW;
+      const tDist = reduced ? 0 : dist;
+      const tBack = Math.min(96, (46 + tDist * 0.14) * zoom);
+      const tHeight = Math.min(94, (58 + tDist * 0.18) * zoom);
+      desX = focusX + Math.sin(lookYaw) * tBack;
+      desZ = focusZ + Math.cos(lookYaw) * tBack;
+      desY = focusY + tHeight;
+      tgtX = focusX;
+      tgtY = focusY + 1.5;
+      tgtZ = focusZ;
+      fovWs = 0;
+    } else {
+      const wide = mode === 'wide';
+      const baseBack = wide ? 95 : 63;
+      const baseHeight = wide ? 34 : 23;
+      const latAmp = wide ? 2.0 : 4.5;
+      const pull = (wide ? 4.0 * far - 1.5 * near : 2.5 * far - 1.0 * near) * autos;
+      const back = (baseBack + pull) * zoom;
+      const height = (baseHeight + 1.5 * far * autos) * zoom;
+      const lateral = latAmp * ws * side * autos * zoom;
+      const yawCam = p.yaw + lookYaw;
+      const cfx = Math.sin(yawCam);
+      const cfz = Math.cos(yawCam);
+      desX = p.x - cfx * back + Math.cos(yawCam) * lateral;
+      desZ = p.z - cfz * back - Math.sin(yawCam) * lateral;
+      desY = p.y + height;
+      const lookTheta =
+        Math.max(-0.65, Math.min(0.65, ang * 0.35)) * autos * (1 + (1 - zoom) * 0.5);
+      const tYaw = yawCam + lookTheta;
+      const ahead = 18 * (zoom < 1 ? 1 + (1 - zoom) * 0.35 : 1);
+      tgtX = p.x + Math.sin(tYaw) * ahead;
+      tgtZ = p.z + Math.cos(tYaw) * ahead;
+      tgtY = p.y + 4 + Math.max(-2, Math.min(2, e.y - p.y)) * 0.25 * autos;
+      fovWs = ws * autos;
+    }
+
+    const maxR = ARENA_RADIUS - 5;
+    const camR = Math.hypot(desX, desZ);
+    if (camR > maxR) {
+      const s = maxR / camR;
+      desX *= s;
+      desZ *= s;
+    }
+
     const kPos = 1 - Math.exp(-3.2 * dt);
-    const kTgt = 1 - Math.exp(-6.5 * dt);
-    this.camPos.x += (p.x - fx * back + lx * lateral - this.camPos.x) * kPos;
-    this.camPos.y += (p.y + height - this.camPos.y) * kPos;
-    this.camPos.z += (p.z - fz * back + lz * lateral - this.camPos.z) * kPos;
+    const kCamY = 1 - Math.exp(-2.6 * dt);
+    const kTgt = 1 - Math.exp(-3.0 * dt);
+    const kTgtY = 1 - Math.exp(-3.4 * dt);
+    this.camPos.x += (desX - this.camPos.x) * kPos;
+    this.camPos.z += (desZ - this.camPos.z) * kPos;
+    this.camPos.y += (desY - this.camPos.y) * kCamY;
+    const camPosR = Math.hypot(this.camPos.x, this.camPos.z);
+    if (camPosR > maxR) {
+      this.camPos.x *= maxR / camPosR;
+      this.camPos.z *= maxR / camPosR;
+    }
+    this.camTarget.x += (tgtX - this.camTarget.x) * kTgt;
+    this.camTarget.z += (tgtZ - this.camTarget.z) * kTgt;
+    this.camTarget.y += (tgtY - this.camTarget.y) * kTgtY;
     const minCamY = sampleWave(this.waves, this.camPos.x, this.camPos.z, time, ampScale).y + 4.5;
     if (this.camPos.y < minCamY) this.camPos.y += (minCamY - this.camPos.y) * Math.min(1, 8 * dt);
 
-    const aheadX = p.x + fx * 18;
-    const aheadY = p.y + 4;
-    const aheadZ = p.z + fz * 18;
-    let blend = 0.36 + 0.12 * ws;
-    if (duel.outcome === 'win') blend = Math.min(0.55, blend + 0.1);
-    const targetX = aheadX + (e.x - aheadX) * blend;
-    const targetY = aheadY + (e.y + 4.5 - aheadY) * blend;
-    const targetZ = aheadZ + (e.z - aheadZ) * blend;
-    this.camTarget.x += (targetX - this.camTarget.x) * kTgt;
-    this.camTarget.y += (targetY - this.camTarget.y) * kTgt;
-    this.camTarget.z += (targetZ - this.camTarget.z) * kTgt;
-
     this.shake = Math.max(0, this.shake - dt * 2.8);
-    this.fovKick = Math.max(0, this.fovKick - dt * 5);
+    if (this.shake > 0.65) this.shake = 0.65;
+    this.fovKick = Math.max(0, this.fovKick - dt * 6.5);
+    if (reduced) {
+      this.shake = 0;
+      this.fovKick = 0;
+      this.fovKickSm = 0;
+    }
     const recoilDecay = Math.exp(-dt * 7.5);
     for (const r of this.recoil) {
       r.roll *= recoilDecay;
       r.pitch *= recoilDecay;
       r.y *= recoilDecay;
     }
-    const sh = this.shake * this.shake;
-    const jx = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.7 : 0;
-    const jy = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.5 : 0;
-    const jz = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.7 : 0;
+    this.duelShakeTime += dt;
+    const qScale = lowQ ? 0.6 : 1;
+    const shakeAmp = this.shake * (0.4 + 0.6 * this.shake) * 0.55 * qScale;
+    const st = this.duelShakeTime;
+    const jx = shakeAmp * (0.7 * Math.sin(st * 38.956) + 0.3 * Math.sin(st * 59.062 + 1.3));
+    const jy = shakeAmp * 0.65 * Math.sin(st * 59.062 + 2.1);
+    const jz = shakeAmp * (0.35 * Math.sin(st * 38.956 + 0.7) + 0.65 * Math.sin(st * 59.062 + 3.4));
+
     this.camera.position.set(this.camPos.x + jx, this.camPos.y + jy, this.camPos.z + jz);
-    const fovTarget = 58 + 4 * ws + (duel.outcome ? 2 : 0) + this.fovKick;
-    this.camera.fov += (fovTarget - this.camera.fov) * kPos;
+    const outcomeBonus = !reduced && duel.outcome ? 0.8 : 0;
+    const fovTarget = 57 + 3.4 * far * autos - 0.5 * near * autos + 1.2 * fovWs + outcomeBonus;
+    this.duelFov += (fovTarget - this.duelFov) * kPos;
+    this.fovKickSm += (this.fovKick - this.fovKickSm) * (1 - Math.exp(-12 * dt));
+    this.camera.fov = this.duelFov + (reduced ? 0 : this.fovKickSm * qScale);
     this.camera.updateProjectionMatrix();
-    this.camera.lookAt(
-      this.camTarget.x + jx * 0.4,
-      this.camTarget.y + jy * 0.4,
-      this.camTarget.z + jz * 0.4,
-    );
+    this.camera.lookAt(this.camTarget.x, this.camTarget.y, this.camTarget.z);
 
     this.updateEnvironment(dt, time, storm, ampScale, vfxFlash, p.x, p.z, 'duel', tempest);
+    if (mode === 'tactical') {
+      const camDist = Math.hypot(
+        this.camPos.x - this.camTarget.x,
+        this.camPos.y - this.camTarget.y,
+        this.camPos.z - this.camTarget.z,
+      );
+      this.fog.far = Math.max(this.fog.far, camDist + 220);
+    }
 
     // Ship visuals + env uniforms.
     if (this.duelShips) {
@@ -1899,7 +2139,7 @@ export class GameView {
       this.boltTimer = Math.max(0, this.boltTimer - dt);
       const age = 0.24 - this.boltTimer;
       const pulse = Math.max(Math.exp(-16 * age), 0.55 * Math.exp(-Math.pow((age - 0.075) / 0.02, 2)));
-      this.boltMat.opacity = Math.max(0, Math.min(1, pulse));
+      this.boltMat.opacity = Math.max(0, Math.min(1, pulse * (reduced ? 0.35 : 1)));
       this.bolt.visible = this.boltTimer > 0;
     } else if (this.bolt) {
       this.bolt.visible = false;
@@ -1942,10 +2182,10 @@ export class GameView {
     if (this.strikeGroup) {
       if (this.strikeT > 0) {
         const k = this.strikeT / STRIKE_DURATION;
-        const flick = 0.72 + 0.28 * Math.sin(time * 95 + this.strikeSeed);
+        const flick = (0.72 + 0.28 * Math.sin(time * 95 + this.strikeSeed)) * (reduced ? 0.35 : 1);
         this.strikeBoltMat.opacity = Math.min(1, k * 1.3) * flick;
         this.strikeColumnMat.opacity = k * k * 0.9 * flick;
-        this.strikeRingMat.opacity = k * k * 0.95;
+        this.strikeRingMat.opacity = k * k * 0.95 * (reduced ? 0.35 : 1);
         const rs = this.strikeRingBase * (0.55 + 0.5 * (1 - k));
         this.strikeRing.scale.set(rs, rs, 1);
         this.strikeGroup.visible = true;
@@ -2116,17 +2356,16 @@ export class GameView {
       fxs.update(dt, time, (x, z) => sampleWave(this.waves, x, z, time, ampScale).y);
     }
 
-    if (this.postfx) {
-      if (this.postfxEnabled) this.postfx.render();
-      else this.renderer.render(this.scene, this.camera);
-    } else {
-      this.renderer.render(this.scene, this.camera);
-    }
+    const post = this.postfx;
+    if (post && this.postfxEnabled && this.duelQualityTier === 'high') post.render();
+    else this.renderer.render(this.scene, this.camera);
   }
 
   private postfxEnabled = true;
 
   setPostFX(on: boolean): void {
     this.postfxEnabled = on;
+    if (on && !this.postfx && this.duelShips) this.applyDuelQuality();
+    else this.postfx?.setEnabled(on && this.duelQualityTier === 'high');
   }
 }

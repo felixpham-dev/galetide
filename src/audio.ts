@@ -14,9 +14,28 @@ export class GameAudio {
   private stressTimer = 2;
   private tempestOn = false;
   private tempestCuePlayed = false;
+  private volume = 0.55;
 
   get ready(): boolean {
     return this.ctx !== null;
+  }
+
+  getVolume(): number {
+    return this.volume;
+  }
+
+  setVolume(volume: number): void {
+    if (!Number.isFinite(volume)) return;
+    const v = Math.min(1, Math.max(0, volume));
+    this.volume = v;
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    if (typeof master.gain.setTargetAtTime === 'function') {
+      master.gain.setTargetAtTime(v, ctx.currentTime, 0.02);
+    } else {
+      master.gain.value = v;
+    }
   }
 
   start(): void {
@@ -32,7 +51,7 @@ export class GameAudio {
     this.ctx = ctx;
 
     const master = ctx.createGain();
-    master.gain.value = 0.55;
+    master.gain.value = this.volume;
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -14;
     comp.knee.value = 12;

@@ -15,6 +15,8 @@ import {
   stepDuel,
   solveBallistic,
   pickFireSide,
+  broadsideBears,
+  playerBroadsideBears,
   bearingTo,
   distanceBetween,
   lowHullTempestActive,
@@ -25,8 +27,15 @@ import {
   BROADSIDE_RELOAD,
   BROADSIDE_MIN_RANGE,
   BROADSIDE_MAX_RANGE,
+  BROADSIDE_MIN_ANGLE,
+  BROADSIDE_MAX_ANGLE,
   SHELL_SPEED,
   SHIP_SPEED_MAX,
+  SHIP_ACCEL,
+  SHIP_DECEL,
+  SHIP_TURN_RATE,
+  STANDARD_PLAYER_HANDLING,
+  CASUAL_PLAYER_HANDLING,
   SINK_TIME,
   BALL_DAMAGE,
   DOUBLE_GUNS,
@@ -70,6 +79,7 @@ import {
 import {
   DUEL_CHALLENGE_MAX_URL,
   DUEL_DAILY_KEY,
+  DUEL_DAILY_CASUAL_KEY,
   DUEL_GHOST_MAX_SAMPLES,
   DUEL_GHOST_VERSION,
   buildChallengeUrl,
@@ -106,6 +116,35 @@ import {
   LIGHTNING_RELOAD_PENALTY,
   LIGHTNING_MAX_STRIKES,
 } from '../src/sim/hazards.ts';
+import {
+  DUEL_QUALITY_KEY,
+  DUEL_MOTION_KEY,
+  DUEL_SHAKE_KEY,
+  DUEL_SOUND_KEY,
+  DUEL_CASUAL_KEY,
+  DUEL_ONBOARDED_KEY,
+  parseQualityPref,
+  encodeQualityPref,
+  parseMotionPref,
+  encodeMotionPref,
+  parseShakePref,
+  encodeShakePref,
+  shakeScale,
+  parseSoundVolume,
+  encodeSoundVolume,
+  parseCasualMode,
+  encodeCasualMode,
+  parseOnboarded,
+  effectiveReduceMotion,
+  bootQuality,
+  qualityDpr,
+  qualityPostfx,
+  makeQualityMonitor,
+  observeQualityFrame,
+  commitPendingQuality,
+  setQualityPreference,
+  type QualityMonitor,
+} from '../src/sim/duelSettings.ts';
 
 let checks = 0;
 function ok(cond: boolean, msg: string): void {
@@ -460,9 +499,10 @@ function approx(a: number, b: number, eps: number, msg: string): void {
 
 // --- duel ghost + daily duel helpers ---
 {
-  ok(DUEL_GHOST_VERSION === 1, 'duel ghost version');
+  ok(DUEL_GHOST_VERSION === 2, 'duel ghost version');
   ok(DUEL_GHOST_MAX_SAMPLES === 1500, 'duel ghost max samples');
   ok(DUEL_DAILY_KEY === 'galetide.duel.daily', 'duel daily key');
+  ok(DUEL_DAILY_CASUAL_KEY === 'galetide.duel.daily.casual', 'duel daily casual key');
   ok(dailySeed(new Date(Date.UTC(2026, 11, 15, 0, 0))) === 20261215, 'dailySeed standard matches UTC date');
   ok(dailySeed(new Date(Date.UTC(2024, 1, 29, 23, 59))) === 20240229, 'dailySeed leap day');
 
@@ -580,7 +620,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   const builtUrl = new URL(built.url);
   ok(builtUrl.searchParams.get('seed') === '20261215', 'buildChallengeUrl sets seed param');
   ok(builtUrl.searchParams.get('foo') === '1', 'buildChallengeUrl keeps other params');
-  ok(builtUrl.hash.includes('v=1') && builtUrl.hash.includes('r=w72.3-100-5-3') && builtUrl.hash.includes(`g=${duelCode}`), 'buildChallengeUrl hash compact');
+  ok(builtUrl.hash.includes('v=2') && builtUrl.hash.includes('r=w72.3-100-5-3') && builtUrl.hash.includes(`g=${duelCode}`), 'buildChallengeUrl hash compact');
   const builtHash = builtUrl.hash;
   ok(buildChallengeUrl('https://galetide.example/duel', 20261215, meta, null).ghostIncluded === false, 'buildChallengeUrl omits null ghost');
 
@@ -589,7 +629,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(huge.url.includes('seed=20261215') && new URL(huge.url).hash.includes('r=w72.3-100-5-3') && !new URL(huge.url).hash.includes('&g='), 'buildChallengeUrl keeps seed+result on ghost fallback');
 
   const decoded = await decodeDuelChallenge(builtHash);
-  ok(decoded.version === 1 && decoded.versionOk, 'decodeDuelChallenge version ok');
+  ok(decoded.version === 2 && decoded.versionOk, 'decodeDuelChallenge version ok');
   ok(decoded.result !== null && decoded.result.outcome === 'win' && decoded.result.time === 72.3 && decoded.result.hull === 100, 'decodeDuelChallenge parses result');
   ok(decoded.ghost !== null && decoded.ghostCode === duelCode && decoded.ghostDropped === null, 'decodeDuelChallenge roundtrip ghost');
   if (decoded.ghost) {
@@ -599,10 +639,21 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   }
   ok((await decodeDuelChallenge(builtHash.slice(1))).ghost !== null, 'decodeDuelChallenge tolerates missing leading #');
 
-  const wrongVersion = await decodeDuelChallenge(`#v=2&r=w72.3-100-5-3&g=${duelCode}`);
+  const wrongVersion = await decodeDuelChallenge(`#v=2&r=w72.3-100-5-3&g=${duelCode}`, 1);
   ok(!wrongVersion.versionOk && wrongVersion.version === 2, 'decodeDuelChallenge version mismatch detected');
   ok(wrongVersion.ghost === null && wrongVersion.ghostCode === null && wrongVersion.ghostDropped === 'version', 'decodeDuelChallenge version mismatch drops ghost');
   ok(wrongVersion.result !== null && wrongVersion.result.outcome === 'win', 'decodeDuelChallenge version mismatch keeps result');
+
+  const futureVersion = await decodeDuelChallenge(`#v=3&r=w72.3-100-5-3&a=1&g=${duelCode}`);
+  ok(
+    !futureVersion.versionOk &&
+      futureVersion.version === 3 &&
+      futureVersion.assisted === false &&
+      futureVersion.ghost === null &&
+      futureVersion.ghostDropped === 'version' &&
+      futureVersion.result !== null,
+    'decodeDuelChallenge default rejects unknown future version',
+  );
 
   const oversizedHash = `#v=1&r=w72.3-100-5-3&g=${'A'.repeat(DUEL_CHALLENGE_MAX_URL + 100)}`;
   const oversize = await decodeDuelChallenge(oversizedHash);
@@ -814,6 +865,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(d.enemy.speed === espeed, 'frozen countdown keeps enemy speed');
     ok(d.ai.tick === aiTick && d.ai.state === aiState, 'frozen countdown keeps AI idle');
     ok(d.t > 1.4 && Number.isFinite(d.enemy.y) && Number.isFinite(d.player.y), 'frozen countdown advances time/buoyancy only');
+    ok(d.runT === 0, 'frozen countdown does not advance runT/grace');
   }
 
   // Broadside arc + range gating (port = +x at yaw 0).
@@ -839,6 +891,12 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     d.enemy.x = r * Math.sin((130 * Math.PI) / 180);
     d.enemy.z = r * Math.cos((130 * Math.PI) / 180);
     ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'arc rejects 130 deg');
+    d.enemy.x = r * Math.sin((120 * Math.PI) / 180);
+    d.enemy.z = r * Math.cos((120 * Math.PI) / 180);
+    ok(
+      playerBroadsideBears(d, d.enemy.x, d.enemy.z, 1) === broadsideBears(d.player, d.enemy.x, d.enemy.z, 1),
+      'standard player arc matches AI predicate at 120 deg boundary',
+    );
     d.enemy.x = 10;
     d.enemy.z = 0;
     ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'range rejects target closer than 25m');
@@ -1823,6 +1881,9 @@ function approx(a: number, b: number, eps: number, msg: string): void {
         `${RUN_STAGES[stage].id}:${d.outcome ?? 'timeout'}@${(steps * dt).toFixed(1)}s salvos=${salvos} hits=${hits} php=${d.player.hull.toFixed(0)} ehp=${d.enemy.hull.toFixed(0)}`,
       );
     }
+    ok(stats[0] === 'cinder:win@10.2s salvos=2 hits=4 php=100 ehp=0', 'bot cinder baseline unchanged');
+    ok(stats[1] === 'longtom:win@35.5s salvos=5 hits=15 php=100 ehp=0', 'bot longtom baseline unchanged');
+    ok(stats[2] === 'barnacle:win@72.0s salvos=11 hits=27 php=18 ehp=0', 'bot barnacle baseline unchanged');
     console.log(`bot: ${stats.join(' | ')}`);
   }
 }
@@ -2549,6 +2610,791 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(d.reefCooldown[0] === 1.0, 'frozen countdown leaves reef cooldown unchanged');
     ok(d.player.hull === hull && !d.player.dead, 'frozen countdown skips reef damage even overlapping');
   }
+}
+
+// --- Package D: casual handling, rookie difficulty, grace, challenge v2 ---
+{
+  const dw = makeDuelWaveSet(20261215);
+  const dt = DUEL_FIXED_DT;
+  const idle = { throttle: 0, rudder: 0, fire: false };
+  const quiet = (
+    d: DuelState,
+    px = 0,
+    pz = 0,
+    pyaw = 0,
+    ex = 0,
+    ez = 200,
+    eyaw = Math.PI,
+  ): void => {
+    d.player.x = px;
+    d.player.z = pz;
+    d.player.yaw = pyaw;
+    d.player.speed = 0;
+    d.player.throttle = 0;
+    d.player.rudder = 0;
+    d.player.reloadPort = 0;
+    d.player.reloadStar = 0;
+    d.player.hull = 100;
+    d.player.dead = false;
+    d.enemy.x = ex;
+    d.enemy.z = ez;
+    d.enemy.yaw = eyaw;
+    d.enemy.speed = 0;
+    d.enemy.throttle = 0;
+    d.enemy.rudder = 0;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    d.ai.tick = 1e9;
+    d.ai.react = 0;
+    d.outcome = null;
+    d.outcomeT = 0;
+  };
+
+  // Standard handling and explicit-standard equivalence.
+  ok(
+    STANDARD_PLAYER_HANDLING.accel === SHIP_ACCEL &&
+      STANDARD_PLAYER_HANDLING.decel === SHIP_DECEL &&
+      STANDARD_PLAYER_HANDLING.turnRate === SHIP_TURN_RATE &&
+      STANDARD_PLAYER_HANDLING.authorityMin === 0.25 &&
+      STANDARD_PLAYER_HANDLING.authoritySpeed === 4 &&
+      STANDARD_PLAYER_HANDLING.minAngle === BROADSIDE_MIN_ANGLE &&
+      STANDARD_PLAYER_HANDLING.maxAngle === BROADSIDE_MAX_ANGLE,
+    'standard player handling matches constants',
+  );
+  ok(
+    CASUAL_PLAYER_HANDLING.accel === 2.4 &&
+      CASUAL_PLAYER_HANDLING.decel === 3.4 &&
+      CASUAL_PLAYER_HANDLING.authorityMin === 0.4 &&
+      CASUAL_PLAYER_HANDLING.authoritySpeed === 2.5,
+    'casual accel/decel/authority values',
+  );
+  approx(CASUAL_PLAYER_HANDLING.turnRate, (16 * Math.PI) / 180, 1e-15, 'casual turn rate 16 deg/s');
+  approx(CASUAL_PLAYER_HANDLING.minAngle, (50 * Math.PI) / 180, 1e-15, 'casual min broadside angle 50 deg');
+  approx(CASUAL_PLAYER_HANDLING.maxAngle, (130 * Math.PI) / 180, 1e-15, 'casual max broadside angle 130 deg');
+
+  {
+    const snap = (d: DuelState) => ({
+      t: d.t,
+      runT: d.runT,
+      grace: d.grace,
+      playerCasual: d.playerCasual,
+      hand: { ...d.hand },
+      player: { ...d.player },
+      enemy: { ...d.enemy },
+      shells: d.shells.map((s) => ({ ...s })),
+      outcome: d.outcome,
+      outcomeT: d.outcomeT,
+      ai: { ...d.ai },
+      preset: { ...d.preset },
+      mods: { ...d.mods },
+      enemyFuse: d.enemyFuse,
+    });
+    const a = makeDuel(dw, 9001);
+    const b = makeDuel(dw, 9001, { casual: false, difficulty: 'standard', grace: 0 });
+    ok(a.playerCasual === false && a.hand === STANDARD_PLAYER_HANDLING && a.grace === 0 && a.runT === 0, 'standard duel defaults');
+    ok(b.hand === STANDARD_PLAYER_HANDLING && b.preset === ENEMY_PRESETS.duel, 'explicit standard uses shared preset');
+    assert.deepEqual(snap(a), snap(b));
+    checks++;
+    for (let i = 0; i < 600; i++) {
+      const inp = {
+        throttle: i < 200 ? 0.45 : i < 400 ? 0.9 : 0.3,
+        rudder: i < 120 ? 1 : i < 300 ? -1 : 0,
+        fire: i % 90 === 0,
+      };
+      stepDuel(a, inp, dt);
+      stepDuel(b, inp, dt);
+      if (i % 120 === 119) {
+        assert.deepEqual(snap(a), snap(b));
+        checks++;
+      }
+    }
+  }
+
+  // Casual movement: 0->max ~4.58s, accel/decel, turn authority.
+  {
+    const accelDuel = makeDuel(dw, 9010, { casual: true });
+    quiet(accelDuel);
+    ok(accelDuel.playerCasual === true && accelDuel.hand === CASUAL_PLAYER_HANDLING, 'casual duel flags');
+    stepDuel(accelDuel, { throttle: 1, rudder: 0, fire: false }, dt);
+    approx(accelDuel.player.speed, 2.4 * dt, 1e-12, 'casual first-step acceleration');
+
+    const d = makeDuel(dw, 9011, { casual: true });
+    quiet(d);
+    let tMax = 0;
+    for (let i = 0; i < 600 && d.player.speed < SHIP_SPEED_MAX - 1e-9; i++) {
+      stepDuel(d, { throttle: 1, rudder: 0, fire: false }, dt);
+      tMax += dt;
+    }
+    ok(d.player.speed >= SHIP_SPEED_MAX - 1e-9, 'casual reaches max speed');
+    approx(tMax, SHIP_SPEED_MAX / 2.4, dt + 1e-9, 'casual 0->max speed ~4.58s +/-1 tick');
+
+    const dec = makeDuel(dw, 9012, { casual: true });
+    quiet(dec);
+    dec.player.speed = SHIP_SPEED_MAX;
+    stepDuel(dec, idle, dt);
+    approx(dec.player.speed, SHIP_SPEED_MAX - 3.4 * dt, 1e-9, 'casual deceleration at 3.4 m/s2');
+
+    const yawRate = (speed0: number, throttle: number, turnMul = 1): number => {
+      const y = makeDuel(dw, 9013, { casual: true, playerMods: { turnMul } });
+      quiet(y);
+      y.player.speed = speed0;
+      const yaw0 = y.player.yaw;
+      stepDuel(y, { throttle, rudder: 1, fire: false }, dt);
+      return wrapAngle(y.player.yaw - yaw0) / dt;
+    };
+    approx(yawRate(SHIP_SPEED_MAX, 1), (16 * Math.PI) / 180, 1e-9, 'casual full rudder at cruise 16 deg/s');
+    approx(yawRate(SHIP_SPEED_MAX, 1, 1.5), ((16 * Math.PI) / 180) * 1.5, 1e-9, 'casual turnMul applies');
+    approx(yawRate(0, 0), ((16 * Math.PI) / 180) * 0.4, 1e-9, 'casual rudder at rest authority 0.4 = 6.4 deg/s');
+  }
+
+  // Broadside arcs: casual 50..130, standard/AI 60..120, range 25..150.
+  {
+    const casual = makeDuel(dw, 9030, { casual: true });
+    quiet(casual);
+    const r = 80;
+    const at = (deg: number) => ({ x: r * Math.sin((deg * Math.PI) / 180), z: r * Math.cos((deg * Math.PI) / 180) });
+    const p49 = at(49);
+    const p50 = at(50);
+    const p60 = at(60);
+    const p119 = at(119);
+    const p120 = at(120);
+    const p130 = at(130);
+    const p131 = at(131);
+    ok(playerBroadsideBears(casual, p50.x, p50.z, 1), 'casual player arc accepts 50 deg port');
+    ok(!playerBroadsideBears(casual, p50.x, p50.z, -1), 'casual 50 deg port does not bear on starboard');
+    ok(!playerBroadsideBears(casual, p49.x, p49.z, 1), 'casual player arc rejects 49 deg');
+    ok(playerBroadsideBears(casual, p130.x, p130.z, 1), 'casual player arc accepts 130 deg');
+    ok(!playerBroadsideBears(casual, p131.x, p131.z, 1), 'casual player arc rejects 131 deg');
+    ok(!broadsideBears(casual.player, p50.x, p50.z, 1), 'standard broadsideBears rejects 50 deg');
+    ok(broadsideBears(casual.player, p60.x, p60.z, 1), 'standard broadsideBears accepts 60 deg');
+
+    const std = makeDuel(dw, 9031);
+    quiet(std);
+    ok(
+      std.hand === STANDARD_PLAYER_HANDLING &&
+        std.hand.minAngle === BROADSIDE_MIN_ANGLE &&
+        std.hand.maxAngle === BROADSIDE_MAX_ANGLE,
+      'standard player arc bounds 60/120',
+    );
+    ok(!playerBroadsideBears(std, p50.x, p50.z, 1) && !playerBroadsideBears(std, p130.x, p130.z, 1), 'standard player arc rejects 50/130');
+    ok(
+      playerBroadsideBears(std, p60.x, p60.z, 1) &&
+        playerBroadsideBears(std, p119.x, p119.z, 1) &&
+        playerBroadsideBears(std, p120.x, p120.z, 1),
+      'standard player arc accepts 60/120 edges',
+    );
+    ok(playerBroadsideBears(std, 25, 0, 1) && playerBroadsideBears(std, 150, 0, 1), 'standard player range keeps 25/150 inclusive');
+    ok(!playerBroadsideBears(std, 24.99, 0, 1) && !playerBroadsideBears(std, 150.01, 0, 1), 'standard player range rejects outside 25..150');
+    ok(
+      playerBroadsideBears(casual, 25, 0, 1) &&
+        playerBroadsideBears(casual, 150, 0, 1) &&
+        !playerBroadsideBears(casual, 24, 0, 1) &&
+        !playerBroadsideBears(casual, 151, 0, 1),
+      'casual player range keeps 25..150',
+    );
+
+    const fire = makeDuel(dw, 9032, { casual: true });
+    quiet(fire);
+    fire.enemy.x = p50.x;
+    fire.enemy.z = p50.z;
+    const ev = stepDuel(fire, { throttle: 0, rudder: 0, fire: true }, dt);
+    ok(ev.fired.length === 1 && ev.fired[0].owner === 'player' && ev.fired[0].side === 1, 'casual manual fire uses 50 deg arc');
+
+    const sfire = makeDuel(dw, 9033);
+    quiet(sfire);
+    sfire.enemy.x = p50.x;
+    sfire.enemy.z = p50.z;
+    const sev = stepDuel(sfire, { throttle: 0, rudder: 0, fire: true }, dt);
+    ok(sev.fired.length === 0, 'standard manual fire rejects 50 deg');
+
+    const dbl = makeDuel(dw, 9034, { casual: true });
+    quiet(dbl);
+    dbl.enemy.x = p130.x;
+    dbl.enemy.z = p130.z;
+    const dev = stepDuel(dbl, { throttle: 0, rudder: 0, fire: true, doubleShot: true }, dt);
+    ok(
+      dev.fired.length === 1 &&
+        dev.fired[0].double === true &&
+        dbl.shells.length === DOUBLE_GUNS &&
+        dbl.player.reloadPort === DOUBLE_RELOAD,
+      'casual double-shot uses 130 deg arc and keeps double stats',
+    );
+  }
+
+  // Rookie difficulty preset scaling without mutating shared presets.
+  {
+    const rook = makeDuel(dw, 9050, { difficulty: 'rookie' });
+    ok(rook.preset !== ENEMY_PRESETS.duel, 'rookie preset is a new object');
+    ok(
+      rook.preset.kind === 'duel' && rook.preset.hull === 75 && rook.enemy.hullMax === 75 && rook.enemy.hull === 75,
+      'rookie duel hull 75',
+    );
+    approx(rook.preset.reload, 6.25, 1e-12, 'rookie duel reload 6.25');
+    approx(rook.preset.damage, 4.5, 1e-12, 'rookie duel damage 4.5');
+    approx(rook.preset.react, 1.8, 1e-12, 'rookie duel react 1.8');
+    approx(rook.preset.speed, 10.45, 1e-12, 'rookie duel speed 10.45');
+    approx((rook.preset.turn * 180) / Math.PI, 11.9, 1e-9, 'rookie duel turn 11.9 deg/s');
+    ok(
+      rook.preset.minRange === BROADSIDE_MIN_RANGE &&
+        rook.preset.maxRange === BROADSIDE_MAX_RANGE &&
+        rook.preset.supportsDouble === true,
+      'rookie keeps kind/ranges/double',
+    );
+
+    const rcinder = makeDuel(dw, 9051, { enemyKind: 'cinder', difficulty: 'rookie' });
+    ok(rcinder.preset !== ENEMY_PRESETS.cinder && rcinder.preset.hull === 28 && rcinder.enemy.hull === 28, 'rookie cinder hull stays 28');
+    const rbarn = makeDuel(dw, 9052, { enemyKind: 'barnacle', difficulty: 'rookie' });
+    ok(rbarn.preset.kind === 'barnacle' && rbarn.preset.hull === 120 && rbarn.enemy.hull === 120, 'rookie barnacle hull scales 120');
+    approx(rbarn.preset.reload, 10, 1e-12, 'rookie barnacle reload 10');
+    approx(rbarn.preset.damage, 6.75, 1e-12, 'rookie barnacle damage 6.75');
+    approx(rbarn.preset.react, 2.8, 1e-12, 'rookie barnacle react 2.8');
+    approx(rbarn.preset.speed, 6.5 * 0.95, 1e-12, 'rookie barnacle speed scaled');
+    approx(rbarn.preset.turn, ((9 * Math.PI) / 180) * 0.85, 1e-12, 'rookie barnacle turn scaled');
+
+    ok(
+      ENEMY_PRESETS.duel.hull === 100 &&
+        ENEMY_PRESETS.duel.reload === BROADSIDE_RELOAD &&
+        ENEMY_PRESETS.duel.damage === BALL_DAMAGE &&
+        ENEMY_PRESETS.duel.react === 0.9 &&
+        ENEMY_PRESETS.duel.speed === SHIP_SPEED_MAX &&
+        ENEMY_PRESETS.duel.turn === SHIP_TURN_RATE,
+      'shared duel preset not mutated',
+    );
+    ok(
+      ENEMY_PRESETS.cinder.hull === 28 &&
+        ENEMY_PRESETS.barnacle.hull === 160 &&
+        ENEMY_PRESETS.barnacle.reload === 8 &&
+        ENEMY_PRESETS.barnacle.damage === 9,
+      'shared presets not mutated',
+    );
+    const clampR = makeDuel(dw, 9053, { difficulty: 'rookie', enemyHull: 100 });
+    ok(clampR.enemy.hull === 75 && clampR.enemy.hullMax === 75, 'rookie enemyHull clamps to rookie hull');
+    const customR = makeDuel(dw, 9054, { difficulty: 'rookie', enemyHull: 40 });
+    ok(customR.enemy.hull === 40, 'rookie enemyHull below cap applies');
+    const stdR = makeDuel(dw, 9055);
+    ok(
+      stdR.preset === ENEMY_PRESETS.duel &&
+        stdR.enemy.hullMax === 100 &&
+        stdR.preset.reload === BROADSIDE_RELOAD &&
+        stdR.preset.damage === BALL_DAMAGE &&
+        stdR.preset.react === 0.9,
+      'standard preset untouched',
+    );
+
+    const rlong = makeDuel(dw, 9056, { enemyKind: 'longtom', difficulty: 'rookie' });
+    ok(rlong.preset !== ENEMY_PRESETS.longtom && rlong.preset.hull === 75 && rlong.enemy.hull === 75, 'rookie longtom hull scales');
+    approx(rlong.preset.reload, 7.5, 1e-12, 'rookie longtom reload 7.5');
+    approx(rlong.preset.damage, 4.5, 1e-12, 'rookie longtom damage 4.5');
+    approx(rlong.preset.speed, 9.5, 1e-12, 'rookie longtom speed 9.5');
+    approx((rlong.preset.turn * 180) / Math.PI, 9.35, 1e-9, 'rookie longtom turn 9.35 deg/s');
+
+    const firstEnemyHit = (opts: { difficulty?: 'rookie' }) => {
+      const d = makeDuel(dw, 9070, opts);
+      quiet(d, 80, 0, 0, 0, 0, 0);
+      d.enemy.reloadPort = 0;
+      d.enemy.reloadStar = 999;
+      let fired = false;
+      let reloadAfter = -1;
+      let drop = -1;
+      let hull = d.player.hull;
+      for (let i = 0; i < 600 && drop < 0; i++) {
+        const ev = stepDuel(d, idle, dt);
+        for (const f of ev.fired) {
+          if (f.owner === 'enemy' && !fired) {
+            fired = true;
+            reloadAfter = d.enemy.reloadPort;
+          }
+        }
+        if (d.player.hull < hull) {
+          drop = hull - d.player.hull;
+          hull = d.player.hull;
+        }
+      }
+      return { fired, reloadAfter, drop };
+    };
+    const stdHit = firstEnemyHit({});
+    const rookHit = firstEnemyHit({ difficulty: 'rookie' });
+    ok(stdHit.fired && rookHit.fired, 'enemy fires in standard and rookie step tests');
+    approx(stdHit.reloadAfter, BROADSIDE_RELOAD, 0.05, 'standard preset reload wired into step');
+    approx(rookHit.reloadAfter, 6.25, 0.05, 'rookie preset reload wired into step');
+    approx(stdHit.drop, BALL_DAMAGE, 1e-9, 'standard preset damage wired into step');
+    approx(rookHit.drop, 4.5, 1e-6, 'rookie preset damage wired into step');
+  }
+
+  // Grace window: enemy fire/reaction and Cinder fuse ignition wait; lit fuse keeps burning.
+  {
+    const grace = 2;
+    const d = makeDuel(dw, 9060, { grace });
+    quiet(d, 80, 0, 0, 0, 0, 0);
+    d.enemy.reloadPort = 0;
+    d.enemy.reloadStar = 999;
+    ok(d.grace === grace && d.runT === 0, 'grace configured');
+    let firedDuring = 0;
+    let maxReactDuring = 0;
+    for (let i = 0; i < 119; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) firedDuring++;
+      maxReactDuring = Math.max(maxReactDuring, d.ai.react);
+    }
+    ok(d.runT < grace, 'grace test steps remain inside grace');
+    ok(firedDuring === 0 && d.player.hull === 100, 'enemy does not fire during grace');
+    ok(maxReactDuring === 0 && d.ai.react === 0, 'enemy reaction timer held during grace');
+    let fireT = -1;
+    for (let i = 0; i < 180 && fireT < 0; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) fireT = d.runT;
+    }
+    ok(fireT >= grace && fireT <= grace + 0.9 + 2 * dt, `enemy fires after grace (${fireT.toFixed(3)})`);
+
+    const std = makeDuel(dw, 9061);
+    quiet(std, 80, 0, 0, 0, 0, 0);
+    std.enemy.reloadPort = 0;
+    std.enemy.reloadStar = 999;
+    let stdFireT = -1;
+    for (let i = 0; i < 120 && stdFireT < 0; i++) {
+      const ev = stepDuel(std, idle, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) stdFireT = std.runT;
+    }
+    ok(std.grace === 0 && std.runT > 0, 'standard grace 0 runs immediately');
+    ok(stdFireT > 0 && stdFireT <= 1.2, `standard enemy fires promptly (${stdFireT.toFixed(3)})`);
+
+    const c = makeDuel(dw, 9062, { enemyKind: 'cinder', grace });
+    quiet(c, 0, 0, 0, 0, 25, Math.PI);
+    let fusedEarly = false;
+    for (let i = 0; i < 119; i++) {
+      stepDuel(c, idle, dt);
+      if (c.enemyFuse >= 0) fusedEarly = true;
+    }
+    ok(!fusedEarly && c.enemyFuse < 0 && c.runT < grace, 'cinder fuse not ignited before grace');
+    let fuseT = -1;
+    for (let i = 0; i < 120 && fuseT < 0; i++) {
+      stepDuel(c, idle, dt);
+      if (c.enemyFuse >= 0) fuseT = c.runT;
+    }
+    ok(fuseT >= grace && fuseT <= grace + 2 * dt, `cinder fuse ignites after grace (${fuseT.toFixed(3)})`);
+
+    const lit = makeDuel(dw, 9063, { enemyKind: 'cinder', grace });
+    quiet(lit, 0, 0, 0, 0, 25, Math.PI);
+    lit.enemyFuse = CINDER_FUSE_TIME;
+    stepDuel(lit, idle, dt);
+    approx(lit.enemyFuse, CINDER_FUSE_TIME - dt, 1e-9, 'lit cinder fuse keeps counting during grace');
+
+    ok(
+      makeDuel(dw, 9064, { grace: -5 }).grace === 0 &&
+        makeDuel(dw, 9065, { grace: Number.NaN }).grace === 0,
+      'grace sanitizes negative/non-finite',
+    );
+  }
+
+  // Challenge URL v2: assisted flag, fallbacks, v1 compatibility, custom version mismatch.
+  {
+    const meta: DuelOutcomeMeta = { outcome: 'win', time: 72.34, hull: 99.6, salvos: 5.2, hits: 3 };
+    const samples: GhostSample[] = [];
+    for (let i = 0; i < 30; i++) {
+      samples.push({ x: i * 2, y: 1 + i * 0.05, z: -i * 1.5, yaw: i * 0.03, pitch: 0.01, roll: -0.02 });
+    }
+    const code = await encodeGhost(samples, 5.8);
+
+    const assisted = buildChallengeUrl('https://galetide.example/duel', 20261215, meta, code, { assisted: true });
+    const aUrl = new URL(assisted.url);
+    ok(
+      assisted.ghostIncluded &&
+        aUrl.hash.includes('v=2') &&
+        aUrl.hash.includes('a=1') &&
+        aUrl.hash.includes(`g=${code}`),
+      'assisted challenge emits v=2 and a=1',
+    );
+    const aDec = await decodeDuelChallenge(aUrl.hash);
+    ok(aDec.version === 2 && aDec.versionOk && aDec.assisted === true, 'assisted challenge decode flags');
+    ok(
+      aDec.result !== null &&
+        aDec.result.outcome === 'win' &&
+        aDec.result.time === 72.3 &&
+        aDec.ghost !== null &&
+        aDec.ghostCode === code &&
+        aDec.ghostDropped === null,
+      'assisted challenge ghost roundtrip',
+    );
+    if (aDec.ghost) approx(aDec.ghost.duration, 5.8, 0.011, 'assisted challenge ghost duration');
+
+    const hugeAssisted = buildChallengeUrl('https://galetide.example/duel', 20261215, meta, 'x'.repeat(5000), { assisted: true });
+    const hUrl = new URL(hugeAssisted.url);
+    ok(!hugeAssisted.ghostIncluded && hugeAssisted.length <= DUEL_CHALLENGE_MAX_URL, 'assisted oversized drops ghost');
+    ok(
+      hUrl.hash.includes('v=2') &&
+        hUrl.hash.includes('a=1') &&
+        hUrl.hash.includes('r=w72.3-100-5-3') &&
+        !hUrl.hash.includes('&g='),
+      'assisted ghost fallback keeps a=1',
+    );
+    const hDec = await decodeDuelChallenge(hUrl.hash);
+    ok(
+      hDec.versionOk && hDec.assisted === true && hDec.ghost === null && hDec.ghostDropped === null && hDec.result !== null && hDec.result.time === 72.3,
+      'assisted fallback decodes result and flag',
+    );
+    const nullAssisted = buildChallengeUrl('https://galetide.example/duel', 20261215, meta, null, { assisted: true });
+    ok(
+      !nullAssisted.ghostIncluded && new URL(nullAssisted.url).hash.includes('a=1'),
+      'assisted non-ghost link keeps a=1',
+    );
+
+    const plain = buildChallengeUrl('https://galetide.example/duel', 20261215, meta, code);
+    const pUrl = new URL(plain.url);
+    ok(
+      plain.ghostIncluded && pUrl.hash.includes('v=2') && !pUrl.hash.includes('a=1'),
+      'standard challenge emits v=2 without a=1',
+    );
+    const pDec = await decodeDuelChallenge(pUrl.hash);
+    ok(pDec.versionOk && pDec.version === 2 && pDec.assisted === false && pDec.ghost !== null, 'unassisted v2 decodes assisted false');
+
+    const v1 = await decodeDuelChallenge(`#v=1&r=w72.3-100-5-3&g=${code}`);
+    ok(
+      v1.version === 1 &&
+        v1.versionOk &&
+        v1.assisted === false &&
+        v1.ghost !== null &&
+        v1.ghostCode === code &&
+        v1.ghostDropped === null,
+      'v1 code remains valid and unassisted',
+    );
+    const v1AssistParam = await decodeDuelChallenge(`#v=1&r=w72.3-100-5-3&a=1&g=${code}`);
+    ok(v1AssistParam.versionOk && v1AssistParam.assisted === false, 'v1 ignores a=1');
+    const wrong = await decodeDuelChallenge(`#v=2&r=w72.3-100-5-3&a=1&g=${code}`, 1);
+    ok(
+      !wrong.versionOk &&
+        wrong.assisted === false &&
+        wrong.ghost === null &&
+        wrong.ghostCode === null &&
+        wrong.ghostDropped === 'version' &&
+        wrong.result !== null &&
+        wrong.result.outcome === 'win',
+      'custom expectedVersion mismatch drops ghost and keeps result',
+    );
+    const wrong3 = await decodeDuelChallenge(`#v=2&r=w72.3-100-5-3&a=1&g=${code}`, 3);
+    ok(
+      !wrong3.versionOk && wrong3.assisted === false && wrong3.ghost === null && wrong3.ghostDropped === 'version' && wrong3.result !== null,
+      'custom expectedVersion 3 mismatch drops ghost',
+    );
+    const noVersion = await decodeDuelChallenge('#r=w72.3-100-5-3&a=1');
+    ok(
+      noVersion.version === null && !noVersion.versionOk && noVersion.assisted === false && noVersion.result !== null,
+      'assisted flag requires valid version',
+    );
+    ok(DUEL_DAILY_CASUAL_KEY === 'galetide.duel.daily.casual', 'duel daily casual key export');
+  }
+}
+
+// --- duel settings: preference codecs and adaptive quality ---
+{
+  const feed = (m: QualityMonitor, frameMs: number, frames: number, nowMs = 0, active = true): void => {
+    for (let i = 0; i < frames; i++) observeQualityFrame(m, frameMs, nowMs, active);
+  };
+
+  ok(
+    DUEL_QUALITY_KEY === 'galetide.duel.quality.v1' &&
+      DUEL_MOTION_KEY === 'galetide.duel.motion.v1' &&
+      DUEL_SHAKE_KEY === 'galetide.duel.shake.v1' &&
+      DUEL_SOUND_KEY === 'galetide.duel.sound.v1' &&
+      DUEL_CASUAL_KEY === 'galetide.duel.casual.v1' &&
+      DUEL_ONBOARDED_KEY === 'galetide.duel.onboarded.v1',
+    'duel settings storage keys',
+  );
+
+  ok(
+    parseQualityPref(null) === 'auto' &&
+      parseQualityPref('') === 'auto' &&
+      parseQualityPref('ultra') === 'auto' &&
+      parseQualityPref('auto') === 'auto' &&
+      parseQualityPref('high') === 'high' &&
+      parseQualityPref('medium') === 'medium' &&
+      parseQualityPref('low') === 'low',
+    'quality pref parse defaults and valid values',
+  );
+  ok(
+    encodeQualityPref('auto') === 'auto' &&
+      encodeQualityPref('high') === 'high' &&
+      encodeQualityPref('medium') === 'medium' &&
+      encodeQualityPref('low') === 'low',
+    'quality pref encode identity',
+  );
+
+  ok(
+    parseMotionPref(null) === 'auto' &&
+      parseMotionPref('0') === 'auto' &&
+      parseMotionPref('auto') === 'auto' &&
+      parseMotionPref('3') === 'auto' &&
+      parseMotionPref('1') === 'reduce' &&
+      parseMotionPref('reduce') === 'reduce' &&
+      parseMotionPref('2') === 'full' &&
+      parseMotionPref('full') === 'full',
+    'motion pref parse names, legacy numbers and fallback',
+  );
+  ok(
+    encodeMotionPref('auto') === '0' &&
+      encodeMotionPref('reduce') === '1' &&
+      encodeMotionPref('full') === '2',
+    'motion pref encode legacy numbers',
+  );
+
+  ok(
+    parseShakePref(null) === 'full' &&
+      parseShakePref('bogus') === 'full' &&
+      parseShakePref('100') === 'full' &&
+      parseShakePref('full') === 'full' &&
+      parseShakePref('50') === 'low' &&
+      parseShakePref('low') === 'low' &&
+      parseShakePref('0') === 'off' &&
+      parseShakePref('off') === 'off',
+    'shake pref parse names, legacy values and full default',
+  );
+  ok(
+    encodeShakePref('off') === '0' && encodeShakePref('low') === '50' && encodeShakePref('full') === '100',
+    'shake pref encode percentages',
+  );
+  ok(shakeScale('off') === 0 && shakeScale('low') === 0.5 && shakeScale('full') === 1, 'shake scale mapping');
+
+  ok(
+    parseSoundVolume(null) === 55 &&
+      parseSoundVolume('') === 55 &&
+      parseSoundVolume('   ') === 55 &&
+      parseSoundVolume('abc') === 55 &&
+      parseSoundVolume('NaN') === 55 &&
+      parseSoundVolume('Infinity') === 55 &&
+      parseSoundVolume('-10') === 0 &&
+      parseSoundVolume('0') === 0 &&
+      parseSoundVolume('55') === 55 &&
+      parseSoundVolume('100') === 100 &&
+      parseSoundVolume('150') === 100 &&
+      parseSoundVolume('42.6') === 43,
+    'sound volume parse default, invalid, clamp and rounding',
+  );
+  ok(
+    encodeSoundVolume(NaN) === '55' &&
+      encodeSoundVolume(Infinity) === '55' &&
+      encodeSoundVolume(-5) === '0' &&
+      encodeSoundVolume(42.6) === '43' &&
+      encodeSoundVolume(55) === '55' &&
+      encodeSoundVolume(150) === '100',
+    'sound volume encode clamp, rounding and non-finite default',
+  );
+
+  ok(
+    parseCasualMode(null) === true &&
+      parseCasualMode('') === true &&
+      parseCasualMode('1') === true &&
+      parseCasualMode('false') === true &&
+      parseCasualMode('0') === false,
+    'casual mode defaults on and only 0 disables',
+  );
+  ok(encodeCasualMode(true) === '1' && encodeCasualMode(false) === '0', 'casual mode encode');
+  ok(
+    parseOnboarded('1') === true &&
+      parseOnboarded(null) === false &&
+      parseOnboarded('0') === false &&
+      parseOnboarded('true') === false,
+    'onboarded flag strict parse',
+  );
+
+  ok(
+    effectiveReduceMotion('reduce', false) === true &&
+      effectiveReduceMotion('full', true) === false &&
+      effectiveReduceMotion('auto', true) === true &&
+      effectiveReduceMotion('auto', false) === false,
+    'effective reduce motion follows explicit pref or OS for auto',
+  );
+
+  ok(
+    bootQuality('high', { lowOverride: true, coarse: true, lowCores: true }) === 'low' &&
+      bootQuality('auto', { lowOverride: true }) === 'low',
+    'boot quality low override wins',
+  );
+  ok(
+    bootQuality('high', { coarse: true, lowCores: true }) === 'high' &&
+      bootQuality('medium', {}) === 'medium' &&
+      bootQuality('low', { coarse: false, lowCores: false }) === 'low',
+    'boot quality explicit preference beats heuristics',
+  );
+  ok(
+    bootQuality('auto', { coarse: true }) === 'medium' &&
+      bootQuality('auto', { lowCores: true }) === 'medium' &&
+      bootQuality('auto', { coarse: true, lowCores: true }) === 'medium' &&
+      bootQuality('auto', {}) === 'high',
+    'boot quality auto heuristics',
+  );
+
+  ok(
+    qualityDpr('high', 2) === 1.5 &&
+      qualityDpr('high', 1.25) === 1.25 &&
+      qualityDpr('medium', 2) === 1 &&
+      qualityDpr('medium', 0.8) === 0.8 &&
+      qualityDpr('low', 2) === 0.75 &&
+      qualityDpr('low', 0.6) === 0.6,
+    'quality DPR caps per tier',
+  );
+  ok(
+    qualityDpr('high', 0.2) === 0.5 &&
+      qualityDpr('medium', 0.1) === 0.5 &&
+      qualityDpr('low', 0.25) === 0.5 &&
+      qualityDpr('high', NaN) === 1 &&
+      qualityDpr('medium', Infinity) === 1 &&
+      qualityDpr('low', NaN) === 0.75 &&
+      qualityDpr('high', -1) === 1,
+    'quality DPR floor, invalid fallback and fallback cap',
+  );
+  ok(
+    qualityPostfx('high') === true && qualityPostfx('medium') === false && qualityPostfx('low') === false,
+    'quality postfx only on high tier',
+  );
+
+  const median = makeQualityMonitor('auto', 'high');
+  for (const bad of [NaN, 0, -1, 251, Infinity]) observeQualityFrame(median, bad, 0, true);
+  ok(
+    median.samples.length === 0 && median.slowWindows === 0 && median.fastWindows === 0,
+    'quality monitor ignores invalid frame times',
+  );
+
+  feed(median, 30, 30);
+  ok(median.samples.length === 30 && median.slowWindows === 0, 'quality monitor buffers below 60 frames');
+  feed(median, 10, 30);
+  ok(
+    median.samples.length === 0 && median.slowWindows === 0 && median.fastWindows === 0,
+    'quality median window clears after 60 samples and averages mixed samples',
+  );
+  feed(median, 24, 60);
+  feed(median, 14, 60);
+  ok(median.slowWindows === 0 && median.fastWindows === 0, 'quality thresholds are strict at 24ms and 14ms');
+  feed(median, 13.9, 60);
+  ok(median.fastWindows === 1 && median.slowWindows === 0, 'median below 14ms counts as fast window');
+  feed(median, 24.1, 60);
+  ok(median.slowWindows === 1 && median.fastWindows === 0, 'median above 24ms counts as slow and resets fast');
+
+  const exact36 = makeQualityMonitor('auto', 'high');
+  feed(exact36, 36, 60, 0);
+  ok(exact36.slowWindows === 1 && exact36.pending === null, 'median 36ms is slow but not very slow');
+
+  const slow2 = makeQualityMonitor('auto', 'high');
+  feed(slow2, 30, 60, 0);
+  ok(slow2.pending === null && slow2.slowWindows === 1, 'one slow window below very-slow does not queue downgrade');
+  feed(slow2, 30, 60, 0);
+  ok(slow2.pending === 'medium' && slow2.slowWindows === 2, 'two slow windows queue one-tier downgrade');
+  ok(commitPendingQuality(slow2, 1000) === 'medium', 'commit applies queued tier');
+  ok(
+    slow2.tier === 'medium' &&
+      slow2.pending === null &&
+      slow2.samples.length === 0 &&
+      slow2.slowWindows === 0 &&
+      slow2.fastWindows === 0 &&
+      slow2.changes === 1 &&
+      slow2.lastChangeAt === 1000 &&
+      slow2.cooldownUntil === 11000,
+    'commit resets window state and starts cooldown',
+  );
+  ok(
+    commitPendingQuality(slow2, 2000) === null && slow2.tier === 'medium' && slow2.changes === 1,
+    'commit with no pending is a no-op',
+  );
+
+  const very = makeQualityMonitor('auto', 'high');
+  feed(very, 40, 60, 0);
+  ok(very.pending === 'medium', 'single very-slow window queues downgrade');
+  feed(very, 40, 60, 0);
+  ok(very.pending === 'medium', 'queued downgrade is not escalated before commit');
+  const midVery = makeQualityMonitor('auto', 'medium');
+  feed(midVery, 37, 60, 0);
+  ok(midVery.pending === 'low', 'very-slow window steps medium down to low');
+  const lowVery = makeQualityMonitor('auto', 'low');
+  feed(lowVery, 40, 60, 0);
+  ok(lowVery.pending === null && lowVery.tier === 'low', 'very-slow window at low tier does not queue');
+
+  const fastLow = makeQualityMonitor('auto', 'low');
+  feed(fastLow, 10, 60 * 7, 0);
+  ok(fastLow.fastWindows === 7 && fastLow.pending === null, 'seven fast windows do not queue upgrade');
+  feed(fastLow, 10, 60, 0);
+  ok(fastLow.fastWindows === 8 && fastLow.pending === 'medium', 'eight fast windows queue one-tier upgrade');
+  ok(commitPendingQuality(fastLow, 0) === 'medium' && fastLow.tier === 'medium', 'commit applies fast upgrade');
+  const fastMid = makeQualityMonitor('auto', 'medium');
+  feed(fastMid, 10, 60 * 8, 0);
+  ok(fastMid.pending === 'high', 'fast upgrade steps medium up to high');
+  const fastHigh = makeQualityMonitor('auto', 'high');
+  feed(fastHigh, 10, 60 * 8, 0);
+  ok(fastHigh.pending === null && fastHigh.fastWindows === 8, 'fast windows at high tier do not queue');
+
+  const hyst = makeQualityMonitor('auto', 'medium');
+  feed(hyst, 30, 60, 0);
+  feed(hyst, 10, 60, 0);
+  feed(hyst, 30, 60, 0);
+  ok(
+    hyst.pending === null && hyst.slowWindows === 1 && hyst.fastWindows === 0,
+    'alternating slow and fast windows reset each other without pending',
+  );
+  const hystFast = makeQualityMonitor('auto', 'low');
+  feed(hystFast, 10, 60 * 7, 0);
+  feed(hystFast, 30, 60, 0);
+  ok(
+    hystFast.fastWindows === 0 && hystFast.slowWindows === 1 && hystFast.pending === null,
+    'slow window breaks fast upgrade streak',
+  );
+
+  const manual = makeQualityMonitor('medium', 'medium');
+  feed(manual, 40, 60, 0);
+  feed(manual, 10, 60 * 8, 0);
+  ok(manual.pending === null && manual.tier === 'medium', 'manual preference never auto-changes tier');
+
+  const auto = makeQualityMonitor('auto', 'high');
+  feed(auto, 40, 60, 0);
+  ok(commitPendingQuality(auto, 1000) === 'medium' && auto.cooldownUntil === 11000, 'commit starts 10s cooldown');
+  feed(auto, 40, 60, 10999);
+  ok(auto.pending === null && auto.tier === 'medium', 'cooldown blocks auto downgrade before expiry');
+  feed(auto, 40, 60, 11000);
+  ok(auto.pending === 'low', 'auto downgrade allowed at cooldown boundary');
+  ok(commitPendingQuality(auto, 11000) === 'low' && auto.changes === 2, 'second auto change applies and fills budget');
+  feed(auto, 10, 60 * 8, 50000);
+  ok(auto.pending === null && auto.tier === 'low', 'auto upgrade blocked after two changes');
+
+  const idle = makeQualityMonitor('auto', 'high');
+  feed(idle, 40, 60, 0);
+  feed(idle, 20, 30, 0);
+  observeQualityFrame(idle, 20, 0, false);
+  ok(
+    idle.samples.length === 0 && idle.slowWindows === 0 && idle.fastWindows === 0 && idle.pending === 'medium',
+    'inactive frame clears samples and window counters but keeps pending',
+  );
+
+  const pref = makeQualityMonitor('auto', 'high');
+  feed(pref, 40, 60, 0);
+  ok(pref.pending === 'medium', 'auto monitor queues pending before preference tests');
+  ok(setQualityPreference(pref, 'auto', 5000) === null, 'setting auto returns null');
+  ok(
+    pref.pref === 'auto' &&
+      pref.tier === 'high' &&
+      pref.pending === null &&
+      pref.samples.length === 0 &&
+      pref.slowWindows === 0 &&
+      pref.fastWindows === 0 &&
+      pref.changes === 0 &&
+      pref.cooldownUntil === 5000,
+    'setting auto keeps tier, clears pending and resets auto budget cooldown',
+  );
+  feed(pref, 40, 60, 5000);
+  ok(setQualityPreference(pref, 'medium', 6000) === 'medium', 'explicit preference returns applied tier');
+  ok(
+    pref.pref === 'medium' &&
+      pref.tier === 'medium' &&
+      pref.pending === null &&
+      pref.samples.length === 0 &&
+      pref.slowWindows === 0 &&
+      pref.fastWindows === 0 &&
+      pref.changes === 0 &&
+      pref.cooldownUntil === 16000,
+    'explicit preference sets tier, clears pending and starts cooldown',
+  );
+  feed(pref, 40, 60, 6000);
+  feed(pref, 10, 60 * 8, 10000);
+  ok(pref.pending === null && pref.tier === 'medium', 'explicit preference disables auto adjustments');
+  ok(
+    setQualityPreference(pref, 'auto', 20000) === null && pref.tier === 'medium' && pref.cooldownUntil === 20000,
+    'switching back to auto keeps current tier',
+  );
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

@@ -34,6 +34,7 @@ body {
   width: 100%;
   height: 100%;
   display: block;
+  touch-action: none;
 }
 
 #speedfx {
@@ -1258,8 +1259,8 @@ body.low-hull #hit-vignette {
   }
 }
 
+/* Gameplay gestures are blocked on #scene only so overlays/panels stay scrollable on touch. */
 body {
-  touch-action: none;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -2291,4 +2292,600 @@ body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([h
     min-height: 0;
     margin-top: 2px;
   }
+}
+
+/* ---------- Package D: Casual assist, camera/settings, pause panel & polish ---------- */
+
+/* Overlays scroll on touch while #scene keeps gameplay gestures blocked. */
+.overlay {
+  touch-action: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.overlay .panel {
+  touch-action: pan-y;
+}
+
+/* LEFT GUNS / RIGHT GUNS labels + longer side-state strings */
+.broadside {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.broadside .label {
+  max-width: 100%;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.dir-arrow {
+  font-size: 9px;
+  line-height: 1;
+  letter-spacing: 0;
+  color: #ffd166;
+  opacity: 0.9;
+}
+
+.side-state {
+  min-width: 84px;
+  max-width: 100%;
+  font-size: 10.5px;
+  line-height: 1.25;
+  letter-spacing: 0.1em;
+  white-space: nowrap;
+}
+
+.broadside.fire .side-state {
+  min-width: 0;
+}
+
+/* Enemy marker pill auto-sizes for longer guidance/state strings */
+#enemy-marker {
+  max-width: 86vw;
+}
+
+#enemy-marker .marker-dist,
+#enemy-marker-dist {
+  display: inline-block;
+  width: max-content;
+  max-width: min(260px, 86vw);
+  min-width: 0;
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.25;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  overflow: visible;
+  text-align: center;
+  color: #f2fafc;
+  background: rgba(7, 19, 27, 0.9);
+  border: 1px solid rgba(178, 224, 236, 0.3);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  text-shadow: 0 1px 2px #000;
+}
+
+#enemy-marker.ready .marker-dist {
+  color: #dcffe7;
+  border-color: rgba(125, 255, 168, 0.65);
+}
+
+#enemy-marker.inarc .marker-dist {
+  color: #fff1c9;
+  border-color: rgba(255, 209, 102, 0.65);
+}
+
+#enemy-marker.farrange .marker-dist {
+  color: #ffd7bd;
+  border-color: rgba(255, 138, 61, 0.55);
+}
+
+/* First-run coach hint (same top position rules as .captain-bark) */
+.captain-bark.coach {
+  font-style: normal;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: #eafcff;
+  background: rgba(7, 19, 27, 0.88);
+  border-color: rgba(111, 227, 242, 0.42);
+  border-left: 2px solid #6fe3f2;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+body[data-mode='run'] .captain-bark.coach {
+  border-left-color: #ffd166;
+}
+
+/* Optional casual-mode accent on the throttle readout */
+body.casual-mode .ship-info .label,
+body.casual-mode #throttle-val {
+  color: #ffd166;
+}
+
+/* Pause + Help/Settings panel */
+#duel-pause {
+  padding: 12px;
+  overflow: hidden;
+}
+
+#duel-pause .panel {
+  width: min(680px, 100%);
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 26px 28px 22px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(111, 227, 242, 0.4) transparent;
+  text-align: center;
+}
+
+#duel-pause .panel::-webkit-scrollbar {
+  width: 8px;
+}
+
+#duel-pause .panel::-webkit-scrollbar-thumb {
+  background: rgba(111, 227, 242, 0.35);
+  border-radius: 99px;
+}
+
+#duel-pause .sub {
+  margin: 2px 0 12px;
+  color: #a8c1cc;
+  font-weight: 700;
+}
+
+#duel-pause .actions {
+  margin-top: 12px;
+  gap: 10px;
+  align-items: center;
+}
+
+#duel-pause .actions .primary {
+  padding: 12px 30px;
+  border-radius: 6px;
+}
+
+#duel-pause .actions .secondary {
+  min-height: 44px;
+  padding: 12px 20px;
+  border-radius: 6px;
+  border: 1px solid rgba(190, 230, 240, 0.35);
+  background: rgba(190, 230, 240, 0.06);
+  color: #eaf7fb;
+  text-shadow: 1px 1px 2px #000;
+}
+
+#duel-pause .actions .secondary:hover:not(:disabled) {
+  border-color: #6fe3f2;
+  background: rgba(111, 227, 242, 0.14);
+}
+
+body[data-mode='run'] #setting-casual,
+body[data-mode='run'] #skip-practice-btn {
+  display: none !important;
+}
+
+body[data-mode='run'] #pause-settings .pause-row:has(#setting-casual),
+body[data-mode='run'] .pause-controls .control-casual {
+  display: none;
+}
+
+.pause-settings {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(190, 230, 240, 0.18);
+  text-align: left;
+}
+
+.pause-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.pause-row-toggle {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pause-label {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: 0.16em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.toggle-btn,
+.seg-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  font: inherit;
+  cursor: pointer;
+  color: #c8dde6;
+  background: rgba(5, 14, 20, 0.55);
+  border: 1px solid rgba(178, 224, 236, 0.24);
+  border-radius: 6px;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease,
+    box-shadow 0.15s ease, transform 0.1s ease;
+}
+
+.toggle-btn {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 14px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-align: left;
+  color: #a8c1cc;
+}
+
+.toggle-btn:hover,
+.seg-btn:hover {
+  color: #f2fbff;
+  border-color: rgba(111, 227, 242, 0.5);
+  background: rgba(111, 227, 242, 0.08);
+}
+
+.toggle-btn[aria-pressed='true'] {
+  color: #1a0d02;
+  background: linear-gradient(180deg, #ffe08a, #ffb84d);
+  border-color: rgba(255, 233, 168, 0.9);
+  box-shadow: 0 0 16px rgba(255, 190, 70, 0.25), inset 0 1px rgba(255, 255, 255, 0.4);
+  text-shadow: none;
+}
+
+.toggle-btn[aria-pressed='true']:hover {
+  color: #1a0d02;
+  background: linear-gradient(180deg, #ffe9a8, #ffc266);
+  border-color: #ffe9a8;
+}
+
+.seg-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  padding: 3px;
+  background: rgba(5, 14, 20, 0.65);
+  border: 1px solid rgba(178, 224, 236, 0.22);
+  border-radius: 8px;
+}
+
+.seg-btn {
+  flex: 1 1 0;
+  min-width: 44px;
+  min-height: 38px;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  background: transparent;
+  border-color: transparent;
+}
+
+.seg-btn[aria-pressed='true'] {
+  color: #06161f;
+  background: linear-gradient(180deg, #8ff0fc, #4fc9dc);
+  border-color: rgba(190, 245, 255, 0.85);
+  box-shadow: 0 0 14px rgba(111, 227, 242, 0.28), inset 0 1px rgba(255, 255, 255, 0.35);
+  text-shadow: none;
+}
+
+.seg-btn[aria-pressed='true']:hover {
+  color: #06161f;
+  background: linear-gradient(180deg, #a5f4fe, #5fd4e6);
+  border-color: #c9f8ff;
+}
+
+.sound-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+#sound-range {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  height: 36px;
+  margin: 0;
+  background: transparent;
+  accent-color: #6fe3f2;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+
+#sound-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #6fe3f2 0%, rgba(111, 227, 242, 0.35) 100%);
+  border: 1px solid rgba(178, 224, 236, 0.28);
+}
+
+#sound-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  margin-top: -8px;
+  border-radius: 50%;
+  background: #ffd166;
+  border: 2px solid #0a1219;
+  box-shadow: 0 0 10px rgba(255, 209, 102, 0.5);
+}
+
+#sound-range::-moz-range-track {
+  height: 6px;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #6fe3f2 0%, rgba(111, 227, 242, 0.35) 100%);
+  border: 1px solid rgba(178, 224, 236, 0.28);
+}
+
+#sound-range::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffd166;
+  border: 2px solid #0a1219;
+  box-shadow: 0 0 10px rgba(255, 209, 102, 0.5);
+}
+
+#sound-range:focus-visible {
+  border-radius: 8px;
+}
+
+#sound-val {
+  flex: none;
+  min-width: 2.2ch;
+  text-align: right;
+  font-size: 12px;
+  color: #ffd166;
+}
+
+.pause-controls {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(190, 230, 240, 0.18);
+  text-align: left;
+  font-size: 11px;
+  line-height: 1.55;
+  letter-spacing: 0.03em;
+  color: #8aa3b5;
+  overflow-wrap: break-word;
+}
+
+.pause-controls p {
+  margin: 0;
+}
+
+.pause-controls p + p {
+  margin-top: 2px;
+}
+
+.pause-controls strong {
+  color: #c8dde6;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+#duel-pause button:focus-visible,
+#duel-pause input:focus-visible {
+  outline: 2px solid #6fe3f2;
+  outline-offset: 2px;
+}
+
+@media (max-width: 720px) and (min-height: 481px), (max-width: 720px) and (orientation: portrait) {
+  .duel-bottom {
+    bottom: calc(32px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-width: 720px) {
+  #duel-pause {
+    padding: 10px;
+  }
+
+  #duel-pause .panel {
+    width: 100%;
+    max-height: calc(100vh - 20px);
+    max-height: calc(100dvh - 20px);
+    padding: 20px 14px 16px;
+  }
+
+  #duel-pause .actions {
+    margin-top: 10px;
+  }
+
+  #duel-pause .actions .primary,
+  #duel-pause .actions .secondary {
+    flex: 1 1 auto;
+    min-height: 44px;
+    padding: 11px 16px;
+  }
+
+  .pause-settings {
+    gap: 7px;
+    margin-top: 10px;
+    padding-top: 10px;
+  }
+
+  .pause-row {
+    grid-template-columns: 54px minmax(0, 1fr);
+    gap: 4px 8px;
+  }
+
+  .pause-row-toggle {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pause-label {
+    font-size: 9px;
+    letter-spacing: 0.1em;
+  }
+
+  .toggle-btn,
+  .seg-btn {
+    min-height: 44px;
+  }
+
+  .seg-btn {
+    padding: 6px 7px;
+    font-size: 10.5px;
+    letter-spacing: 0.06em;
+  }
+
+  .sound-control {
+    gap: 8px;
+  }
+
+  #sound-range {
+    height: 44px;
+  }
+
+  .pause-controls {
+    font-size: 10.5px;
+    line-height: 1.5;
+  }
+
+  .broadside .label {
+    font-size: 9.5px;
+    letter-spacing: 0.1em;
+    gap: 3px;
+  }
+
+  .side-state {
+    min-width: 0;
+    font-size: 10px;
+    letter-spacing: 0.07em;
+  }
+
+  #enemy-marker .marker-dist {
+    max-width: 86vw;
+    padding: 2px 9px;
+    font-size: 11px;
+  }
+
+  .duel-controls {
+    font-size: 9.5px;
+    line-height: 1.2;
+    letter-spacing: 0.04em;
+  }
+
+  .captain-bark.coach {
+    max-width: calc(100% - 24px);
+    padding: 6px 10px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-height: 480px) {
+  #duel-pause {
+    padding: 8px;
+  }
+
+  #duel-pause .panel {
+    max-height: calc(100vh - 16px);
+    max-height: calc(100dvh - 16px);
+    padding: 12px 14px 10px;
+  }
+
+  #duel-pause .panel-icon {
+    display: none;
+  }
+
+  #duel-pause .sub {
+    margin: 0 0 8px;
+  }
+
+  #duel-pause .actions {
+    margin-top: 8px;
+  }
+
+  #duel-pause .actions .primary,
+  #duel-pause .actions .secondary {
+    min-height: 40px;
+    padding: 8px 16px;
+  }
+
+  .pause-settings {
+    gap: 6px;
+    margin-top: 8px;
+    padding-top: 8px;
+  }
+
+  .seg-btn,
+  .toggle-btn {
+    min-height: 38px;
+  }
+
+  .pause-controls {
+    margin-top: 8px;
+    padding-top: 8px;
+    font-size: 10.5px;
+    line-height: 1.4;
+  }
+}
+
+@media (pointer: coarse) {
+  .toggle-btn,
+  .seg-btn,
+  #duel-pause .actions .primary,
+  #duel-pause .actions .secondary {
+    min-height: 44px;
+  }
+
+  #sound-range {
+    height: 44px;
+  }
+}
+
+/* Motion toggle (html[data-motion='reduce']) mirrors the prefers-reduced-motion blocks */
+:root[data-motion='reduce'] #hit-vignette,
+:root[data-motion='reduce'] .hull-fill.low,
+:root[data-motion='reduce'] .toast,
+:root[data-motion='reduce'] .hull-fill {
+  animation: none !important;
+  transition: none !important;
+}
+
+:root[data-motion='reduce'] .fuse-warning,
+:root[data-motion='reduce'] .tempest-banner,
+:root[data-motion='reduce'] .fire-charge.ready,
+:root[data-motion='reduce'] body.tempest::after {
+  animation: none !important;
+}
+
+:root[data-motion='reduce'] .fire-charge-fill,
+:root[data-motion='reduce'] .refit-btn {
+  transition: none !important;
+}
+
+:root[data-motion='reduce'] body.tempest::after {
+  opacity: 0.8;
+}
+
+:root[data-motion='reduce'] .toggle-btn,
+:root[data-motion='reduce'] .seg-btn,
+:root[data-motion='reduce'] #sound-range,
+:root[data-motion='reduce'] #duel-pause button,
+:root[data-motion='reduce'] #duel-pause .panel,
+:root[data-motion='reduce'] .captain-bark.coach {
+  animation: none !important;
+  transition: none !important;
 }
