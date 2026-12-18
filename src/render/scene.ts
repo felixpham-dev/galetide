@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { sampleWave, type WaveSet } from '../sim/waves.ts';
 import { ARENA_RADIUS, bearingTo, type BroadsideSide, type DuelState, type EnemyKind, type ShipState } from '../sim/duel.ts';
+import { LIGHTNING_RADIUS, LIGHTNING_TELEGRAPH, type Reef } from '../sim/hazards.ts';
+import { mulberry32 } from '../sim/rng.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
 import { PostFX } from './postfx.ts';
@@ -178,6 +180,107 @@ void main() {
   #include <colorspace_fragment>
 }
 `;
+
+const telegraphBeamVert = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const telegraphBeamFrag = /* glsl */ `
+uniform float uTime;
+uniform float uOpacity;
+uniform vec3 uColor;
+varying vec2 vUv;
+void main() {
+  float bands = 0.62 + 0.38 * sin(vUv.y * 34.0 - uTime * 11.0);
+  float fade = smoothstep(0.0, 0.07, vUv.y) * (1.0 - smoothstep(0.55, 1.0, vUv.y));
+  vec3 col = uColor * (1.8 + 1.2 * bands);
+  gl_FragColor = vec4(col, uOpacity * bands * fade);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+const STRIKE_DURATION = 0.32;
+const STRIKE_BEAM_HEIGHT = 84;
+const STRIKE_BOLT_FLOATS = 3 * 12 * 6;
+
+/** Dark basalt cluster merged into one flat-shaded geometry (wet band near the waterline). */
+function buildReefGeometry(reef: Reef, index: number, low: boolean): THREE.BufferGeometry {
+  const radius = Math.max(1.5, reef.radius);
+  const height = Math.max(1.5, reef.height);
+  const seed = ((Math.round(reef.x * 73.1) * 73856093) ^ (Math.round(reef.z * 191.7) * 19349663) ^ ((index + 1) * 83492791)) >>> 0;
+  const rnd = mulberry32(seed);
+  const parts = low ? 3 : 4 + Math.floor(rnd() * 2);
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const colors: number[] = [];
+  const wet = new THREE.Color(0x121a20);
+  const mid = new THREE.Color(0x2c3740);
+  const top = new THREE.Color(0x51606b);
+  const col = new THREE.Color();
+  const base = new THREE.DodecahedronGeometry(1, 0);
+  const mat4 = new THREE.Matrix4();
+  const quat = new THREE.Quaternion();
+  const euler = new THREE.Euler();
+  const pos = new THREE.Vector3();
+  const scl = new THREE.Vector3();
+  for (let p = 0; p < parts; p++) {
+    const main = p === 0;
+    const ang = rnd() * Math.PI * 2;
+    const off = main ? 0 : (0.26 + rnd() * 0.24) * radius;
+    const topY = main ? height : height * (0.36 + rnd() * 0.44);
+    const bottomY = -2.4 - rnd() * 1.4;
+    const sx = main ? radius * (0.5 + rnd() * 0.2) : radius * (0.26 + rnd() * 0.18);
+    const sz = main ? radius * (0.5 + rnd() * 0.2) : radius * (0.24 + rnd() * 0.18);
+    const sy = (topY - bottomY) * 0.55;
+    const cy = (topY + bottomY) * 0.5;
+    // Direction-hashed bulge keeps duplicated polyhedron vertices welded.
+    const g = base.clone();
+    const ga = g.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < ga.count; i++) {
+      const vx = ga.getX(i);
+      const vy = ga.getY(i);
+      const vz = ga.getZ(i);
+      const bump =
+        1 +
+        0.14 * Math.sin(vx * 5.3 + vy * 3.1 + seed * 0.001) +
+        0.11 * Math.sin(vz * 4.7 - vy * 2.3 + p * 1.7);
+      ga.setXYZ(i, vx * bump, vy * bump, vz * bump);
+    }
+    g.computeVertexNormals();
+    euler.set((rnd() - 0.5) * 0.45, rnd() * Math.PI * 2, (rnd() - 0.5) * 0.45);
+    quat.setFromEuler(euler);
+    pos.set(Math.cos(ang) * off, cy, Math.sin(ang) * off);
+    scl.set(sx, sy, sz);
+    mat4.compose(pos, quat, scl);
+    g.applyMatrix4(mat4);
+    const gp = g.getAttribute('position') as THREE.BufferAttribute;
+    const gn = g.getAttribute('normal') as THREE.BufferAttribute;
+    for (let i = 0; i < gp.count; i++) {
+      const x = gp.getX(i);
+      const y = gp.getY(i);
+      const z = gp.getZ(i);
+      positions.push(x, y, z);
+      normals.push(gn.getX(i), gn.getY(i), gn.getZ(i));
+      const h = (y + 1.5) / (height + 1.5);
+      if (h < 0.3) col.copy(wet).lerp(mid, Math.max(0, h / 0.3));
+      else col.copy(mid).lerp(top, Math.min(1, (h - 0.3) / 0.55));
+      colors.push(col.r, col.g, col.b);
+    }
+    g.dispose();
+  }
+  base.dispose();
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.computeBoundingSphere();
+  return geo;
+}
 
 const tmpColorA = new THREE.Color();
 const tmpColorB = new THREE.Color();
@@ -398,6 +501,36 @@ export class GameView {
   private boltMat: THREE.LineBasicMaterial | null = null;
   private boltTimer = 0;
   private duelCamSide = 1;
+  private duelLow = false;
+  private reefGroup: THREE.Group;
+  private reefRockMat: THREE.MeshStandardMaterial;
+  private reefFoamMat: THREE.MeshBasicMaterial;
+  private reefFoamGeo: THREE.RingGeometry;
+  private reefClusters: { rock: THREE.Mesh; foam: THREE.Mesh; x: number; z: number; radius: number }[] = [];
+  private reefSource: readonly Reef[] | null = null;
+  private reefCount = 0;
+  private reefSignature = '';
+  private zoneGroup!: THREE.Group;
+  private zoneRing!: THREE.Mesh;
+  private zoneDisc!: THREE.Mesh;
+  private zoneInner!: THREE.Mesh;
+  private zoneBeam!: THREE.Mesh;
+  private zoneRingMat!: THREE.MeshBasicMaterial;
+  private zoneDiscMat!: THREE.MeshBasicMaterial;
+  private zoneInnerMat!: THREE.MeshBasicMaterial;
+  private zoneBeamMat!: THREE.ShaderMaterial;
+  private strikeGroup!: THREE.Group;
+  private strikeBolt!: THREE.LineSegments;
+  private strikeBoltMat!: THREE.LineBasicMaterial;
+  private strikeBoltPositions!: Float32Array;
+  private strikeColumn!: THREE.Mesh;
+  private strikeColumnMat!: THREE.MeshBasicMaterial;
+  private strikeRing!: THREE.Mesh;
+  private strikeRingMat!: THREE.MeshBasicMaterial;
+  private strikeT = 0;
+  private strikeFlash = 0;
+  private strikeRingBase = LIGHTNING_RADIUS;
+  private strikeSeed = 0;
   private duelEnv: ShipEnv = {
     time: 0,
     flash: 0,
@@ -496,6 +629,27 @@ export class GameView {
       opacity: 0.3,
       side: THREE.DoubleSide,
       depthWrite: false,
+    });
+
+    // Duel reef visuals (empty until resetCameraDuel receives reefs).
+    this.reefGroup = new THREE.Group();
+    this.scene.add(this.reefGroup);
+    this.reefRockMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.92,
+      metalness: 0.04,
+      flatShading: true,
+    });
+    this.reefFoamGeo = new THREE.RingGeometry(0.62, 1.12, 28);
+    this.reefFoamMat = new THREE.MeshBasicMaterial({
+      color: 0xa9deea,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      fog: false,
     });
 
     this.closeoutUniforms = { uTime: { value: 0 } };
@@ -1056,6 +1210,7 @@ export class GameView {
   }
 
   enableDuel(opts: { postfx?: boolean; low?: boolean } = {}): void {
+    this.duelLow = !!opts.low;
     this.boat.group.visible = false;
     this.ghost.group.visible = false;
     this.closeout.visible = false;
@@ -1164,6 +1319,124 @@ export class GameView {
       this.scene.add(shell);
       this.shellPool.push(shell);
     }
+
+    // Lightning strike-zone telegraph (cyan-white, additive) + reusable strike bolt.
+    const zoneSeg = opts.low ? 22 : 44;
+    const zoneRingGeo = new THREE.TorusGeometry(1, 0.024, 6, zoneSeg);
+    const zoneInnerGeo = new THREE.TorusGeometry(1, 0.04, 6, zoneSeg);
+    const zoneDiscGeo = new THREE.CircleGeometry(1, opts.low ? 18 : 36);
+    const zoneBeamGeo = new THREE.CylinderGeometry(0.55, 1, 1, opts.low ? 10 : 20, 1, true);
+    this.zoneRingMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.5, 2.8, 3.5),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+      side: THREE.DoubleSide,
+    });
+    this.zoneDiscMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0.7, 1.6, 2.2),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+      side: THREE.DoubleSide,
+    });
+    this.zoneInnerMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.2, 3.8, 4.6),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+      side: THREE.DoubleSide,
+    });
+    this.zoneBeamMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uOpacity: { value: 0 },
+        uColor: { value: new THREE.Color(0.55, 0.88, 1.0) },
+      },
+      vertexShader: telegraphBeamVert,
+      fragmentShader: telegraphBeamFrag,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+    });
+    this.zoneGroup = new THREE.Group();
+    this.zoneGroup.visible = false;
+    this.zoneRing = new THREE.Mesh(zoneRingGeo, this.zoneRingMat);
+    this.zoneRing.rotation.x = -Math.PI / 2;
+    this.zoneRing.position.y = 0.24;
+    this.zoneRing.frustumCulled = false;
+    this.zoneGroup.add(this.zoneRing);
+    this.zoneDisc = new THREE.Mesh(zoneDiscGeo, this.zoneDiscMat);
+    this.zoneDisc.rotation.x = -Math.PI / 2;
+    this.zoneDisc.position.y = 0.18;
+    this.zoneDisc.frustumCulled = false;
+    this.zoneGroup.add(this.zoneDisc);
+    this.zoneInner = new THREE.Mesh(zoneInnerGeo, this.zoneInnerMat);
+    this.zoneInner.rotation.x = -Math.PI / 2;
+    this.zoneInner.position.y = 0.3;
+    this.zoneInner.frustumCulled = false;
+    this.zoneGroup.add(this.zoneInner);
+    this.zoneBeam = new THREE.Mesh(zoneBeamGeo, this.zoneBeamMat);
+    this.zoneBeam.position.y = STRIKE_BEAM_HEIGHT * 0.5;
+    this.zoneBeam.frustumCulled = false;
+    this.zoneBeam.scale.set(LIGHTNING_RADIUS * 0.27, STRIKE_BEAM_HEIGHT, LIGHTNING_RADIUS * 0.27);
+    this.zoneGroup.add(this.zoneBeam);
+    this.scene.add(this.zoneGroup);
+
+    this.strikeGroup = new THREE.Group();
+    this.strikeGroup.visible = false;
+    this.strikeBoltPositions = new Float32Array(STRIKE_BOLT_FLOATS);
+    const strikeBoltGeo = new THREE.BufferGeometry();
+    const strikeBoltAttr = new THREE.BufferAttribute(this.strikeBoltPositions, 3);
+    strikeBoltAttr.setUsage(THREE.DynamicDrawUsage);
+    strikeBoltGeo.setAttribute('position', strikeBoltAttr);
+    this.strikeBoltMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color(3.0, 4.6, 6.0),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    this.strikeBolt = new THREE.LineSegments(strikeBoltGeo, this.strikeBoltMat);
+    this.strikeBolt.frustumCulled = false;
+    this.strikeGroup.add(this.strikeBolt);
+    this.strikeColumnMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.8, 3.2, 4.4),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+      side: THREE.DoubleSide,
+    });
+    this.strikeColumn = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.45, 1, 1, opts.low ? 10 : 16, 1, true),
+      this.strikeColumnMat,
+    );
+    this.strikeColumn.frustumCulled = false;
+    this.strikeGroup.add(this.strikeColumn);
+    this.strikeRingMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.4, 4.0, 4.8),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+      side: THREE.DoubleSide,
+    });
+    this.strikeRing = new THREE.Mesh(zoneRingGeo, this.strikeRingMat);
+    this.strikeRing.rotation.x = -Math.PI / 2;
+    this.strikeRing.frustumCulled = false;
+    this.strikeGroup.add(this.strikeRing);
+    this.scene.add(this.strikeGroup);
   }
 
   /** Called when the storm is about to flash so the bolt geometry appears in the sky. */
@@ -1225,8 +1498,17 @@ export class GameView {
     this.blastFlash = 0;
     this.boltTimer = 0;
     this.fovKick = 0;
+    this.strikeT = 0;
+    this.strikeFlash = 0;
     this.duelShips?.enemy.setFuseGlow(0);
     if (this.bolt) this.bolt.visible = false;
+    if (this.strikeGroup) {
+      this.strikeGroup.visible = false;
+      this.strikeBoltMat.opacity = 0;
+      this.strikeColumnMat.opacity = 0;
+      this.strikeRingMat.opacity = 0;
+    }
+    this.hideZone();
   }
 
   setDuelEnemyKind(kind: EnemyKind): void {
@@ -1286,6 +1568,119 @@ export class GameView {
     this.fx?.waterSplash(x, y, z, scale);
   }
 
+  /** Reef strike: bolt from the cloud deck to the zone, flash, shake and FOV kick. */
+  lightningStrikeFx(x: number, y: number, z: number, radius = LIGHTNING_RADIUS): void {
+    this.fx?.lightningStrike(x, y, z, radius);
+    this.addShake(0.6);
+    this.hitKick(0.9);
+    this.strikeFlash = 1;
+    this.strikeT = STRIKE_DURATION;
+    if (this.flashLight) this.flashLight.position.set(x + 34, 128, z + 44);
+    if (!this.strikeGroup) return;
+    this.hideZone();
+    this.strikeRingBase = radius;
+    this.strikeSeed = Math.random() * Math.PI * 2;
+    const strands = this.duelLow ? 2 : 3;
+    const segs = this.duelLow ? 8 : 12;
+    const pos = this.strikeBoltPositions;
+    const topY = y + STRIKE_BEAM_HEIGHT;
+    let o = 0;
+    for (let s = 0; s < strands; s++) {
+      const spread = s === 0 ? 0 : 0.6 * radius;
+      const topX = x + (Math.random() - 0.5) * spread;
+      const topZ = z + (Math.random() - 0.5) * spread;
+      const bottomX = x + (Math.random() - 0.5) * (s === 0 ? 0 : radius * 0.3);
+      const bottomZ = z + (Math.random() - 0.5) * (s === 0 ? 0 : radius * 0.3);
+      const amp = s === 0 ? 3.8 : 2.4;
+      let px = topX;
+      let py = topY;
+      let pz = topZ;
+      for (let i = 1; i <= segs; i++) {
+        const t = i / segs;
+        const bend = amp * Math.sin(t * Math.PI);
+        const nx = topX + (bottomX - topX) * t + (Math.random() - 0.5) * bend * 2;
+        const nz = topZ + (bottomZ - topZ) * t + (Math.random() - 0.5) * bend * 2;
+        const ny = topY + (y - topY) * t + (i < segs ? (Math.random() - 0.5) * 3 : 0);
+        pos[o++] = px;
+        pos[o++] = py;
+        pos[o++] = pz;
+        pos[o++] = nx;
+        pos[o++] = ny;
+        pos[o++] = nz;
+        px = nx;
+        py = ny;
+        pz = nz;
+      }
+    }
+    const attr = this.strikeBolt.geometry.getAttribute('position') as THREE.BufferAttribute;
+    attr.needsUpdate = true;
+    this.strikeBolt.geometry.setDrawRange(0, strands * segs * 2);
+    this.strikeColumn.position.set(x, y + STRIKE_BEAM_HEIGHT * 0.5, z);
+    this.strikeColumn.scale.set(radius * 0.18, STRIKE_BEAM_HEIGHT, radius * 0.18);
+    this.strikeRing.position.set(x, y + 0.3, z);
+    this.strikeRing.scale.set(radius * 0.6, radius * 0.6, 1);
+    this.strikeBoltMat.opacity = 1;
+    this.strikeColumnMat.opacity = 0.85;
+    this.strikeRingMat.opacity = 0.95;
+    this.strikeGroup.visible = true;
+  }
+
+  /** Cannonball chipping a reef: small rock burst, faint shake. */
+  reefShellFx(x: number, y: number, z: number): void {
+    this.fx?.reefHit(x, y, z, 0.65);
+    this.addShake(0.06);
+  }
+
+  /** Ship grounding on a reef: heavier rock burst, dampened recoil, kick and shake. */
+  reefShipFx(ship: ShipState, x: number, y: number, z: number): void {
+    this.fx?.reefHit(x, y, z, 1.5);
+    this.duelRecoil(ship, 0.6);
+    this.hitKick(0.8);
+    this.addShake(ship.side === 'player' ? 0.35 : 0.18);
+  }
+
+  private syncReefs(reefs: readonly Reef[]): void {
+    this.reefSource = reefs;
+    this.reefCount = reefs.length;
+    const sig = reefs
+      .map((r) => `${r.x.toFixed(2)},${r.z.toFixed(2)},${r.radius.toFixed(2)},${r.height.toFixed(2)}`)
+      .join(';');
+    if (sig === this.reefSignature) return;
+    this.reefSignature = sig;
+    this.clearReefs();
+    for (let i = 0; i < reefs.length; i++) {
+      const reef = reefs[i];
+      const rock = new THREE.Mesh(buildReefGeometry(reef, i, this.duelLow), this.reefRockMat);
+      rock.position.set(reef.x, 0, reef.z);
+      const foam = new THREE.Mesh(this.reefFoamGeo, this.reefFoamMat);
+      foam.rotation.x = -Math.PI / 2;
+      foam.position.set(reef.x, 0.16, reef.z);
+      const s = reef.radius * 1.12;
+      foam.scale.set(s, s, 1);
+      this.reefGroup.add(rock);
+      this.reefGroup.add(foam);
+      this.reefClusters.push({ rock, foam, x: reef.x, z: reef.z, radius: reef.radius });
+    }
+  }
+
+  private clearReefs(): void {
+    for (const c of this.reefClusters) {
+      this.reefGroup.remove(c.rock);
+      this.reefGroup.remove(c.foam);
+      c.rock.geometry.dispose();
+    }
+    this.reefClusters.length = 0;
+  }
+
+  private hideZone(): void {
+    if (!this.zoneGroup) return;
+    this.zoneGroup.visible = false;
+    this.zoneRingMat.opacity = 0;
+    this.zoneDiscMat.opacity = 0;
+    this.zoneInnerMat.opacity = 0;
+    this.zoneBeamMat.uniforms.uOpacity.value = 0;
+  }
+
   private fovKick = 0;
 
   resetCameraDuel(duel: DuelState): void {
@@ -1298,6 +1693,7 @@ export class GameView {
     const ang = bearingTo(p, duel.enemy.x, duel.enemy.z);
     this.duelCamSide = ang >= 0 ? 1 : -1;
     this.resetDuelFx();
+    this.syncReefs(duel.reefs);
   }
 
   projectPoint(x: number, y: number, z: number): { x: number; y: number; visible: boolean; infront: boolean } {
@@ -1326,7 +1722,9 @@ export class GameView {
     const fuseUrgency = fuseLit ? Math.min(1, 1 / (0.35 + duel.enemyFuse)) : 0;
     const blastFlash = this.blastFlash;
     this.blastFlash = Math.max(0, this.blastFlash - dt * 3.5);
-    const vfxFlash = flash + blastFlash;
+    this.strikeFlash = Math.max(0, this.strikeFlash - dt * 4.5);
+    this.strikeT = Math.max(0, this.strikeT - dt);
+    const vfxFlash = Math.min(2.2, flash + blastFlash + this.strikeFlash);
     const fx = Math.sin(p.yaw);
     const fz = Math.cos(p.yaw);
 
@@ -1439,6 +1837,55 @@ export class GameView {
       this.bolt.visible = this.boltTimer > 0;
     } else if (this.bolt) {
       this.bolt.visible = false;
+    }
+
+    // Reefs: foam collars ride the swell; rock clusters stay fixed to mean sea.
+    if (duel.reefs !== this.reefSource || duel.reefs.length !== this.reefCount) this.syncReefs(duel.reefs);
+    for (let i = 0; i < this.reefClusters.length; i++) {
+      const c = this.reefClusters[i];
+      const seaY = sampleWave(this.waves, c.x, c.z, time, ampScale).y;
+      c.foam.position.y = seaY + 0.16;
+      const s = c.radius * (1.12 + 0.04 * Math.sin(time * 2.1 + i * 1.9));
+      c.foam.scale.set(s, s, 1);
+    }
+
+    // Lightning strike-zone telegraph: outer ring, fill, shrinking progress ring, sky beam.
+    const zone = duel.lightning.zone;
+    if (this.zoneGroup && zone && duel.outcome === null) {
+      const seaY = sampleWave(this.waves, zone.x, zone.z, time, ampScale).y;
+      this.zoneGroup.position.set(zone.x, seaY, zone.z);
+      const progress = Math.max(0, Math.min(1, 1 - zone.timer / LIGHTNING_TELEGRAPH));
+      const pulse = 0.5 + 0.5 * Math.sin(time * (2.2 + 7.2 * progress) * Math.PI * 2);
+      const r = zone.radius;
+      this.zoneRing.scale.set(r, r, 1);
+      this.zoneRingMat.opacity = (0.45 + 0.4 * progress) * (0.62 + 0.38 * pulse);
+      this.zoneDisc.scale.set(r * 0.98, r * 0.98, 1);
+      this.zoneDiscMat.opacity = (0.05 + 0.15 * progress) * (0.65 + 0.35 * pulse);
+      const shrink = Math.max(0.24, 1 - progress * 0.82);
+      this.zoneInner.scale.set(r * shrink, r * shrink, 1);
+      this.zoneInnerMat.opacity = (0.5 + 0.5 * pulse) * (0.5 + 0.5 * progress);
+      this.zoneBeam.scale.set(r * 0.27, STRIKE_BEAM_HEIGHT, r * 0.27);
+      this.zoneBeamMat.uniforms.uTime.value = time;
+      this.zoneBeamMat.uniforms.uOpacity.value = (0.05 + 0.16 * progress) * (0.72 + 0.28 * pulse);
+      this.zoneGroup.visible = true;
+    } else {
+      this.hideZone();
+    }
+
+    // Strike bolt, pillar and shock ring fade-out.
+    if (this.strikeGroup) {
+      if (this.strikeT > 0) {
+        const k = this.strikeT / STRIKE_DURATION;
+        const flick = 0.72 + 0.28 * Math.sin(time * 95 + this.strikeSeed);
+        this.strikeBoltMat.opacity = Math.min(1, k * 1.3) * flick;
+        this.strikeColumnMat.opacity = k * k * 0.9 * flick;
+        this.strikeRingMat.opacity = k * k * 0.95;
+        const rs = this.strikeRingBase * (0.55 + 0.5 * (1 - k));
+        this.strikeRing.scale.set(rs, rs, 1);
+        this.strikeGroup.visible = true;
+      } else {
+        this.strikeGroup.visible = false;
+      }
     }
 
     // FX: damage smoke/fire, wakes, sinking debris.

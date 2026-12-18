@@ -650,4 +650,121 @@ export class GameAudio {
     src.loop = true;
     src.start(t, Math.random() * 1.5, 2.5);
   }
+
+  /** Rising electrical hum/crackle telegraph before a lightning strike. */
+  lightningWarn(duration = 2.8): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const dur = Number.isFinite(duration) ? Math.max(0.15, duration) : 2.8;
+    const t = ctx.currentTime;
+    const end = t + dur;
+    const peakAt = end - 0.12;
+
+    // Low rising electrical hum, filtered so it telegraphs without blaring.
+    const hum = ctx.createOscillator();
+    hum.type = 'sawtooth';
+    hum.frequency.setValueAtTime(90, t);
+    hum.frequency.exponentialRampToValueAtTime(260, end);
+    const humFilter = ctx.createBiquadFilter();
+    humFilter.type = 'lowpass';
+    humFilter.frequency.setValueAtTime(320, t);
+    humFilter.frequency.exponentialRampToValueAtTime(900, end);
+    humFilter.Q.value = 2.2;
+    const humGain = ctx.createGain();
+    humGain.gain.setValueAtTime(0.0001, t);
+    humGain.gain.linearRampToValueAtTime(0.05, peakAt);
+    humGain.gain.exponentialRampToValueAtTime(0.0001, end);
+    hum.connect(humFilter);
+    humFilter.connect(humGain);
+    humGain.connect(master);
+    hum.start(t);
+    hum.stop(t + dur + 0.1);
+
+    // Filtered noise crackle ramping up toward the strike.
+    const buf = this.noiseBuffer;
+    if (buf) {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const crackleFilter = ctx.createBiquadFilter();
+      crackleFilter.type = 'highpass';
+      crackleFilter.frequency.setValueAtTime(1300, t);
+      crackleFilter.frequency.exponentialRampToValueAtTime(3600, end);
+      crackleFilter.Q.value = 0.9;
+      const crackleGain = ctx.createGain();
+      crackleGain.gain.setValueAtTime(0.0001, t);
+      crackleGain.gain.linearRampToValueAtTime(0.06, peakAt);
+      crackleGain.gain.exponentialRampToValueAtTime(0.0001, end);
+      src.connect(crackleFilter);
+      crackleFilter.connect(crackleGain);
+      crackleGain.connect(master);
+      src.start(t, Math.random() * 2, dur + 0.1);
+    }
+
+    // Escalating short crackle pops leading into the strike.
+    for (let i = 0; i < 4; i++) {
+      const at = Math.min(end - 0.05, t + dur * (0.4 + i * 0.18) + Math.random() * 0.02);
+      this.noiseAt(at, 0.035, 'bandpass', 1900 + Math.random() * 1700, 0.025 + i * 0.007, 1.8);
+    }
+  }
+
+  /** Immediate lightning strike: sharp crack, sub drop, low body, short sizzle. */
+  lightningStrike(dist = 0): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const atten = 1 / (1 + Math.max(0, dist) * 0.02);
+    if (!(atten > 0.001)) return;
+    const t = ctx.currentTime;
+    // Sharp highpass crack.
+    this.noiseAt(t, 0.07, 'highpass', 2400, 0.24 * atten, 0.7);
+    this.noiseAt(t, 0.11, 'bandpass', 1500, 0.13 * atten, 1.1);
+    // Deep sub boom + sine drop.
+    this.toneAt(t, 'sine', 120, 24, 0.85, 0.34 * atten);
+    this.toneAt(t + 0.015, 'sine', 52, 20, 1.05, 0.18 * atten);
+    // Lowpass noise body.
+    this.noiseAt(t + 0.008, 0.65, 'lowpass', 300, 0.29 * atten, 0.85);
+    // Short sizzle/hiss tail and stray sparks.
+    this.noiseAt(t + 0.06, 0.5, 'highpass', 2900, 0.055 * atten, 0.7);
+    for (let i = 0; i < 2; i++) {
+      this.noiseAt(
+        t + 0.12 + i * 0.075 + Math.random() * 0.03,
+        0.05,
+        'bandpass',
+        2500 + Math.random() * 1800,
+        0.04 * atten,
+        1.7,
+      );
+    }
+  }
+
+  /** Reef/rock impact: low crunch, gravel splinters, dull thud (distinct from hitWood). */
+  reefHit(power = 1, dist = 0): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const atten = 1 / (1 + Math.max(0, dist) * 0.02);
+    const p = Math.min(Math.max(power, 0), 2);
+    const g = p * atten;
+    if (!(g > 0.001)) return;
+    const t = ctx.currentTime;
+    // Low rock crunch + slightly delayed scrape.
+    this.noiseAt(t, 0.32, 'bandpass', 150, 0.2 * g, 2);
+    this.noiseAt(t + 0.03, 0.25, 'bandpass', 230, 0.12 * g, 3.2);
+    // Gravel / splinter chips.
+    this.noiseAt(t, 0.11, 'highpass', 2400, 0.09 * g, 0.8);
+    for (let i = 0; i < 3; i++) {
+      this.noiseAt(
+        t + 0.02 + i * 0.04 + Math.random() * 0.03,
+        0.035,
+        'bandpass',
+        1900 + Math.random() * 2200,
+        0.035 * g,
+        1.8,
+      );
+    }
+    // Dull low thud.
+    this.toneAt(t, 'sine', 78, 36, 0.22, 0.16 * g);
+  }
 }

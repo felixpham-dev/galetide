@@ -30,10 +30,11 @@ How it works:
 - Hold a broadside on the enemy to fire; turn bow-on while reloading to deny theirs. 100 hull, 6 damage per ball, 4 guns/side, 5 s reload. First to sink the other wins.
 - **Rake shot** — a hit along the target's bow/stern axis deals 9 damage instead of 6 (beats bow/stern spheres).
 - **Low-Hull Tempest** — shows when either ship is low: ≤ 30 hull, or ≤ 30% for small hulls such as Cinder's 28; a low enemy reloads 24% faster.
+- **Arena hazards** — each match seeds 4 reef clusters (radius 5–8 m) that block ship movement and shells: hitting one costs 15 hull, halves speed and triggers a 1.2 s cooldown, while shells below the rock top are destroyed on impact. Two telegraphed lightning strikes (2.8 s ring + beam + rising tone, radius 12 m, centred on the target's current position — player first, then enemy) deal 20 hull damage and add +2 s to both reload batteries; move clear before the strike. AI avoids telegraphs and reefs and holds fire when a reef blocks its line.
 
 ### Storm Run (`/run`)
 
-`/run` (multi-page `run.html`): a 3-fight ladder with the same sailing and broadside controls, against three AI archetypes:
+`/run` (multi-page `run.html`): a 3-fight ladder with the same sailing and broadside controls, arena hazards (reefs + lightning, with a fresh seeded reef layout each stage), against three AI archetypes:
 
 1. **Cinder** (`Redhowl`) — a 28-hull powder ship with no guns that closes to within 30 m and lights a 2.5 s fuse (35 m blast, 35 damage), slowing while it burns; sink her first or clear the blast radius.
 2. **Long Tom** — a long-range mortar ketch whose guns cannot reach inside 100 m; close in and fight her up close.

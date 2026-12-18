@@ -411,6 +411,80 @@ export class FxSystem {
     }
   }
 
+  /** Rock/reef impact: stone chips, dust, sparks, and a small splash when low over the sea. */
+  reefHit(x: number, y: number, z: number, scale = 1): void {
+    const s = Math.max(0.25, Math.min(scale, 2.5));
+    // Gray/tan stone chips.
+    const chips = this.countN(Math.round(11 * s));
+    for (let i = 0; i < chips; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = (2.5 + Math.random() * 6.5) * (0.7 + 0.3 * s);
+      const sz = (0.65 + Math.random() * 0.55) * s;
+      const tan = Math.random() < 0.55;
+      this.spawnAlpha(
+        x + (Math.random() - 0.5) * 0.9 * s, y + (Math.random() - 0.5) * 0.6 * s, z + (Math.random() - 0.5) * 0.9 * s,
+        Math.cos(a) * sp, 3 + Math.random() * (4 + 3 * s), Math.sin(a) * sp,
+        1.1 + Math.random() * 1.1, TILE_SPLINTER,
+        0.7 * sz, 0.2 * sz, 0.95 * sz, 0.24 * sz,
+        tan ? 0.58 : 0.46, tan ? 0.47 : 0.48, tan ? 0.34 : 0.52, 0.95,
+        15, 0.3, 0.1,
+        Math.random() * 6.28, (Math.random() - 0.5) * 10,
+        false, 0.02,
+      );
+    }
+    // Sandy dust with darker smoke mixed in.
+    const dust = this.countN(Math.round(5 * s));
+    for (let i = 0; i < dust; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const rr = Math.random() * 1.2 * s;
+      const sz = (0.85 + Math.random() * 0.45) * s;
+      const dark = i % 3 === 2;
+      this.spawnAlpha(
+        x + Math.cos(a) * rr, y + 0.2 + Math.random() * 0.9 * s, z + Math.sin(a) * rr,
+        Math.cos(a) * (0.8 + Math.random() * 2.2 * s), 0.9 + Math.random() * 1.8, Math.sin(a) * (0.8 + Math.random() * 2.2 * s),
+        1.1 + Math.random() * 1.0, TILE_SMOKE,
+        sz, sz, sz * 4.0, sz * 4.0,
+        dark ? 0.24 : 0.55, dark ? 0.24 : 0.49, dark ? 0.23 : 0.4, dark ? 0.34 : 0.32,
+        0, 1.2, 0.5,
+        Math.random() * 6.28, (Math.random() - 0.5) * 0.4,
+        false, 0.12,
+      );
+    }
+    // A few warm sparks/glints off the stone.
+    const sparks = this.countN(Math.round(4 * s));
+    for (let i = 0; i < sparks; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = (7 + Math.random() * 10) * (0.75 + 0.25 * s);
+      this.spawnAdd(
+        x, y + 0.25, z,
+        Math.cos(a) * sp, 2 + Math.random() * 7, Math.sin(a) * sp,
+        0.3 + Math.random() * 0.35, TILE_SPARK,
+        0.24 * s, 0.7 * s, 0.08 * s, 0.22 * s,
+        3.0, 2.4, 1.4, 0.9,
+        11, 0.5, 0,
+      );
+    }
+    // Mean sea level is y=0; swell stays within a few metres.
+    if (y < 3.5) {
+      this.spawnAlpha(
+        x, y + 0.15, z, 0, 0, 0,
+        0.8 + 0.1 * s, TILE_RING,
+        1.2 * s, 1.2 * s, 5.2 * s, 5.2 * s,
+        0.7, 0.8, 0.86, 0.56,
+        0, 0, 0, 0, 0,
+        false, 0.05,
+      );
+      this.spawnAlpha(
+        x, y + 1.1 * s, z, 0, 1.1, 0,
+        0.62 + 0.1 * s, TILE_SPLASH,
+        0.9 * s, 0.8 * s, 2.8 * s, 5.2 * s,
+        0.66, 0.77, 0.83, 0.68,
+        -4, 0.5, 0,
+        0, 0, false, 0.06,
+      );
+    }
+  }
+
   /** Big Cinder detonation: flash, fireball, dark smoke, sparks/splinters, and a foam ring at `y`. */
   explosion(x: number, y: number, z: number, radius = 35): void {
     const s = Math.max(0.35, Math.min(radius / 35, 3));
@@ -555,6 +629,99 @@ export class FxSystem {
         0, 1.0, 0.5,
         Math.random() * 6.28, 0,
         false, 0.1,
+      );
+    }
+  }
+
+  /** Blue-white lightning strike on the sea: flash, sparks, splash/ring, and rising steam. */
+  lightningStrike(x: number, y: number, z: number, radius = 12): void {
+    const s = Math.max(0.55, Math.min(radius / 12, 2));
+    // White-hot core and star flash just above the impact.
+    this.spawnAdd(
+      x, y + 0.7 * s, z, 0, 0.6, 0,
+      0.2 + 0.06 * s, TILE_GLOW,
+      2.4 * s, 2.4 * s, 13 * s, 13 * s,
+      2.4, 3.6, 4.8, 0.95,
+      0, 0, 0, Math.random() * 6.28, 2,
+    );
+    this.spawnAdd(
+      x, y + 1.1 * s, z, 0, 0.3, 0,
+      0.17 + 0.05 * s, TILE_STAR,
+      1.8 * s, 1.8 * s, 11 * s, 11 * s,
+      3.2, 4.4, 5.5, 0.95,
+      0, 0, 0, Math.random() * 6.28, 3,
+    );
+    // Fast radial white-cyan spark fan.
+    const sparks = this.countN(Math.round(12 + 8 * s));
+    for (let i = 0; i < sparks; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = (10 + Math.random() * 16) * s;
+      this.spawnAdd(
+        x + Math.cos(a) * 0.4 * s, y + 0.4 + Math.random() * 0.6 * s, z + Math.sin(a) * 0.4 * s,
+        Math.cos(a) * sp, 2 + Math.random() * 9 * s, Math.sin(a) * sp,
+        0.35 + Math.random() * 0.4, TILE_SPARK,
+        0.3 * s, 0.9 * s, 0.1 * s, 0.28 * s,
+        2.5, 3.6, 4.4, 0.95,
+        8, 0.6, 0,
+      );
+    }
+    // Electric shock ring.
+    this.spawnAdd(
+      x, y + 0.15, z, 0, 0, 0,
+      0.34 + 0.06 * s, TILE_RING,
+      1.8 * s, 1.8 * s, (9.5 + 2.5 * s) * s, (9.5 + 2.5 * s) * s,
+      1.7, 2.7, 3.6, 0.65,
+      0, 0, 0, 0, 0,
+    );
+    // Foam ring and short water column.
+    this.spawnAlpha(
+      x, y + 0.15, z, 0, 0, 0,
+      0.85 + 0.15 * s, TILE_RING,
+      1.8 * s, 1.8 * s, 10 * s, 10 * s,
+      0.68, 0.8, 0.88, 0.64,
+      0, 0, 0, 0, 0,
+      false, 0.04,
+    );
+    this.spawnAlpha(
+      x, y + 1.6 * s, z, 0, 1.6, 0,
+      0.72 + 0.1 * s, TILE_SPLASH,
+      1.2 * s, 1.0 * s, 4.0 * s, 7.0 * s,
+      0.66, 0.78, 0.85, 0.8,
+      -4, 0.5, 0,
+      0, 0, false, 0.05,
+    );
+    // Pale steam/mist rising off the strike.
+    const steam = this.countN(Math.round(5 + 3 * s));
+    for (let i = 0; i < steam; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const rr = Math.random() * 2.4 * s;
+      const sz = (1.1 + Math.random() * 0.5) * s;
+      this.spawnAlpha(
+        x + Math.cos(a) * rr, y + 0.6 + Math.random() * 1.0 * s, z + Math.sin(a) * rr,
+        Math.cos(a) * (0.5 + Math.random()), 1.7 + Math.random() * 2.0, Math.sin(a) * (0.5 + Math.random()),
+        1.2 + Math.random() * 0.8, TILE_SMOKE,
+        sz, sz, sz * 4.2, sz * 4.2,
+        0.66, 0.78, 0.86, 0.3,
+        0, 0.9, 0.5,
+        Math.random() * 6.28, (Math.random() - 0.5) * 0.35,
+        false, 0.12,
+      );
+    }
+    // A few dark smoke puffs mixed into the steam.
+    const dark = this.countN(Math.round(2 + s));
+    for (let i = 0; i < dark; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const rr = Math.random() * 2.0 * s;
+      const sz = (0.9 + Math.random() * 0.4) * s;
+      this.spawnAlpha(
+        x + Math.cos(a) * rr, y + 0.8 + Math.random() * 1.2 * s, z + Math.sin(a) * rr,
+        Math.cos(a) * (0.4 + Math.random() * 0.8), 1.4 + Math.random() * 1.6, Math.sin(a) * (0.4 + Math.random() * 0.8),
+        1.5 + Math.random() * 0.9, TILE_SMOKE,
+        sz, sz, sz * 4.6, sz * 4.6,
+        0.17, 0.19, 0.22, 0.34,
+        0, 0.85, 0.55,
+        Math.random() * 6.28, (Math.random() - 0.5) * 0.3,
+        false, 0.14,
       );
     }
   }

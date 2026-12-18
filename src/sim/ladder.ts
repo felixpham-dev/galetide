@@ -91,6 +91,7 @@ export function stageDuelOptions(stageIndex: number, hull: number, mods: PlayerM
     enemyKind: stage.enemyKind,
     playerHull: Number.isFinite(hull) ? Math.max(1, Math.min(100, hull)) : 100,
     playerMods: { ...mods, reloadMul, turnMul },
+    hazards: true,
   };
 }
 

@@ -2,6 +2,21 @@
 // Pure fixed-step logic (no DOM) so selfcheck can drive it headlessly.
 import { G, sampleWave, type WaveSet } from './waves.ts';
 import { mulberry32 } from './rng.ts';
+import {
+  makeReefs,
+  REEF_SHIP_RADIUS,
+  REEF_DAMAGE,
+  REEF_SLOW_MULT,
+  REEF_HIT_COOLDOWN,
+  LIGHTNING_RADIUS,
+  LIGHTNING_TELEGRAPH,
+  LIGHTNING_DAMAGE,
+  LIGHTNING_RELOAD_PENALTY,
+  LIGHTNING_MAX_STRIKES,
+  type Reef,
+  type LightningState,
+  type HazardEvent,
+} from './hazards.ts';
 
 export const DUEL_FIXED_DT = 1 / 60;
 export const ARENA_RADIUS = 320;
@@ -128,6 +143,7 @@ export interface DuelOptions {
   enemyHull?: number;
   playerHull?: number;
   playerMods?: Partial<PlayerMods>;
+  hazards?: boolean;
 }
 
 export interface ShipState {
@@ -184,6 +200,9 @@ export interface DuelState {
   mods: PlayerMods;
   firstHitUsed: boolean;
   enemyFuse: number;
+  reefs: Reef[];
+  reefCooldown: [number, number];
+  lightning: LightningState;
 }
 
 export interface DuelInput {
@@ -200,6 +219,7 @@ export interface DuelEvents {
   hits: { x: number; y: number; z: number; target: ShipSide; damage: number; rake: boolean }[];
   splashes: { x: number; y: number; z: number; owner: ShipSide; near: boolean }[];
   explosions: { x: number; y: number; z: number; owner: ShipSide; radius: number; damage: number; hit: boolean }[];
+  hazards: HazardEvent[];
 }
 
 export interface BallisticSolution {
@@ -314,6 +334,15 @@ export function makeDuel(waves: WaveSet, seed: number, opts: DuelOptions = {}): 
   player.hull = Number.isFinite(playerHull) ? clamp(playerHull, 1, HULL_MAX) : HULL_MAX;
   enemy.hull = Number.isFinite(enemyHull) ? clamp(enemyHull, 1, preset.hull) : preset.hull;
   player.throttle = 0.5;
+  const hazardsOn = opts.hazards === true;
+  let reefs: Reef[] = [];
+  let lightning: LightningState = { nextAt: Infinity, zone: null, strikesDone: 0, nextGap: 0 };
+  if (hazardsOn) {
+    reefs = makeReefs(seed);
+    // Separate stream so hazard timing never perturbs the shell spread stream.
+    const hrnd = mulberry32(seed ^ 0x9e3779b9);
+    lightning = { nextAt: 10 + hrnd() * 2, zone: null, strikesDone: 0, nextGap: 10 + hrnd() * 4 };
+  }
   return {
     t: 0,
     waves,
@@ -329,11 +358,14 @@ export function makeDuel(waves: WaveSet, seed: number, opts: DuelOptions = {}): 
     mods,
     firstHitUsed: false,
     enemyFuse: -1,
+    reefs,
+    reefCooldown: [0, 0],
+    lightning,
   };
 }
 
 export function emptyEvents(): DuelEvents {
-  return { fired: [], hits: [], splashes: [], explosions: [] };
+  return { fired: [], hits: [], splashes: [], explosions: [], hazards: [] };
 }
 
 /** Small-hull enemies (Cinder 28) shouldn't start "low" at full health. */
@@ -530,6 +562,24 @@ function segmentHitsSphere(
   return t >= 0 && t <= 1;
 }
 
+function segmentHitsCircleXZ(ax: number, az: number, bx: number, bz: number, cx: number, cz: number, r: number): boolean {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const len2 = dx * dx + dz * dz;
+  let t = len2 > 1e-12 ? ((cx - ax) * dx + (cz - az) * dz) / len2 : 0;
+  t = clamp(t, 0, 1);
+  const px = ax + dx * t;
+  const pz = az + dz * t;
+  return Math.hypot(cx - px, cz - pz) <= r;
+}
+
+function lineBlockedByReef(duel: DuelState, ax: number, az: number, bx: number, bz: number): boolean {
+  for (const r of duel.reefs) {
+    if (segmentHitsCircleXZ(ax, az, bx, bz, r.x, r.z, r.radius + 1)) return true;
+  }
+  return false;
+}
+
 function shellHitsShip(shell: ShellState, ox: number, oy: number, oz: number, ship: ShipState): number | null {
   const fx = Math.sin(ship.yaw);
   const fz = Math.cos(ship.yaw);
@@ -548,6 +598,108 @@ function applyFirstHitGuard(duel: DuelState, target: ShipState, raw: number): nu
     return Math.max(1, Math.round(raw * 0.5));
   }
   return raw;
+}
+
+function applyHazardDamage(duel: DuelState, target: ShipState, raw: number): number {
+  const damage = applyFirstHitGuard(duel, target, raw);
+  target.hull = Math.max(0, target.hull - damage);
+  if (target.hull <= 0) {
+    target.dead = true;
+    target.sinkT = 0;
+    if (target.side === 'enemy') duel.enemyFuse = -1;
+  }
+  return damage;
+}
+
+function updateHazards(duel: DuelState, dt: number, events: DuelEvents): void {
+  duel.reefCooldown[0] = Math.max(0, duel.reefCooldown[0] - dt);
+  duel.reefCooldown[1] = Math.max(0, duel.reefCooldown[1] - dt);
+  const ships: ShipState[] = [duel.player, duel.enemy];
+  for (let i = 0; i < ships.length; i++) {
+    const ship = ships[i];
+    if (ship.dead) continue;
+    for (const reef of duel.reefs) {
+      const dx = ship.x - reef.x;
+      const dz = ship.z - reef.z;
+      const dist = Math.hypot(dx, dz);
+      const boundary = reef.radius + REEF_SHIP_RADIUS;
+      if (dist >= boundary) continue;
+      let nx = dx;
+      let nz = dz;
+      let len = dist;
+      if (len < 1e-4) {
+        nx = Math.sin(ship.yaw);
+        nz = Math.cos(ship.yaw);
+        len = 1;
+      }
+      ship.x = reef.x + (nx / len) * boundary;
+      ship.z = reef.z + (nz / len) * boundary;
+      if (duel.reefCooldown[i] > 0) continue;
+      const damage = applyHazardDamage(duel, ship, REEF_DAMAGE);
+      ship.speed *= REEF_SLOW_MULT;
+      duel.reefCooldown[i] = REEF_HIT_COOLDOWN;
+      events.hazards.push({ kind: 'reefShipHit', target: ship.side, x: ship.x, y: ship.y, z: ship.z, damage });
+    }
+  }
+
+  const L = duel.lightning;
+  if (L.zone) {
+    L.zone.timer -= dt;
+    while (L.zone && L.zone.timer <= 1e-9) {
+      const z = L.zone;
+      const playerHit = !duel.player.dead && Math.hypot(duel.player.x - z.x, duel.player.z - z.z) <= z.radius;
+      const enemyHit = !duel.enemy.dead && Math.hypot(duel.enemy.x - z.x, duel.enemy.z - z.z) <= z.radius;
+      let playerDamage = 0;
+      let enemyDamage = 0;
+      if (playerHit) playerDamage = applyHazardDamage(duel, duel.player, LIGHTNING_DAMAGE);
+      if (enemyHit) enemyDamage = applyHazardDamage(duel, duel.enemy, LIGHTNING_DAMAGE);
+      if (playerHit && !duel.player.dead) {
+        duel.player.reloadPort += LIGHTNING_RELOAD_PENALTY;
+        duel.player.reloadStar += LIGHTNING_RELOAD_PENALTY;
+      }
+      if (enemyHit && !duel.enemy.dead) {
+        duel.enemy.reloadPort += LIGHTNING_RELOAD_PENALTY;
+        duel.enemy.reloadStar += LIGHTNING_RELOAD_PENALTY;
+      }
+      const y = sampleWave(duel.waves, z.x, z.z, duel.t, duel.ampScale).y;
+      events.hazards.push({
+        kind: 'lightningStrike',
+        x: z.x,
+        y,
+        z: z.z,
+        radius: z.radius,
+        playerHit,
+        enemyHit,
+        playerDamage,
+        enemyDamage,
+        reloadPenalty: LIGHTNING_RELOAD_PENALTY,
+      });
+      L.zone = null;
+      L.strikesDone++;
+      L.nextAt = L.strikesDone < LIGHTNING_MAX_STRIKES ? duel.t + L.nextGap : Infinity;
+    }
+  }
+  if (
+    !L.zone &&
+    Number.isFinite(L.nextAt) &&
+    duel.t >= L.nextAt &&
+    duel.outcome === null &&
+    !duel.player.dead &&
+    !duel.enemy.dead
+  ) {
+    const target: 'player' | 'enemy' = L.strikesDone % 2 === 0 ? 'player' : 'enemy';
+    const ship = target === 'player' ? duel.player : duel.enemy;
+    L.zone = { x: ship.x, z: ship.z, radius: LIGHTNING_RADIUS, timer: LIGHTNING_TELEGRAPH, target };
+    L.nextAt = Infinity;
+    events.hazards.push({
+      kind: 'lightningWarn',
+      x: L.zone.x,
+      z: L.zone.z,
+      radius: LIGHTNING_RADIUS,
+      duration: LIGHTNING_TELEGRAPH,
+      target,
+    });
+  }
 }
 
 function updateShells(duel: DuelState, dt: number, events: DuelEvents): void {
@@ -592,6 +744,15 @@ function updateShells(duel: DuelState, dt: number, events: DuelEvents): void {
       }
     }
     if (!consumed) {
+      for (const r of duel.reefs) {
+        if (Math.min(oy, sh.y) <= r.height && segmentHitsCircleXZ(ox, oz, sh.x, sh.z, r.x, r.z, r.radius)) {
+          events.hazards.push({ kind: 'reefShellHit', x: sh.x, y: sh.y, z: sh.z, owner: sh.owner });
+          consumed = true;
+          break;
+        }
+      }
+    }
+    if (!consumed) {
       const waveY = sampleWave(duel.waves, sh.x, sh.z, duel.t, duel.ampScale).y;
       if (sh.y <= waveY + 0.2) {
         const target = sh.owner === 'player' ? duel.enemy : duel.player;
@@ -629,6 +790,71 @@ function updateAi(duel: DuelState, dt: number): void {
     steerTo(enemy, Math.atan2(-enemy.x, -enemy.z));
     enemy.throttle = 1;
     return;
+  }
+
+  // Lightning telegraphed on the enemy: clear the circle at full sail.
+  const lzone = duel.lightning.zone;
+  if (lzone && lzone.timer > 0 && !enemy.dead) {
+    const ldx = enemy.x - lzone.x;
+    const ldz = enemy.z - lzone.z;
+    const ldist = Math.hypot(ldx, ldz);
+    if (ldist < lzone.radius + 6) {
+      steerTo(enemy, ldist > 0.5 ? Math.atan2(ldx, ldz) : enemy.yaw);
+      if (kind === 'cinder' && duel.enemyFuse >= 0) {
+        enemy.throttle = 0;
+      } else {
+        enemy.throttle = 1;
+        // Escape speed floor covers the radius within the telegraph even after a 0.2s AI tick delay.
+        enemy.speed = Math.max(
+          enemy.speed,
+          Math.min(duel.preset.speed, (LIGHTNING_RADIUS / LIGHTNING_TELEGRAPH) * 1.45),
+        );
+      }
+      return;
+    }
+  }
+
+  // Reefs: pass around at a tangent with reduced throttle so the turn tightens (unless the cinder is holding lit).
+  if (!(kind === 'cinder' && duel.enemyFuse >= 0)) {
+    const efx = Math.sin(enemy.yaw);
+    const efz = Math.cos(enemy.yaw);
+    const look = Math.max(enemy.speed, 3) * 1.4;
+    const px = enemy.x + efx * look;
+    const pz = enemy.z + efz * look;
+    const clearance = Math.max(24, enemy.speed * 3.6);
+    let threat: Reef | null = null;
+    let threatDist = Infinity;
+    for (const r of duel.reefs) {
+      const boundary = r.radius + REEF_SHIP_RADIUS;
+      const dist = Math.hypot(enemy.x - r.x, enemy.z - r.z);
+      const predDist = Math.hypot(px - r.x, pz - r.z);
+      const trigger = boundary + clearance;
+      if (dist >= trigger && predDist >= trigger) continue;
+      const toReef = Math.atan2(r.x - enemy.x, r.z - enemy.z);
+      const rel = Math.abs(wrapAngle(toReef - enemy.yaw));
+      if (dist >= boundary + 8 && rel > Math.PI / 2) continue;
+      if (dist < threatDist) {
+        threat = r;
+        threatDist = dist;
+      }
+    }
+    if (threat) {
+      const toReef = Math.atan2(threat.x - enemy.x, threat.z - enemy.z);
+      const left = wrapAngle(toReef + Math.PI / 2);
+      const right = wrapAngle(toReef - Math.PI / 2);
+      const turnLeft = Math.abs(wrapAngle(left - enemy.yaw));
+      const turnRight = Math.abs(wrapAngle(right - enemy.yaw));
+      let desired = turnLeft < turnRight ? left : right;
+      if (turnLeft === turnRight) {
+        // Deterministic tie-break toward the target side.
+        desired =
+          Math.abs(wrapAngle(left - toTarget)) <= Math.abs(wrapAngle(right - toTarget)) ? left : right;
+      }
+      steerTo(enemy, desired);
+      const turnErr = Math.abs(wrapAngle(desired - enemy.yaw));
+      enemy.throttle = turnErr > Math.PI / 2 ? 0.5 : 0.65;
+      return;
+    }
   }
 
   if (kind === 'cinder') {
@@ -758,6 +984,7 @@ export function stepDuel(duel: DuelState, input: DuelInput, dt: number): DuelEve
   const { waves, ampScale, player, enemy, preset } = duel;
 
   if (duel.outcome !== null) {
+    duel.lightning.zone = null;
     duel.outcomeT += dt;
     for (const s of [player, enemy]) {
       if (s.dead) s.sinkT = Math.min(1, s.sinkT + dt / SINK_TIME);
@@ -801,14 +1028,17 @@ export function stepDuel(duel: DuelState, input: DuelInput, dt: number): DuelEve
   enemy.reloadPort = Math.max(0, enemy.reloadPort - dt);
   enemy.reloadStar = Math.max(0, enemy.reloadStar - dt);
 
-  if (input.fire) {
+  updateHazards(duel, dt, events);
+
+  if (!player.dead && !enemy.dead && input.fire) {
     const side = pickFireSide(player, enemy.x, enemy.z);
     if (side !== 0) fireBroadside(duel, player, side, events, input.doubleShot === true);
   }
 
   // AI fires after a short reaction delay once a loaded side bears.
-  if (preset.kind !== 'cinder') {
-    const aiSide = pickFireSide(enemy, player.x, player.z, preset.minRange, preset.maxRange);
+  if (preset.kind !== 'cinder' && !enemy.dead && !player.dead) {
+    const blocked = lineBlockedByReef(duel, enemy.x, enemy.z, player.x, player.z);
+    const aiSide = blocked ? 0 : pickFireSide(enemy, player.x, player.z, preset.minRange, preset.maxRange);
     if (aiSide !== 0) {
       duel.ai.react += dt;
       if (duel.ai.react >= preset.react) {
@@ -836,6 +1066,7 @@ export function stepDuel(duel: DuelState, input: DuelInput, dt: number): DuelEve
     duel.outcome = 'lose';
     duel.outcomeT = 0;
   }
+  if (duel.outcome !== null) duel.lightning.zone = null;
 
   return events;
 }

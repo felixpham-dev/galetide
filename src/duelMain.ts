@@ -5,12 +5,10 @@ import { makeDuelWaveSet } from './sim/waves.ts';
 import {
   broadsideBears,
   bearingTo,
-  BROADSIDE_RELOAD,
   CINDER_BLAST_RADIUS,
   DEFAULT_PLAYER_MODS,
   DOUBLE_HOLD_TIME,
   DUEL_FIXED_DT,
-  LOW_HULL_RELOAD_MULT,
   lowHullTempestActive,
   lowHullThreshold,
   makeDuel,
@@ -126,7 +124,7 @@ function writeStoredInt(key: string, value: number): void {
   }
 }
 
-let duel: DuelState = makeDuel(waves, seed);
+let duel: DuelState = makeDuel(waves, seed, { hazards: true });
 let phase: 'countdown' | 'racing' | 'sinking' | 'over' | 'refit' = 'countdown';
 let countdown = 1.5;
 let countdownTotal = 1.5;
@@ -144,6 +142,11 @@ let sinkAudioPending = false;
 let salvos = 0;
 let hits = 0;
 let rakes = 0;
+let hazardDamage = { player: 0, enemy: 0 };
+let lightningHits = 0;
+let lightningWarns = 0;
+let reefHits = 0;
+let reefShellHits = 0;
 let shotsByType = { normal: 0, double: 0 };
 let flash = 0;
 let lightningTimer = 4 + Math.random() * 3;
@@ -152,6 +155,7 @@ let stormCur = 0.15;
 let hitStop = 0;
 let hitStopCooldown = 0;
 let lastPlayerShotDouble = false;
+let doubleReload = { player: { port: false, star: false }, enemy: { port: false, star: false } };
 let fuseLitNotified = false;
 let fuseAnnounced = false;
 let barkTimer = 0;
@@ -207,7 +211,7 @@ function startStage(initial = false): void {
   if (isRun) {
     duel = makeDuel(waves, stageSeed(seed, runStage), stageDuelOptions(runStage, runHull, runMods));
   } else {
-    duel = makeDuel(waves, seed);
+    duel = makeDuel(waves, seed, { hazards: true });
   }
   view.setDuelEnemyKind(duel.preset.kind);
   phase = 'countdown';
@@ -223,6 +227,11 @@ function startStage(initial = false): void {
   salvos = 0;
   hits = 0;
   rakes = 0;
+  hazardDamage = { player: 0, enemy: 0 };
+  lightningHits = 0;
+  lightningWarns = 0;
+  reefHits = 0;
+  reefShellHits = 0;
   shotsByType = { normal: 0, double: 0 };
   flash = 0;
   lightningTimer = 4 + Math.random() * 3;
@@ -232,6 +241,7 @@ function startStage(initial = false): void {
   hitStop = 0;
   hitStopCooldown = 0;
   lastPlayerShotDouble = false;
+  doubleReload = { player: { port: false, star: false }, enemy: { port: false, star: false } };
   fuseLitNotified = false;
   fuseAnnounced = false;
   barkTimer = isRun ? 6.0 : 0;
@@ -299,6 +309,7 @@ function handleEvents(events: DuelEvents): void {
     audio.cannon(f.owner === 'player' ? 1 : 0.72, distCheck, f.double);
     view.duelRecoil(ship, f.double ? 1.6 : 1, f.side);
     view.addShake(f.owner === 'player' ? 0.18 : 0.1);
+    doubleReload[f.owner][f.side === 1 ? 'port' : 'star'] = f.double;
     if (f.owner === 'player') {
       salvos++;
       shotsByType[f.double ? 'double' : 'normal']++;
@@ -360,6 +371,42 @@ function handleEvents(events: DuelEvents): void {
     view.addShake(ex.hit ? 0.75 : 0.5);
     if (ex.hit) showToast(`CINDER BLAST  -${ex.damage}`, 'behind');
     else showToast('CINDER DETONATED', 'perfect');
+  }
+
+  for (const h of events.hazards) {
+    if (h.kind === 'lightningWarn') {
+      lightningWarns++;
+      audio.lightningWarn(h.duration);
+    } else if (h.kind === 'lightningStrike') {
+      view.lightningStrikeFx(h.x, h.y, h.z, h.radius);
+      const dist = Math.hypot(h.x - duel.player.x, h.z - duel.player.z);
+      audio.lightningStrike(dist * 0.015);
+      view.addShake(h.playerHit ? 0.7 : 0.35);
+      if (h.playerHit) {
+        view.hitKick(0.8);
+        showToast(`LIGHTNING  -${h.playerDamage}`, 'behind');
+      } else if (h.enemyHit) {
+        showToast(`ENEMY STRUCK  -${h.enemyDamage}`, 'perfect');
+      }
+      hazardDamage.player += h.playerDamage;
+      hazardDamage.enemy += h.enemyDamage;
+      lightningHits += Number(h.playerHit) + Number(h.enemyHit);
+    } else if (h.kind === 'reefShipHit') {
+      const ship = h.target === 'player' ? duel.player : duel.enemy;
+      const dist = Math.hypot(h.x - duel.player.x, h.z - duel.player.z);
+      view.reefShipFx(ship, h.x, h.y, h.z);
+      audio.reefHit(1, dist * 0.015);
+      view.addShake(h.target === 'player' ? 0.35 : 0.18);
+      if (h.target === 'player') showToast(`REEF  -${h.damage}`, 'behind');
+      else showToast(`ENEMY HIT REEF  -${h.damage}`, 'perfect');
+      hazardDamage[h.target] += h.damage;
+      reefHits++;
+    } else {
+      view.reefShellFx(h.x, h.y, h.z);
+      const dist = Math.hypot(h.x - duel.player.x, h.z - duel.player.z);
+      audio.reefHit(0.65, dist * 0.015);
+      reefShellHits++;
+    }
   }
 
   if (events.hits.length > 0 || events.explosions.length > 0) {
@@ -476,11 +523,15 @@ function renderSide(
   setPips(pipsKey, loaded);
   const box = el(boxKey);
   box.classList.toggle('fire', loaded && bears);
-  const normalReload =
+  const isDouble =
     ship.side === 'player'
-      ? BROADSIDE_RELOAD * duel.mods.reloadMul
-      : duel.preset.reload * (ship.hull <= lowHullThreshold(ship) ? LOW_HULL_RELOAD_MULT : 1);
-  box.classList.toggle('double-reload', reload > normalReload + 0.05);
+      ? side === 1
+        ? doubleReload.player.port
+        : doubleReload.player.star
+      : side === 1
+        ? doubleReload.enemy.port
+        : doubleReload.enemy.star;
+  box.classList.toggle('double-reload', isDouble);
   if (loaded) {
     if (bears) {
       el(stateKey).textContent = 'FIRE';
@@ -498,6 +549,11 @@ function renderSide(
 function updateHud(): void {
   const p = duel.player;
   const e = duel.enemy;
+
+  if (p.reloadPort <= 0) doubleReload.player.port = false;
+  if (p.reloadStar <= 0) doubleReload.player.star = false;
+  if (e.reloadPort <= 0) doubleReload.enemy.port = false;
+  if (e.reloadStar <= 0) doubleReload.enemy.star = false;
 
   if (duel.enemyFuse >= 0 && !e.dead) {
     if (!fuseAnnounced) {
@@ -790,6 +846,18 @@ function init(): void {
         salvos,
         hits,
         rakes,
+        hazardDamage: { ...hazardDamage },
+        lightningHits,
+        lightningWarns,
+        reefHits,
+        reefShellHits,
+        hazards: {
+          enabled: duel.reefs.length > 0,
+          reefs: duel.reefs.length,
+          nextAt: duel.lightning.nextAt,
+          strikesDone: duel.lightning.strikesDone,
+          zone: duel.lightning.zone ? { ...duel.lightning.zone } : null,
+        },
         shotsByType: { ...shotsByType },
         enemyFuse: duel.enemyFuse,
         shells: duel.shells.length,

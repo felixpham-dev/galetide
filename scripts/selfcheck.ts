@@ -68,7 +68,25 @@ import {
   type GhostSample,
 } from '../src/sim/ghost.ts';
 import { makeParGhost } from '../src/sim/par.ts';
-import { checkRocks } from '../src/sim/hazards.ts';
+import {
+  checkRocks,
+  makeReefs,
+  REEF_COUNT,
+  REEF_MIN_RADIUS,
+  REEF_MAX_RADIUS,
+  REEF_MIN_SEP,
+  REEF_MIN_DIST,
+  REEF_MAX_DIST,
+  REEF_SPAWN_CLEARANCE,
+  REEF_SHIP_RADIUS,
+  REEF_DAMAGE,
+  REEF_HIT_COOLDOWN,
+  LIGHTNING_RADIUS,
+  LIGHTNING_TELEGRAPH,
+  LIGHTNING_DAMAGE,
+  LIGHTNING_RELOAD_PENALTY,
+  LIGHTNING_MAX_STRIKES,
+} from '../src/sim/hazards.ts';
 
 let checks = 0;
 function ok(cond: boolean, msg: string): void {
@@ -1624,6 +1642,730 @@ function approx(a: number, b: number, eps: number, msg: string): void {
       );
     }
     console.log(`bot: ${stats.join(' | ')}`);
+  }
+}
+
+// --- duel hazards: reefs + telegraphed lightning ---
+{
+  const dw = makeDuelWaveSet(20261215);
+  const dt = DUEL_FIXED_DT;
+  const idle = { throttle: 0, rudder: 0, fire: false };
+  const place = (d: DuelState, px: number, pz: number, pyaw: number, ex: number, ez: number, eyaw: number) => {
+    d.player.x = px;
+    d.player.z = pz;
+    d.player.yaw = pyaw;
+    d.player.speed = 0;
+    d.player.throttle = 0;
+    d.player.reloadPort = 0;
+    d.player.reloadStar = 0;
+    d.enemy.x = ex;
+    d.enemy.z = ez;
+    d.enemy.yaw = eyaw;
+    d.enemy.speed = 0;
+    d.enemy.throttle = 0;
+    d.enemy.reloadPort = 0;
+    d.enemy.reloadStar = 0;
+  };
+  const silenceAi = (d: DuelState) => {
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    d.lightning.nextAt = Infinity;
+  };
+  const segDist = (px: number, pz: number, ax: number, az: number, bx: number, bz: number): number => {
+    const dx = bx - ax;
+    const dz = bz - az;
+    const l2 = dx * dx + dz * dz;
+    let t = l2 > 1e-12 ? ((px - ax) * dx + (pz - az) * dz) / l2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (ax + dx * t), pz - (az + dz * t));
+  };
+
+  // 1. makeReefs layout invariants across seeds, plus hazards-off default.
+  {
+    const layouts = new Set<string>();
+    for (let seed = 1; seed <= 20; seed++) {
+      const a = makeReefs(seed);
+      const b = makeReefs(seed);
+      ok(JSON.stringify(a) === JSON.stringify(b), `makeReefs deterministic seed ${seed}`);
+      layouts.add(JSON.stringify(a));
+      ok(a.length === REEF_COUNT, `makeReefs seed ${seed} length ${REEF_COUNT}`);
+      for (const r of a) {
+        ok(
+          r.radius >= REEF_MIN_RADIUS && r.radius <= REEF_MAX_RADIUS,
+          `reef radius in [${REEF_MIN_RADIUS},${REEF_MAX_RADIUS}] (${r.radius})`,
+        );
+        ok(Number.isFinite(r.height) && r.height > 0, 'reef height finite/positive');
+        approx(r.height, 5 + r.radius * 0.75, 1e-9, 'reef height 5 + 0.75*radius');
+        const dist = Math.hypot(r.x, r.z);
+        ok(dist >= REEF_MIN_DIST - 1e-9 && dist <= REEF_MAX_DIST + 1e-9, `reef center dist in range (${dist.toFixed(1)})`);
+        ok(
+          Math.hypot(r.x, r.z + 55) >= REEF_SPAWN_CLEARANCE - 1e-9,
+          'reef clear of player start',
+        );
+        ok(
+          Math.hypot(r.x, r.z - 55) >= REEF_SPAWN_CLEARANCE - 1e-9,
+          'reef clear of enemy start',
+        );
+        ok(
+          segDist(r.x, r.z, 0, -55, 0, 55) >= r.radius + 18 - 1e-9,
+          `reef clear of opening lane (${segDist(r.x, r.z, 0, -55, 0, 55).toFixed(1)})`,
+        );
+      }
+      for (let i = 0; i < a.length; i++) {
+        for (let j = i + 1; j < a.length; j++) {
+          ok(
+            Math.hypot(a[i].x - a[j].x, a[i].z - a[j].z) >= REEF_MIN_SEP - 1e-9,
+            `reef pair separation >= ${REEF_MIN_SEP}`,
+          );
+        }
+      }
+    }
+    ok(layouts.size > 1, 'makeReefs varies across seeds');
+
+    const off = makeDuel(dw, 20261215);
+    ok(off.reefs.length === 0, 'hazards default off: no reefs');
+    ok(off.lightning.nextAt === Infinity, 'hazards default off: lightning nextAt Infinity');
+    ok(off.lightning.zone === null && off.lightning.strikesDone === 0, 'hazards default off: lightning idle');
+    let hazardEvents = 0;
+    for (let i = 0; i < 60 * 15; i++) {
+      const ev = stepDuel(off, idle, dt);
+      hazardEvents += ev.hazards.length;
+    }
+    ok(hazardEvents === 0, 'hazards default off: no hazard events over 15s idle');
+  }
+
+  // 2. Hazards-on initial state and deterministic setup.
+  {
+    const a = makeDuel(dw, 20261215, { hazards: true });
+    const b = makeDuel(dw, 20261215, { hazards: true });
+    ok(a.reefs.length === REEF_COUNT, 'hazards on: 4 reefs');
+    ok(JSON.stringify(a.reefs) === JSON.stringify(b.reefs), 'hazards on: reefs deterministic by seed');
+    ok(a.lightning.nextAt >= 10 && a.lightning.nextAt <= 12, `lightning nextAt in [10,12] (${a.lightning.nextAt})`);
+    ok(a.lightning.nextGap >= 10 && a.lightning.nextGap <= 14, `lightning nextGap in [10,14] (${a.lightning.nextGap})`);
+    ok(a.lightning.strikesDone === 0 && a.lightning.zone === null, 'lightning starts idle');
+    ok(
+      a.lightning.nextAt === b.lightning.nextAt && a.lightning.nextGap === b.lightning.nextGap,
+      'lightning schedule deterministic by seed',
+    );
+  }
+
+  // 3. Reef ship collision: damage, slow, push-out, cooldown, re-hit.
+  {
+    const d = makeDuel(dw, 3101, { hazards: true });
+    place(d, 100, -14, 0, -250, -250, 0);
+    d.reefs = [{ x: 100, z: 0, radius: 6, height: 9 }];
+    silenceAi(d);
+    d.player.speed = 8;
+    const ev = stepDuel(d, idle, dt);
+    const hit = ev.hazards.find((h) => h.kind === 'reefShipHit');
+    ok(hit !== undefined && hit.kind === 'reefShipHit', 'reef collision emits reefShipHit');
+    if (hit && hit.kind === 'reefShipHit') {
+      ok(hit.target === 'player' && hit.damage === REEF_DAMAGE, 'reef hit target player damage 15');
+    }
+    ok(d.player.hull === 85, 'reef hit player hull 100 -> 85');
+    ok(d.player.speed <= 4, `reef hit halves speed (${d.player.speed.toFixed(2)})`);
+    ok(
+      Math.hypot(d.player.x - 100, d.player.z) >= 6 + REEF_SHIP_RADIUS - 1e-9,
+      'reef hit pushes ship to boundary',
+    );
+    approx(d.reefCooldown[0], REEF_HIT_COOLDOWN, 1e-12, 'reef hit starts 1.2s cooldown');
+
+    const ev2 = stepDuel(d, idle, dt);
+    ok(!ev2.hazards.some((h) => h.kind === 'reefShipHit'), 'reef cooldown blocks immediate re-hit');
+    ok(d.player.hull === 85, 'no damage during reef cooldown');
+
+    // Hold at the exact boundary for >cooldown: no new hit.
+    d.player.x = 100;
+    d.player.z = -18;
+    d.player.speed = 0;
+    d.player.throttle = 0;
+    let cooldownHits = 0;
+    for (let i = 0; i < 80; i++) {
+      const e = stepDuel(d, idle, dt);
+      if (e.hazards.some((h) => h.kind === 'reefShipHit')) cooldownHits++;
+    }
+    ok(cooldownHits === 0 && d.player.hull === 85, 'boundary contact after cooldown deals no damage');
+    ok(d.reefCooldown[0] === 0, 'reef cooldown expired');
+
+    // Move back inside after cooldown: second hit lands.
+    d.player.x = 100;
+    d.player.z = -14;
+    const ev3 = stepDuel(d, idle, dt);
+    ok(ev3.hazards.some((h) => h.kind === 'reefShipHit'), 'reef re-hit after cooldown');
+    ok(d.player.hull === 70, 'second reef hit player hull 85 -> 70');
+  }
+  {
+    const d = makeDuel(dw, 3102, { hazards: true, playerMods: { firstHitHalf: true } });
+    place(d, 100, -14, 0, -250, -250, 0);
+    d.reefs = [{ x: 100, z: 0, radius: 6, height: 9 }];
+    silenceAi(d);
+    const ev = stepDuel(d, idle, dt);
+    const hit = ev.hazards.find((h) => h.kind === 'reefShipHit');
+    ok(hit !== undefined && hit.kind === 'reefShipHit' && hit.damage === 8, 'firstHitHalf reef damage 8');
+    ok(d.player.hull === 92, 'firstHitHalf reef hull 100 -> 92');
+    ok(d.firstHitUsed, 'firstHitHalf guard consumed by reef');
+  }
+
+  // 4. Reefs block player shells: no hits/splashes, only reefShellHit events.
+  {
+    const d = makeDuel(dw, 3103, { hazards: true });
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.reefs = [{ x: 40, z: 0, radius: 8, height: 20 }];
+    silenceAi(d);
+    let reefHits = 0;
+    let enemyHits = 0;
+    let splashes = 0;
+    let fired = 0;
+    const ev0 = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+    fired += ev0.fired.length;
+    for (const h of ev0.hazards) {
+      if (h.kind === 'reefShellHit' && h.owner === 'player') reefHits++;
+    }
+    for (const h of ev0.hits) if (h.target === 'enemy') enemyHits++;
+    splashes += ev0.splashes.length;
+    for (let i = 0; i < 300 && d.shells.length > 0; i++) {
+      const ev = stepDuel(d, idle, dt);
+      for (const h of ev.hazards) {
+        if (h.kind === 'reefShellHit' && h.owner === 'player') reefHits++;
+      }
+      for (const h of ev.hits) if (h.target === 'enemy') enemyHits++;
+      splashes += ev.splashes.length;
+    }
+    ok(fired === 1, 'reef block test fired one broadside');
+    ok(reefHits >= 1, `shells hit reef (${reefHits} events)`);
+    ok(enemyHits === 0, 'no shells reached enemy through reef');
+    ok(splashes === 0, 'no water splashes for reef-blocked shells');
+    ok(d.enemy.hull === 100, 'enemy hull unchanged behind reef');
+  }
+
+  // 5. Natural lightning schedule, telegraph, damage, reload penalty.
+  {
+    const d = makeDuel(dw, 3104, { hazards: true });
+    d.ai.tick = 1e9;
+    const nextAt0 = d.lightning.nextAt;
+    type WarnRec = { target: 'player' | 'enemy'; x: number; z: number; radius: number; duration: number; t: number };
+    type StrikeRec = {
+      x: number; y: number; z: number; radius: number;
+      playerHit: boolean; enemyHit: boolean; playerDamage: number; enemyDamage: number;
+      reloadPenalty: number; t: number; pHull: number; eHull: number;
+      pPort: number; pStar: number; ePort: number; eStar: number;
+    };
+    const warns: WarnRec[] = [];
+    const strikes: StrikeRec[] = [];
+    for (let i = 0; i < 60 * 45; i++) {
+      const ev = stepDuel(d, idle, dt);
+      for (const h of ev.hazards) {
+        if (h.kind === 'lightningWarn') {
+          warns.push({ target: h.target, x: h.x, z: h.z, radius: h.radius, duration: h.duration, t: d.t });
+        } else if (h.kind === 'lightningStrike') {
+          strikes.push({
+            x: h.x, y: h.y, z: h.z, radius: h.radius,
+            playerHit: h.playerHit, enemyHit: h.enemyHit,
+            playerDamage: h.playerDamage, enemyDamage: h.enemyDamage,
+            reloadPenalty: h.reloadPenalty, t: d.t,
+            pHull: d.player.hull, eHull: d.enemy.hull,
+            pPort: d.player.reloadPort, pStar: d.player.reloadStar,
+            ePort: d.enemy.reloadPort, eStar: d.enemy.reloadStar,
+          });
+        }
+      }
+    }
+    ok(warns.length === 2, `natural lightning emits 2 warns (${warns.length})`);
+    ok(strikes.length === 2, `natural lightning emits 2 strikes (${strikes.length})`);
+    if (warns.length === 2 && strikes.length === 2) {
+      approx(warns[0].t, nextAt0, dt + 1e-9, 'first lightning warn at nextAt');
+      ok(warns[0].target === 'player', 'first warn targets player');
+      approx(warns[0].x, 0, 1e-6, 'first warn x centered on player');
+      approx(warns[0].z, -55, 1e-6, 'first warn z centered on player');
+      ok(warns[0].radius === LIGHTNING_RADIUS && warns[0].duration === LIGHTNING_TELEGRAPH, 'warn radius/duration');
+      ok(warns[1].target === 'enemy', 'second warn targets enemy');
+      approx(warns[1].x, 0, 1e-6, 'second warn x centered on enemy');
+      approx(warns[1].z, 55, 1e-6, 'second warn z centered on enemy');
+      ok(warns[1].t > strikes[0].t, 'second warn follows first strike');
+      approx(strikes[0].t - warns[0].t, LIGHTNING_TELEGRAPH, 1e-9, 'first lightning telegraph lasts exactly 2.8s');
+      approx(strikes[1].t - warns[1].t, LIGHTNING_TELEGRAPH, 1e-9, 'second lightning telegraph lasts exactly 2.8s');
+      ok(
+        Math.round((strikes[0].t - warns[0].t) / dt) === 168 &&
+          Math.round((strikes[1].t - warns[1].t) / dt) === 168,
+        'lightning strikes resolve at 168 steps (2.800s)',
+      );
+
+      ok(strikes[0].playerHit && !strikes[0].enemyHit, 'first strike hits only player');
+      ok(strikes[0].playerDamage === LIGHTNING_DAMAGE && strikes[0].enemyDamage === 0, 'first strike deals 20 to player');
+      ok(strikes[0].pHull === 80 && strikes[0].eHull === 100, 'first strike hulls 80/100');
+      approx(strikes[0].pPort, LIGHTNING_RELOAD_PENALTY, 1e-9, 'first strike adds port reload penalty 2.0');
+      approx(strikes[0].pStar, LIGHTNING_RELOAD_PENALTY, 1e-9, 'first strike adds star reload penalty 2.0');
+      approx(strikes[0].ePort, 0, 1e-9, 'first strike leaves enemy reload untouched');
+
+      ok(strikes[1].enemyHit && !strikes[1].playerHit, 'second strike hits only enemy');
+      ok(strikes[1].enemyDamage === LIGHTNING_DAMAGE && strikes[1].playerDamage === 0, 'second strike deals 20 to enemy');
+      ok(strikes[1].eHull === 80 && strikes[1].pHull === 80, 'second strike hulls 80/80');
+      approx(strikes[1].ePort, LIGHTNING_RELOAD_PENALTY, 1e-9, 'second strike adds enemy port reload penalty 2.0');
+      approx(strikes[1].eStar, LIGHTNING_RELOAD_PENALTY, 1e-9, 'second strike adds enemy star reload penalty 2.0');
+      approx(strikes[1].pPort, 0, 1e-9, 'second strike leaves player port reload untouched');
+      ok(strikes[0].radius === LIGHTNING_RADIUS && strikes[0].reloadPenalty === LIGHTNING_RELOAD_PENALTY, 'strike fields');
+    }
+    ok(d.lightning.strikesDone === LIGHTNING_MAX_STRIKES, 'strikesDone reaches max 2');
+    ok(d.lightning.nextAt === Infinity && d.lightning.zone === null, 'lightning stops after 2 strikes');
+  }
+  {
+    const d = makeDuel(dw, 3105, { hazards: true, playerMods: { firstHitHalf: true } });
+    silenceAi(d);
+    d.lightning.zone = { x: d.player.x, z: d.player.z, radius: LIGHTNING_RADIUS, timer: 0.05, target: 'player' };
+    let strike: ReturnType<typeof stepDuel>['hazards'][number] | undefined;
+    for (let i = 0; i < 20 && !strike; i++) {
+      const ev = stepDuel(d, idle, dt);
+      strike = ev.hazards.find((h) => h.kind === 'lightningStrike');
+    }
+    ok(strike !== undefined && strike.kind === 'lightningStrike', 'firstHitHalf lightning strike occurred');
+    if (strike && strike.kind === 'lightningStrike') {
+      ok(strike.playerHit && strike.playerDamage === 10, 'firstHitHalf lightning deals 10');
+    }
+    ok(d.player.hull === 90, 'firstHitHalf lightning hull 100 -> 90');
+    ok(d.firstHitUsed, 'firstHitHalf guard consumed by lightning');
+  }
+  {
+    const d = makeDuel(dw, 3106, { hazards: true, playerMods: { firstHitHalf: true } });
+    silenceAi(d);
+    d.lightning.zone = { x: 200, z: 200, radius: LIGHTNING_RADIUS, timer: 0.05, target: 'player' };
+    let strike: ReturnType<typeof stepDuel>['hazards'][number] | undefined;
+    for (let i = 0; i < 20 && !strike; i++) {
+      const ev = stepDuel(d, idle, dt);
+      strike = ev.hazards.find((h) => h.kind === 'lightningStrike');
+    }
+    ok(strike !== undefined && strike.kind === 'lightningStrike', 'missed lightning strike occurred');
+    if (strike && strike.kind === 'lightningStrike') {
+      ok(!strike.playerHit && !strike.enemyHit, 'missed lightning hits neither ship');
+      ok(strike.playerDamage === 0 && strike.enemyDamage === 0, 'missed lightning deals 0 damage');
+    }
+    ok(d.player.hull === 100 && d.enemy.hull === 100, 'missed lightning leaves hulls 100');
+    ok(!d.firstHitUsed, 'missed lightning does not consume firstHitHalf');
+  }
+
+  // 6. AI clears a telegraphed lightning zone centered on itself.
+  {
+    const d = makeDuel(dw, 3107, { hazards: true, enemyKind: 'barnacle' });
+    d.reefs = [];
+    d.ai.tick = 0;
+    d.enemy.speed = ENEMY_PRESETS.barnacle.speed;
+    d.enemy.throttle = 1;
+    d.lightning.nextAt = Infinity;
+    const sx = d.enemy.x;
+    const sz = d.enemy.z;
+    d.lightning.zone = { x: sx, z: sz, radius: LIGHTNING_RADIUS, timer: LIGHTNING_TELEGRAPH, target: 'enemy' };
+    let strike: ReturnType<typeof stepDuel>['hazards'][number] | undefined;
+    for (let i = 0; i < 60 * 5 && !strike; i++) {
+      const ev = stepDuel(d, idle, dt);
+      strike = ev.hazards.find((h) => h.kind === 'lightningStrike');
+    }
+    ok(strike !== undefined && strike.kind === 'lightningStrike', 'AI lightning zone struck');
+    if (strike && strike.kind === 'lightningStrike') {
+      ok(!strike.enemyHit, 'AI escaped lightning zone');
+      ok(strike.enemyDamage === 0, 'AI took no lightning damage');
+    }
+    ok(d.enemy.hull === ENEMY_PRESETS.barnacle.hull, 'AI hull untouched by lightning');
+    ok(
+      Math.hypot(d.enemy.x - sx, d.enemy.z - sz) > LIGHTNING_RADIUS,
+      `AI moved outside lightning radius (${Math.hypot(d.enemy.x - sx, d.enemy.z - sz).toFixed(1)}m)`,
+    );
+  }
+
+  // 7. AI line-of-fire blocked by a reef; clears once reef removed.
+  {
+    const d = makeDuel(dw, 3108, { hazards: true });
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.reefs = [{ x: 40, z: 0, radius: 7, height: 10 }];
+    d.ai.tick = 1e9;
+    d.ai.react = 0;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 0;
+    d.lightning.nextAt = Infinity;
+    let enemyFired = false;
+    for (let i = 0; i < 120; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) enemyFired = true;
+    }
+    ok(!enemyFired, 'reef blocks AI line of fire');
+    d.reefs = [];
+    d.enemy.reloadStar = 0;
+    d.ai.react = 0;
+    for (let i = 0; i < 60 && !enemyFired; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) enemyFired = true;
+    }
+    ok(enemyFired, 'AI fires once reef line-of-fire blocker removed');
+  }
+
+  // AI steers around a reef directly ahead (long run: approaches, passes, clears).
+  {
+    const d = makeDuel(dw, 3109, { hazards: true });
+    place(d, 0, 100, Math.PI, 0, 0, 0);
+    const reef = { x: 0, z: 40, radius: 7, height: 10 };
+    d.reefs = [reef];
+    d.ai.tick = 0;
+    d.ai.react = 0;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    d.lightning.nextAt = Infinity;
+    let reefHits = 0;
+    let minDist = Infinity;
+    let passedReef = false;
+    const boundary = reef.radius + REEF_SHIP_RADIUS;
+    for (let i = 0; i < 60 * 10; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.hazards.some((h) => h.kind === 'reefShipHit' && h.target === 'enemy')) reefHits++;
+      minDist = Math.min(minDist, Math.hypot(d.enemy.x - reef.x, d.enemy.z - reef.z));
+      if (d.enemy.z > reef.z) passedReef = true;
+    }
+    ok(reefHits === 0, 'AI does not run into reef ahead');
+    ok(d.enemy.hull === 100, 'AI hull untouched by reef');
+    ok(minDist >= boundary - 1e-9, `AI stays outside reef boundary (${minDist.toFixed(1)}m)`);
+    ok(minDist < boundary + 10, `AI approaches within influence range of reef (${minDist.toFixed(1)}m)`);
+    ok(minDist < 40 - 1, `AI closes on reef from rest (${minDist.toFixed(1)}m < 39)`);
+    ok(passedReef, 'AI passes the reef');
+    ok(
+      Math.abs(bearingTo(d.enemy, d.player.x, d.player.z)) < Math.PI / 3,
+      'AI resumes normal pursuit after clearing the reef',
+    );
+  }
+  {
+    // Reef cooldown: push-out always runs; only damage/slow/event are gated by cooldown.
+    const d = makeDuel(dw, 3112, { hazards: true });
+    place(d, 100, -30, 0, -250, -250, 0);
+    const reef = { x: 100, z: 0, radius: 6, height: 9 };
+    d.reefs = [reef];
+    silenceAi(d);
+    d.reefCooldown[0] = 2.0;
+    d.player.speed = 8;
+    d.player.throttle = 0.6;
+    const boundary = reef.radius + REEF_SHIP_RADIUS;
+    let minDist = Infinity;
+    let hitsDuringCooldown = 0;
+    let damageDuringCooldown = false;
+    let hitsAfterCooldown = 0;
+    for (let i = 0; i < 180; i++) {
+      const beforeCd = d.reefCooldown[0];
+      const hullBefore = d.player.hull;
+      const ev = stepDuel(d, { throttle: 0.6, rudder: 0, fire: false }, dt);
+      const dist = Math.hypot(d.player.x - reef.x, d.player.z - reef.z);
+      minDist = Math.min(minDist, dist);
+      const hit = ev.hazards.some((h) => h.kind === 'reefShipHit' && h.target === 'player');
+      if (beforeCd > dt + 1e-9) {
+        if (hit) hitsDuringCooldown++;
+        if (d.player.hull !== hullBefore) damageDuringCooldown = true;
+      } else if (hit) {
+        hitsAfterCooldown++;
+      }
+    }
+    ok(minDist >= boundary - 1e-9, `reef push-out holds even during cooldown (${minDist.toFixed(2)}m)`);
+    ok(hitsDuringCooldown === 0 && !damageDuringCooldown, 'no reef damage/events during cooldown');
+    ok(hitsAfterCooldown >= 1, 'reef damages again after cooldown expires');
+    ok(d.player.hull <= 100 - REEF_DAMAGE, `reef cooldown re-hit costs hull (${d.player.hull})`);
+  }
+
+  // 7b. Lightning escape from rest/low speed with realistic AI ticks.
+  {
+    for (const kind of ['duel', 'barnacle'] as const) {
+      const d = makeDuel(dw, 3114, { hazards: true, enemyKind: kind });
+      place(d, 0, 100, Math.PI, 0, 0, 0);
+      d.reefs = [];
+      d.ai.tick = 0.2;
+      d.ai.react = 0;
+      d.enemy.speed = 0;
+      d.enemy.throttle = 0;
+      d.enemy.reloadPort = 999;
+      d.enemy.reloadStar = 999;
+      d.lightning.nextAt = Infinity;
+      const sx = d.enemy.x;
+      const sz = d.enemy.z;
+      d.lightning.zone = { x: sx, z: sz, radius: LIGHTNING_RADIUS, timer: LIGHTNING_TELEGRAPH, target: 'enemy' };
+      let strike: ReturnType<typeof stepDuel>['hazards'][number] | undefined;
+      let strikeStep = -1;
+      for (let i = 0; i < 60 * 5 && !strike; i++) {
+        const ev = stepDuel(d, idle, dt);
+        strike = ev.hazards.find((h) => h.kind === 'lightningStrike');
+        if (strike) strikeStep = i + 1;
+      }
+      ok(strike !== undefined && strike.kind === 'lightningStrike', `${kind} from rest lightning zone struck`);
+      ok(strikeStep === 168, `${kind} telegraph resolves at 168 steps (${strikeStep})`);
+      if (strike && strike.kind === 'lightningStrike') {
+        ok(!strike.enemyHit && strike.enemyDamage === 0, `${kind} from rest escapes lightning`);
+      }
+      ok(d.enemy.hull === ENEMY_PRESETS[kind].hull, `${kind} from rest hull untouched by lightning`);
+      const moved = Math.hypot(d.enemy.x - sx, d.enemy.z - sz);
+      ok(moved > LIGHTNING_RADIUS, `${kind} from rest moves outside lightning radius (${moved.toFixed(1)}m)`);
+    }
+  }
+  {
+    // Long Tom broadside throttle 0 inside 130m still escapes, then normal throttle rules restore.
+    const d = makeDuel(dw, 3115, { hazards: true, enemyKind: 'longtom' });
+    place(d, 0, 80, 0, 0, 0, 0);
+    d.reefs = [];
+    d.ai.tick = 0.1;
+    d.ai.state = 'broadside';
+    d.ai.react = 0;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 0;
+    d.lightning.nextAt = Infinity;
+    const sx = d.enemy.x;
+    const sz = d.enemy.z;
+    d.lightning.zone = { x: sx, z: sz, radius: LIGHTNING_RADIUS, timer: LIGHTNING_TELEGRAPH, target: 'enemy' };
+    let strike: ReturnType<typeof stepDuel>['hazards'][number] | undefined;
+    let strikeStep = -1;
+    let speedAtStrike = 0;
+    for (let i = 0; i < 60 * 5 && !strike; i++) {
+      const ev = stepDuel(d, idle, dt);
+      strike = ev.hazards.find((h) => h.kind === 'lightningStrike');
+      if (strike) {
+        strikeStep = i + 1;
+        speedAtStrike = d.enemy.speed;
+      }
+    }
+    ok(strike !== undefined && strike.kind === 'lightningStrike', 'longtom broadside lightning zone struck');
+    ok(strikeStep === 168, `longtom telegraph resolves at 168 steps (${strikeStep})`);
+    if (strike && strike.kind === 'lightningStrike') {
+      ok(!strike.enemyHit && strike.enemyDamage === 0, 'throttle-0 longtom escapes lightning');
+    }
+    ok(d.enemy.hull === 100, 'longtom hull untouched by lightning');
+    const moved = Math.hypot(d.enemy.x - sx, d.enemy.z - sz);
+    ok(moved > LIGHTNING_RADIUS, `longtom moves outside lightning radius (${moved.toFixed(1)}m)`);
+    for (let i = 0; i < 60; i++) stepDuel(d, idle, dt);
+    ok(d.enemy.throttle === 0, 'longtom returns to broadside throttle 0 after zone');
+    ok(d.enemy.speed < speedAtStrike, `longtom speed decays normally after zone (${d.enemy.speed.toFixed(1)} < ${speedAtStrike.toFixed(1)})`);
+  }
+  {
+    // Natural Long Tom ladder stage: second strike targets the enemy while broadside throttle is 0.
+    const mods: PlayerMods = { reloadMul: 1, turnMul: 1, firstHitHalf: false };
+    const d = makeDuel(dw, stageSeed(20261215, 1), stageDuelOptions(1, 100, mods));
+    let warns = 0;
+    let strikes = 0;
+    let enemyWarnThrottle: number | null = null;
+    let enemyWarnState = '';
+    let secondStrikeEnemyHit: boolean | null = null;
+    let secondStrikeEnemyDamage = -1;
+    for (let step = 0; step < 60 * 120 && d.outcome === null && strikes < 2; step++) {
+      const ang = bearingTo(d.player, d.enemy.x, d.enemy.z);
+      const portReady = d.player.reloadPort <= 0;
+      const starReady = d.player.reloadStar <= 0;
+      const side = portReady && !starReady ? 1 : starReady && !portReady ? -1 : ang >= 0 ? 1 : -1;
+      const toTarget = Math.atan2(d.enemy.x - d.player.x, d.enemy.z - d.player.z);
+      const desiredYaw = toTarget - side * (Math.PI / 2);
+      const rudder = Math.max(-1, Math.min(1, wrapAngle(desiredYaw - d.player.yaw) * 3));
+      const dist = distanceBetween(d.player, d.enemy);
+      const throttle = dist > 100 ? 1 : dist < 40 ? 0.2 : 0.45;
+      const fire = pickFireSide(d.player, d.enemy.x, d.enemy.z) !== 0;
+      const ev = stepDuel(d, { throttle, rudder, fire }, dt);
+      for (const h of ev.hazards) {
+        if (h.kind === 'lightningWarn') {
+          warns++;
+          if (h.target === 'enemy') {
+            enemyWarnThrottle = d.enemy.throttle;
+            enemyWarnState = d.ai.state;
+          }
+        } else if (h.kind === 'lightningStrike') {
+          strikes++;
+          if (strikes === 2) {
+            secondStrikeEnemyHit = h.enemyHit;
+            secondStrikeEnemyDamage = h.enemyDamage;
+          }
+        }
+      }
+    }
+    ok(warns === 2 && strikes === 2, `natural longtom stage emits 2 warns/strikes (${warns}/${strikes})`);
+    ok(enemyWarnState === 'broadside' && enemyWarnThrottle === 0, 'second longtom warn occurs while broadside throttle 0');
+    ok(secondStrikeEnemyHit === false && secondStrikeEnemyDamage === 0, 'longtom stage enemy avoids second lightning strike');
+  }
+
+  // 8. Cinder killed by lightning while fuse lit: no blast, fuse cleared.
+  {
+    const d = makeDuel(dw, 3110, { hazards: true, enemyKind: 'cinder', enemyHull: 5 });
+    place(d, 0, 0, 0, 0, 25, Math.PI);
+    d.reefs = [];
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    d.lightning.nextAt = Infinity;
+    d.enemyFuse = CINDER_FUSE_TIME;
+    d.lightning.zone = { x: d.enemy.x, z: d.enemy.z, radius: LIGHTNING_RADIUS, timer: 0.02, target: 'enemy' };
+    let strike: ReturnType<typeof stepDuel>['hazards'][number] | undefined;
+    let explosions = 0;
+    for (let i = 0; i < 20 && !strike; i++) {
+      const ev = stepDuel(d, idle, dt);
+      explosions += ev.explosions.length;
+      strike = ev.hazards.find((h) => h.kind === 'lightningStrike');
+    }
+    ok(strike !== undefined && strike.kind === 'lightningStrike', 'cinder lightning strike occurred');
+    if (strike && strike.kind === 'lightningStrike') {
+      ok(strike.enemyHit && strike.enemyDamage === LIGHTNING_DAMAGE, 'lightning hits cinder for 20');
+    }
+    ok(d.enemy.dead && d.outcome === 'win', 'lightning kills cinder, player wins');
+    ok(d.enemyFuse === -1, 'enemyFuse cleared when cinder killed by lightning');
+    for (let i = 0; i < 180; i++) {
+      const ev = stepDuel(d, idle, dt);
+      explosions += ev.explosions.length;
+    }
+    ok(explosions === 0, 'no cinder blast after lightning kill');
+  }
+
+  // Reef also kills a fuse-lit Cinder cleanly (no blast, fuse cleared).
+  {
+    const d = makeDuel(dw, 3111, { hazards: true, enemyKind: 'cinder', enemyHull: 5 });
+    place(d, 0, 0, 0, 100, -10, 0);
+    d.reefs = [{ x: 100, z: 0, radius: 6, height: 9 }];
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    d.lightning.nextAt = Infinity;
+    d.enemyFuse = CINDER_FUSE_TIME;
+    const ev = stepDuel(d, idle, dt);
+    ok(
+      ev.hazards.some((h) => h.kind === 'reefShipHit' && h.target === 'enemy' && h.damage === REEF_DAMAGE),
+      'reef hits fuse-lit cinder',
+    );
+    ok(d.enemy.dead && d.outcome === 'win', 'reef kills cinder, player wins');
+    ok(d.enemyFuse === -1, 'enemyFuse cleared when cinder killed by reef');
+    ok(ev.explosions.length === 0, 'no cinder blast on reef kill');
+  }
+
+  // 9. Outcome clears active lightning zone immediately; no warns for dead ships.
+  {
+    const d = makeDuel(dw, 3120, { hazards: true, playerHull: 5 });
+    place(d, 0, 0, 0, -250, -250, 0);
+    d.reefs = [{ x: 0, z: 0, radius: 6, height: 9 }];
+    silenceAi(d);
+    d.lightning.zone = { x: 100, z: 100, radius: LIGHTNING_RADIUS, timer: 1.0, target: 'enemy' };
+    const ev = stepDuel(d, idle, dt);
+    ok(ev.hazards.some((h) => h.kind === 'reefShipHit' && h.target === 'player'), 'reef kills low-hull player');
+    ok(d.player.dead && d.outcome === 'lose', 'player reef death assigns lose immediately');
+    ok(d.lightning.zone === null, 'active lightning zone cleared when outcome assigned');
+  }
+  {
+    const d = makeDuel(dw, 3121, { hazards: true, playerHull: 5, enemyHull: 5 });
+    place(d, 0, 0, 0, 60, 0, 0);
+    d.reefs = [
+      { x: 0, z: 0, radius: 6, height: 9 },
+      { x: 60, z: 0, radius: 6, height: 9 },
+    ];
+    silenceAi(d);
+    d.lightning.nextAt = dt;
+    const ev = stepDuel(d, idle, dt);
+    ok(d.player.dead && d.enemy.dead, 'reefs kill both ships on due lightning step');
+    ok(!ev.hazards.some((h) => h.kind === 'lightningWarn'), 'no lightning warn when both ships dead');
+    ok(d.lightning.zone === null && d.lightning.strikesDone === 0, 'no lightning zone for dead ships');
+    ok(d.outcome === 'lose', 'mutual reef death assigns lose');
+  }
+
+  // 10. Dead targets neither fire nor get fired at on the same step.
+  {
+    const d = makeDuel(dw, 3122, { hazards: true });
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.reefs = [{ x: 80, z: 0, radius: 6, height: 9 }];
+    silenceAi(d);
+    d.enemy.hull = 5;
+    const ev = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+    ok(d.enemy.dead && d.outcome === 'win', 'reef kills enemy before player salvo');
+    ok(!ev.fired.some((f) => f.owner === 'player'), 'player does not fire at enemy killed same step');
+    ok(d.shells.length === 0, 'no player shells spawned at dead enemy');
+  }
+  {
+    const d = makeDuel(dw, 3123, { hazards: true });
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.reefs = [{ x: 0, z: 0, radius: 6, height: 9 }];
+    silenceAi(d);
+    d.player.hull = 5;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 0;
+    d.ai.react = d.preset.react;
+    const ev = stepDuel(d, { throttle: 0, rudder: 0, fire: false }, dt);
+    ok(d.player.dead && d.outcome === 'lose', 'reef kills player before enemy salvo');
+    ok(!ev.fired.some((f) => f.owner === 'enemy'), 'enemy does not fire at player killed same step');
+    ok(d.shells.length === 0, 'no enemy shells spawned at dead player');
+  }
+
+  // 11. Above-rock shell passes over a low reef and splashes past it.
+  {
+    const d = makeDuel(dw, 3124, { hazards: true });
+    place(d, 0, 0, 0, -200, -200, 0);
+    silenceAi(d);
+    const reef = { x: 40, z: 0, radius: 8, height: 5 };
+    d.reefs = [reef];
+    d.shells.push({ x: 20, y: 20, z: 0, vx: 40, vy: 0, vz: 0, owner: 'player', damage: 6, age: 0 });
+    let reefShellHits = 0;
+    let splashes = 0;
+    let minYOverReef = Infinity;
+    let passedReef = false;
+    for (let i = 0; i < 60 * 5; i++) {
+      const ev = stepDuel(d, idle, dt);
+      for (const h of ev.hazards) if (h.kind === 'reefShellHit') reefShellHits++;
+      splashes += ev.splashes.length;
+      const sh = d.shells[0];
+      if (sh) {
+        if (Math.hypot(sh.x - reef.x, sh.z - reef.z) <= reef.radius) minYOverReef = Math.min(minYOverReef, sh.y);
+        if (sh.x > reef.x + reef.radius) passedReef = true;
+      }
+    }
+    ok(reefShellHits === 0, 'shell above reef height is not blocked by reef');
+    ok(minYOverReef > reef.height, `shell stays above reef height while crossing (${minYOverReef.toFixed(1)} > ${reef.height})`);
+    ok(passedReef, 'above-reef shell continues past reef');
+    ok(splashes === 1, `above-reef shell splashes after passing (${splashes})`);
+    ok(d.shells.length === 0, 'above-reef shell retired after splash');
+  }
+
+  // 12. Hazard RNG is a separate stream: shell spread is identical with hazards off/on.
+  {
+    const fireOnce = (hazards: boolean) => {
+      const d = makeDuel(dw, 3125, { hazards });
+      place(d, 0, 0, 0, 80, 0, 0);
+      d.reefs = [];
+      d.ai.tick = 1e9;
+      d.enemy.reloadPort = 999;
+      d.enemy.reloadStar = 999;
+      const ev = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+      return {
+        fired: ev.fired,
+        shells: d.shells.map((s) => ({ x: s.x, y: s.y, z: s.z, vx: s.vx, vy: s.vy, vz: s.vz })),
+      };
+    };
+    const off = fireOnce(false);
+    const on = fireOnce(true);
+    ok(off.fired.length === 1 && on.fired.length === 1, 'both hazard modes fire one salvo');
+    ok(off.shells.length === 4 && on.shells.length === 4, 'both hazard modes spawn 4 shells');
+    for (let i = 0; i < 4; i++) {
+      ok(
+        off.shells[i].vx === on.shells[i].vx &&
+          off.shells[i].vy === on.shells[i].vy &&
+          off.shells[i].vz === on.shells[i].vz,
+        `hazard stream does not perturb shell ${i} spread`,
+      );
+      ok(
+        off.shells[i].x === on.shells[i].x && off.shells[i].z === on.shells[i].z,
+        `hazard stream does not perturb shell ${i} spawn`,
+      );
+    }
+  }
+
+  // 13. Frozen READY countdown skips hazards completely.
+  {
+    const d = makeDuel(dw, 3126, { hazards: true });
+    const reef = d.reefs[0];
+    d.player.x = reef.x;
+    d.player.z = reef.z;
+    d.reefCooldown[0] = 1.0;
+    const nextAt = d.lightning.nextAt;
+    const zoneTimer = 2.0;
+    d.lightning.zone = { x: d.player.x, z: d.player.z, radius: LIGHTNING_RADIUS, timer: zoneTimer, target: 'player' };
+    const hull = d.player.hull;
+    let hazardEvents = 0;
+    for (let i = 0; i < 90; i++) {
+      const ev = stepDuel(d, { throttle: 0, rudder: 0, fire: false, frozen: true }, dt);
+      hazardEvents += ev.hazards.length;
+    }
+    ok(hazardEvents === 0, 'frozen countdown emits no hazard events');
+    ok(d.lightning.nextAt === nextAt, 'frozen countdown leaves lightning nextAt unchanged');
+    ok(d.lightning.zone !== null && d.lightning.zone.timer === zoneTimer, 'frozen countdown leaves zone timer unchanged');
+    ok(d.reefCooldown[0] === 1.0, 'frozen countdown leaves reef cooldown unchanged');
+    ok(d.player.hull === hull && !d.player.dead, 'frozen countdown skips reef damage even overlapping');
   }
 }
 
