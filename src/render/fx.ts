@@ -48,6 +48,7 @@ interface PendingMuzzle {
   lx: number;
   lz: number;
   owner: 'player' | 'enemy';
+  double: boolean;
 }
 
 interface Batch {
@@ -254,7 +255,7 @@ export class FxSystem {
   }
 
   /** Queue a 4-gun staggered broadside from a ship's side. */
-  broadside(x: number, y: number, z: number, yaw: number, side: 1 | -1, owner: 'player' | 'enemy'): void {
+  broadside(x: number, y: number, z: number, yaw: number, side: 1 | -1, owner: 'player' | 'enemy', double = false): void {
     const fx = Math.sin(yaw);
     const fz = Math.cos(yaw);
     const lx = Math.cos(yaw) * side;
@@ -270,6 +271,7 @@ export class FxSystem {
         lx,
         lz,
         owner,
+        double,
       });
     }
   }
@@ -277,42 +279,73 @@ export class FxSystem {
   private fireMuzzle(m: PendingMuzzle): void {
     const { x, y, z, lx, lz } = m;
     const pwr = m.owner === 'player' ? 1 : 0.8;
+    const heavy = m.double;
     // Bright core + star.
-    this.spawnAdd(x + lx * 0.4, y, z + lz * 0.4, lx * 2, 0.4, lz * 2, 0.10, TILE_GLOW, 1.6, 1.6, 4.4 * pwr, 4.4 * pwr, 3.2, 1.8, 0.7, 0.9, 0, 0, 0, Math.random() * 6.28, 2);
-    this.spawnAdd(x + lx * 0.8, y, z + lz * 0.8, lx * 4, 0.6, lz * 4, 0.09, TILE_STAR, 1.8 * pwr, 1.8 * pwr, 6.0 * pwr, 6.0 * pwr, 3.8, 2.5, 1.1, 0.95, 0, 0, 0, Math.random() * 6.28, 3);
+    this.spawnAdd(
+      x + lx * 0.4, y, z + lz * 0.4,
+      lx * 2, 0.4, lz * 2,
+      heavy ? 0.14 : 0.10, TILE_GLOW,
+      heavy ? 1.9 : 1.6, heavy ? 1.9 : 1.6,
+      (heavy ? 5.0 : 4.4) * pwr, (heavy ? 5.0 : 4.4) * pwr,
+      heavy ? 4.0 : 3.2, heavy ? 2.3 : 1.8, heavy ? 0.85 : 0.7, 0.9,
+      0, 0, 0, Math.random() * 6.28, 2,
+    );
+    this.spawnAdd(
+      x + lx * (heavy ? 1.1 : 0.8), y, z + lz * (heavy ? 1.1 : 0.8),
+      lx * (heavy ? 6 : 4), 0.6, lz * (heavy ? 6 : 4),
+      heavy ? 0.13 : 0.09, TILE_STAR,
+      (heavy ? 2.2 : 1.8) * pwr, (heavy ? 2.2 : 1.8) * pwr,
+      (heavy ? 7.4 : 6.0) * pwr, (heavy ? 7.4 : 6.0) * pwr,
+      heavy ? 4.4 : 3.8, heavy ? 2.9 : 2.5, heavy ? 1.35 : 1.1, 0.95,
+      0, 0, 0, Math.random() * 6.28, 3,
+    );
+    if (heavy) {
+      // Second wider star layer for the double shot.
+      this.spawnAdd(
+        x + lx * 0.9, y, z + lz * 0.9,
+        lx * 5, 0.5, lz * 5,
+        0.11, TILE_STAR,
+        1.5 * pwr, 1.5 * pwr, 9.0 * pwr, 9.0 * pwr,
+        4.0, 2.6, 1.2, 0.75,
+        0, 0, 0, Math.random() * 6.28, 4,
+      );
+    }
     // Embers.
-    const embers = this.countN(5);
+    const embers = this.countN(heavy ? 9 : 5);
     for (let i = 0; i < embers; i++) {
-      const spread = (Math.random() - 0.5) * 22;
+      const spread = (Math.random() - 0.5) * (heavy ? 28 : 22);
       const tx = -lz;
       const tz = lx;
-      const sp = 10 + Math.random() * 14;
+      const sp = (heavy ? 12 : 10) + Math.random() * (heavy ? 18 : 14);
       this.spawnAdd(
         x + lx * 1.0, y, z + lz * 1.0,
-        lx * sp + tx * spread * 0.35, 2 + Math.random() * 6, lz * sp + tz * spread * 0.35,
-        0.45 + Math.random() * 0.6, TILE_SPARK,
+        lx * sp + tx * spread * 0.35, 2 + Math.random() * (heavy ? 8 : 6), lz * sp + tz * spread * 0.35,
+        (heavy ? 0.55 : 0.45) + Math.random() * (heavy ? 0.75 : 0.6), TILE_SPARK,
         0.28, 0.8, 0.1, 0.32,
-        3.2, 1.6, 0.45, 0.9,
+        heavy ? 3.6 : 3.2, 1.6, 0.45, 0.9,
         8, 1.2, 0,
       );
     }
     // Powder smoke puffs drifting outboard.
-    const puffs = this.countN(2);
+    const puffs = this.countN(heavy ? 4 : 2);
     for (let i = 0; i < puffs; i++) {
       const tx = -lz;
       const tz = lx;
-      const lat = (Math.random() - 0.5) * 2.4;
-      const out = 9 + Math.random() * 6;
+      const lat = (Math.random() - 0.5) * (heavy ? 3.4 : 2.4);
+      const out = (heavy ? 11 : 9) + Math.random() * (heavy ? 8 : 6);
+      const push = heavy ? 1.4 : 1.2;
       this.spawnAlpha(
-        x + lx * (1.2 + Math.random() * 1.4) + tx * lat,
+        x + lx * (push + Math.random() * 1.4) + tx * lat,
         y + (Math.random() - 0.3) * 0.8,
-        z + lz * (1.2 + Math.random() * 1.4) + tz * lat,
+        z + lz * (push + Math.random() * 1.4) + tz * lat,
         lx * out + tx * (Math.random() - 0.5) * 4,
         1.0 + Math.random() * 1.6,
         lz * out + tz * (Math.random() - 0.5) * 4,
         2.1 + Math.random() * 1.2, TILE_SMOKE,
-        1.4, 1.4, 5.2 + Math.random() * 2.0, 5.2 + Math.random() * 2.0,
-        0.30, 0.34, 0.38, 0.36 * pwr,
+        heavy ? 1.6 : 1.4, heavy ? 1.6 : 1.4,
+        (heavy ? 6.0 : 5.2) + Math.random() * (heavy ? 2.6 : 2.0),
+        (heavy ? 6.0 : 5.2) + Math.random() * (heavy ? 2.6 : 2.0),
+        0.30, 0.34, 0.38, (heavy ? 0.42 : 0.36) * pwr,
         0, 1.8, 0.55,
         Math.random() * 6.28, (Math.random() - 0.5) * 0.5,
         false, 0.12,
@@ -320,49 +353,160 @@ export class FxSystem {
     }
   }
 
-  woodHit(x: number, y: number, z: number, nx: number, nz: number): void {
-    this.spawnAdd(x, y, z, nx * 2, 1, nz * 2, 0.13, TILE_GLOW, 0.7, 0.7, 3.0, 3.0, 3.2, 2.0, 0.9, 0.95, 0, 0, 0, Math.random() * 6.28, 2);
-    const sparks = this.countN(7);
+  woodHit(x: number, y: number, z: number, nx: number, nz: number, rake = false): void {
+    this.spawnAdd(
+      x, y, z, nx * 2, 1, nz * 2,
+      rake ? 0.2 : 0.13, TILE_GLOW,
+      rake ? 1.3 : 0.7, rake ? 1.3 : 0.7,
+      rake ? 5.2 : 3.0, rake ? 5.2 : 3.0,
+      rake ? 4.4 : 3.2, rake ? 3.0 : 2.0, rake ? 1.1 : 0.9, 0.95,
+      0, 0, 0, Math.random() * 6.28, 2,
+    );
+    const sparks = this.countN(rake ? 14 : 7);
     for (let i = 0; i < sparks; i++) {
       const tx = -nz;
       const tz = nx;
-      const sp = 6 + Math.random() * 12;
-      const side = (Math.random() - 0.5) * 10;
+      const sp = (rake ? 8 : 6) + Math.random() * (rake ? 16 : 12);
+      const side = (Math.random() - 0.5) * (rake ? 14 : 10);
       this.spawnAdd(
         x, y, z,
-        nx * sp + tx * side, 2 + Math.random() * 8, nz * sp + tz * side,
-        0.35 + Math.random() * 0.45, TILE_SPARK,
-        0.26, 0.75, 0.08, 0.22,
-        3.4, 1.9, 0.55, 0.95,
+        nx * sp + tx * side, 2 + Math.random() * (rake ? 10 : 8), nz * sp + tz * side,
+        (rake ? 0.45 : 0.35) + Math.random() * (rake ? 0.55 : 0.45), TILE_SPARK,
+        rake ? 0.34 : 0.26, rake ? 0.9 : 0.75, rake ? 0.12 : 0.08, rake ? 0.26 : 0.22,
+        rake ? 4.6 : 3.4, rake ? 2.9 : 1.9, rake ? 1.0 : 0.55, 0.95,
         13, 0.8, 0,
       );
     }
-    const chips = this.countN(5);
+    const chips = this.countN(rake ? 10 : 5);
     for (let i = 0; i < chips; i++) {
-      const sp = 3 + Math.random() * 8;
+      const sp = (rake ? 5 : 3) + Math.random() * (rake ? 11 : 8);
       const tx = -nz;
       const tz = nx;
-      const side = (Math.random() - 0.5) * 8;
+      const side = (Math.random() - 0.5) * (rake ? 11 : 8);
       this.spawnAlpha(
         x, y, z,
-        nx * sp + tx * side, 3 + Math.random() * 7, nz * sp + tz * side,
-        0.8 + Math.random() * 0.7, TILE_SPLINTER,
-        0.75, 0.2, 0.5, 0.14,
+        nx * sp + tx * side, 3 + Math.random() * (rake ? 9 : 7), nz * sp + tz * side,
+        (rake ? 0.9 : 0.8) + Math.random() * (rake ? 0.8 : 0.7), TILE_SPLINTER,
+        rake ? 0.85 : 0.75, rake ? 0.24 : 0.2, rake ? 0.6 : 0.5, rake ? 0.18 : 0.14,
         0.46, 0.31, 0.19, 0.95,
         15, 0.4, 0,
-        Math.random() * 6.28, (Math.random() - 0.5) * 14,
+        Math.random() * 6.28, (Math.random() - 0.5) * (rake ? 17 : 14),
         false, 0.02,
       );
     }
-    const dust = this.countN(2);
+    const dust = this.countN(rake ? 4 : 2);
     for (let i = 0; i < dust; i++) {
+      const push = rake ? 1.6 : 1;
+      const spread = rake ? 1.8 : 1.2;
       this.spawnAlpha(
         x + nx * 0.4, y + 0.2, z + nz * 0.4,
-        nx * (1 + Math.random() * 2), 0.5 + Math.random() * 1.2, nz * (1 + Math.random() * 2),
+        nx * (1 + Math.random() * 2) * push, 0.5 + Math.random() * spread, nz * (1 + Math.random() * 2) * push,
         0.8 + Math.random() * 0.5, TILE_SMOKE,
-        0.8, 0.8, 2.6, 2.6,
-        0.42, 0.37, 0.32, 0.32,
+        rake ? 1.0 : 0.8, rake ? 1.0 : 0.8, rake ? 3.4 : 2.6, rake ? 3.4 : 2.6,
+        rake ? 0.5 : 0.42, rake ? 0.42 : 0.37, rake ? 0.32 : 0.32, 0.32,
         0, 1.5, 0.4,
+        Math.random() * 6.28, 0,
+        false, 0.1,
+      );
+    }
+  }
+
+  /** Big Cinder detonation: flash, fireball, dark smoke, sparks/splinters, and a foam ring at `y`. */
+  explosion(x: number, y: number, z: number, radius = 35): void {
+    const s = Math.max(0.35, Math.min(radius / 35, 3));
+    // Flash core + star.
+    this.spawnAdd(
+      x, y + 2 * s, z, 0, 0.5, 0,
+      0.22 + 0.08 * s, TILE_GLOW,
+      2.2 * s, 2.2 * s, 14 * s, 14 * s,
+      3.6, 2.3, 0.9, 0.95,
+      0, 0, 0, Math.random() * 6.28, 2,
+    );
+    this.spawnAdd(
+      x, y + 2 * s, z, 0, 0.3, 0,
+      0.16 + 0.06 * s, TILE_STAR,
+      1.6 * s, 1.6 * s, 11 * s, 11 * s,
+      4.2, 2.7, 1.0, 0.9,
+      0, 0, 0, Math.random() * 6.28, 3,
+    );
+    // Staggered fireball flames around the blast point.
+    const flames = this.countN(Math.round(10 + 4 * s));
+    for (let i = 0; i < flames; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const rr = Math.random() * radius * 0.28;
+      const fs = 0.7 + Math.random() * 0.6;
+      this.spawnAdd(
+        x + Math.cos(a) * rr, y + 1 + Math.random() * radius * 0.18, z + Math.sin(a) * rr,
+        Math.cos(a) * (2 + Math.random() * 3 * s), 3 + Math.random() * 5 * s, Math.sin(a) * (2 + Math.random() * 3 * s),
+        0.45 + Math.random() * 0.45, TILE_FLAME,
+        1.4 * s * fs, 1.4 * s * fs, 3.2 * s * fs, 5.0 * s * fs,
+        3.4, 1.4 + Math.random() * 0.3, 0.3, 0.9,
+        0, 0.7, 0.3,
+        Math.random() * 6.28, (Math.random() - 0.5) * 1.5,
+      );
+    }
+    // Heavy dark smoke puffs.
+    const puffs = this.countN(Math.round(7 + 3 * s));
+    for (let i = 0; i < puffs; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const rr = Math.random() * radius * 0.3;
+      const psz = 2.0 * s * (0.8 + Math.random() * 0.5);
+      this.spawnAlpha(
+        x + Math.cos(a) * rr, y + 1.5 + Math.random() * 3 * s, z + Math.sin(a) * rr,
+        Math.cos(a) * (1 + Math.random() * 2 * s), 2 + Math.random() * 3 * s, Math.sin(a) * (1 + Math.random() * 2 * s),
+        2.0 + Math.random() * 1.2, TILE_SMOKE,
+        psz, psz, psz * 3.8, psz * 3.8,
+        0.16, 0.14, 0.13, 0.42,
+        0, 0.7, 0.6,
+        Math.random() * 6.28, (Math.random() - 0.5) * 0.4,
+        false, 0.12,
+      );
+    }
+    // Radial sparks.
+    const sparks = this.countN(Math.round(10 + 6 * s));
+    for (let i = 0; i < sparks; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = (8 + Math.random() * 14) * s;
+      this.spawnAdd(
+        x + Math.cos(a) * radius * 0.08, y + 0.5, z + Math.sin(a) * radius * 0.08,
+        Math.cos(a) * sp, (3 + Math.random() * 12) * s, Math.sin(a) * sp,
+        0.45 + Math.random() * 0.55, TILE_SPARK,
+        0.28 * s, 0.8 * s, 0.12 * s, 0.25 * s,
+        3.6, 2.0, 0.6, 0.9,
+        9, 0.6, 0,
+      );
+    }
+    // Splinter burst.
+    this.plankBurst(x, y, z, Math.round(10 + 6 * s));
+    // Water/foam ring at the provided sea-level y.
+    const ring = Math.max(0.6, s);
+    this.spawnAlpha(
+      x, y + 0.15, z, 0, 0, 0,
+      0.9 + 0.2 * s, TILE_RING,
+      2.5 * ring, 2.5 * ring, 11 * ring + 4, 11 * ring + 4,
+      0.72, 0.82, 0.88, 0.65,
+      0, 0, 0, 0, 0,
+      false, 0.04,
+    );
+    this.spawnAlpha(
+      x, y + 1.5 * s, z, 0, 2, 0,
+      0.9, TILE_SPLASH,
+      1.5 * s, 1.5 * s, 5 * s, 8 * s,
+      0.66, 0.76, 0.82, 0.62,
+      -4, 0.6, 0,
+      0, 0, false, 0.06,
+    );
+    const mists = this.countN(2 + Math.round(s));
+    for (let i = 0; i < mists; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const rr = radius * 0.22 * Math.random();
+      this.spawnAlpha(
+        x + Math.cos(a) * rr, y + 0.8, z + Math.sin(a) * rr,
+        (Math.random() - 0.5) * 2, 1.6 + Math.random() * 1.8, (Math.random() - 0.5) * 2,
+        1.6 + Math.random() * 0.8, TILE_SMOKE,
+        1.8 * ring, 1.8 * ring, 6.0 * ring, 6.0 * ring,
+        0.60, 0.69, 0.75, 0.22,
+        0, 1.0, 0.5,
         Math.random() * 6.28, 0,
         false, 0.1,
       );

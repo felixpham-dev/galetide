@@ -7,6 +7,7 @@ import {
   getHullTexture,
   getSailTexture,
 } from './textures.ts';
+import type { EnemyKind } from '../sim/duel.ts';
 
 // Procedural tall ship for the broadside duel. Local +z is the bow, y=0 the waterline.
 // One lofted hull generator serves every livery; static parts are merged per material.
@@ -27,7 +28,79 @@ export interface ShipEnv {
 export interface TallShipVisual {
   group: THREE.Group;
   update(env: ShipEnv, speed: number, hullRatio: number): void;
+  setEnemyKind(kind: EnemyKind): void;
+  setFuseGlow(v: number): void;
 }
+
+interface EnemyLook {
+  scale: number;
+  hull: [string, string, string];
+  seed: number;
+  trim: string;
+  sail: [string, string, string];
+  warm: string;
+  flag: [string, string, string];
+  hullEmissive: string;
+  hullMetalness: number;
+  hullRoughness: number;
+  trimMetalness: number;
+}
+
+// duel matches the original enemy livery; the other kinds only change cached textures and per-instance materials.
+const ENEMY_LOOKS: Record<EnemyKind, EnemyLook> = {
+  duel: {
+    scale: 1,
+    hull: ['#4a2026', '#1c0a0c', '#6d3a3a'],
+    seed: 23,
+    trim: '#a8763a',
+    sail: ['#cfbfa6', '#8f7f6a', '#d6553c'],
+    warm: '#ff9a52',
+    flag: ['#b81f2e', '#1a0a10', '#ffd9a0'],
+    hullEmissive: '#000000',
+    hullMetalness: 0.06,
+    hullRoughness: 0.62,
+    trimMetalness: 0.42,
+  },
+  cinder: {
+    scale: 0.86,
+    hull: ['#5a2416', '#220b06', '#a8502a'],
+    seed: 29,
+    trim: '#e06a2c',
+    sail: ['#d8a67a', '#9a5a34', '#ff5a22'],
+    warm: '#ff7a2a',
+    flag: ['#c2271a', '#240a08', '#ffd070'],
+    hullEmissive: '#220a04',
+    hullMetalness: 0.05,
+    hullRoughness: 0.55,
+    trimMetalness: 0.35,
+  },
+  longtom: {
+    scale: 0.95,
+    hull: ['#3a3330', '#141110', '#5e544a'],
+    seed: 31,
+    trim: '#7c6a4e',
+    sail: ['#a8a08e', '#6e675a', '#8c7a54'],
+    warm: '#e0aa66',
+    flag: ['#6e5a2e', '#1a1510', '#d8c890'],
+    hullEmissive: '#000000',
+    hullMetalness: 0.04,
+    hullRoughness: 0.78,
+    trimMetalness: 0.25,
+  },
+  barnacle: {
+    scale: 1.18,
+    hull: ['#2c3a3c', '#0e1516', '#4c6460'],
+    seed: 37,
+    trim: '#5f6e6b',
+    sail: ['#8c9a96', '#586360', '#4a6e5c'],
+    warm: '#9fd4c0',
+    flag: ['#2f4a42', '#0e1816', '#b8d8c8'],
+    hullEmissive: '#000000',
+    hullMetalness: 0.32,
+    hullRoughness: 0.42,
+    trimMetalness: 0.58,
+  },
+};
 
 const HALF_LEN = 16;
 const BEAM_HALF = 4.75;
@@ -337,22 +410,23 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
   const group = new THREE.Group();
   group.rotation.order = 'YXZ';
 
-  const hullHex = isPlayer ? '#1f4a57' : '#4a2026';
-  const trimHex = isPlayer ? '#d0b784' : '#a8763a';
-  const sailHex = isPlayer ? '#b9c7c9' : '#cfbfa6';
-  const accentHex = isPlayer ? '#2fb7c4' : '#d6553c';
-  const flagField = isPlayer ? '#18cfc9' : '#b81f2e';
-  const flagKey = isPlayer ? '#0b2b33' : '#1a0a10';
-  const flagGlyph = isPlayer ? '#f4f1e0' : '#ffd9a0';
-  const warmHex = isPlayer ? '#ffc070' : '#ff9a52';
+  const duelLook = ENEMY_LOOKS.duel;
+  const hullHex = isPlayer ? '#1f4a57' : duelLook.hull[0];
+  const trimHex = isPlayer ? '#d0b784' : duelLook.trim;
+  const sailHex = isPlayer ? '#b9c7c9' : duelLook.sail[0];
+  const accentHex = isPlayer ? '#2fb7c4' : duelLook.sail[2];
+  const flagField = isPlayer ? '#18cfc9' : duelLook.flag[0];
+  const flagKey = isPlayer ? '#0b2b33' : duelLook.flag[1];
+  const flagGlyph = isPlayer ? '#f4f1e0' : duelLook.flag[2];
+  const warmHex = isPlayer ? '#ffc070' : duelLook.warm;
 
   const hullTex = isPlayer
     ? getHullTexture(hullHex, '#0d1c23', '#3a6a76', 11)
-    : getHullTexture(hullHex, '#1c0a0c', '#6d3a3a', 23);
+    : getHullTexture(duelLook.hull[0], duelLook.hull[1], duelLook.hull[2], duelLook.seed);
   const hullMat = new THREE.MeshStandardMaterial({
     map: hullTex,
-    roughness: 0.62,
-    metalness: 0.06,
+    roughness: duelLook.hullRoughness,
+    metalness: duelLook.hullMetalness,
     side: THREE.DoubleSide,
   });
   const deckMat = new THREE.MeshStandardMaterial({
@@ -379,6 +453,7 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
     side: THREE.DoubleSide,
   });
   const glassColor = new THREE.Color(warmHex).multiplyScalar(2.6);
+  const baseGlassColor = glassColor.clone();
   const glassMat = new THREE.MeshBasicMaterial({ color: glassColor });
   const rigMat = new THREE.LineBasicMaterial({
     color: 0x16120e,
@@ -498,7 +573,7 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
   group.add(rigMesh);
 
   // --- Sails ---
-  const sailTex = getSailTexture(sailHex, isPlayer ? '#7f8f8b' : '#8f7f6a', isPlayer ? 'star' : 'chevron', accentHex);
+  const sailTex = getSailTexture(sailHex, isPlayer ? '#7f8f8b' : duelLook.sail[1], isPlayer ? 'star' : 'chevron', accentHex);
   const sailUniforms = {
     uTime: { value: 0 },
     uFlash: { value: 0 },
@@ -681,9 +756,10 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
   group.add(flagMesh);
 
   // --- Lantern halos (sprites, bloom-friendly) ---
+  const baseHaloColor = new THREE.Color(warmHex).multiplyScalar(1.8);
   const haloMat = new THREE.SpriteMaterial({
     map: getGlowTexture(),
-    color: new THREE.Color(warmHex).multiplyScalar(1.8),
+    color: baseHaloColor,
     transparent: true,
     opacity: 0.62,
     blending: THREE.AdditiveBlending,
@@ -701,6 +777,43 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
     group.add(sp);
     halos.push(sp);
   }
+
+  const baseHullEmissive = new THREE.Color(0);
+  const baseTrimEmissive = trimMat.emissive.clone();
+  const activeWarm = new THREE.Color(warmHex);
+  const fuseTint = new THREE.Color();
+  let fuseGlow = 0;
+
+  // Per-instance materials and cached textures: switching kinds never recolors the player ship.
+  const setEnemyKind = (kind: EnemyKind): void => {
+    if (isPlayer) return;
+    const look = ENEMY_LOOKS[kind];
+    hullMat.map = getHullTexture(look.hull[0], look.hull[1], look.hull[2], look.seed);
+    hullMat.needsUpdate = true;
+    hullMat.metalness = look.hullMetalness;
+    hullMat.roughness = look.hullRoughness;
+    baseHullEmissive.set(look.hullEmissive);
+    hullMat.emissive.copy(baseHullEmissive);
+    trimMat.color.set(look.trim);
+    trimMat.emissive.set(look.trim).multiplyScalar(0.08);
+    trimMat.metalness = look.trimMetalness;
+    baseTrimEmissive.copy(trimMat.emissive);
+    const sailTex = getSailTexture(look.sail[0], look.sail[1], 'chevron', look.sail[2]);
+    (sailMat.uniforms.uCloth.value as THREE.Texture) = sailTex;
+    (jibMat.uniforms.uCloth.value as THREE.Texture) = sailTex;
+    (flagUniforms.uMap.value as THREE.Texture) = getFlagTexture(look.flag[0], look.flag[1], look.flag[2], 3, 'chevron');
+    activeWarm.set(look.warm);
+    baseGlassColor.set(look.warm).multiplyScalar(2.6);
+    glassMat.color.copy(baseGlassColor);
+    baseHaloColor.set(look.warm).multiplyScalar(1.8);
+    haloMat.color.copy(baseHaloColor);
+    group.scale.setScalar(look.scale);
+    fuseGlow = 0;
+  };
+
+  const setFuseGlow = (v: number): void => {
+    fuseGlow = Math.max(0, Math.min(1, v));
+  };
 
   const update = (env: ShipEnv, speed: number, hullRatio: number): void => {
     const damage = Math.max(0, Math.min(1, 1 - hullRatio / 0.7));
@@ -725,11 +838,17 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
     (flagUniforms.uFogColor.value as THREE.Color).copy(env.fogColor);
     (flagUniforms.uFogDensity as { value: number }).value = env.fogDensity;
     const haloPulse = 0.58 + 0.1 * Math.sin(env.time * 11.3 + (isPlayer ? 0 : 2.1)) + 0.06 * Math.sin(env.time * 23.0);
-    haloMat.opacity = haloPulse * (0.75 + 0.5 * env.flash);
+    haloMat.opacity = Math.min(1, haloPulse * (0.75 + 0.5 * env.flash) + fuseGlow * 0.35);
+    const glow = fuseGlow;
+    glassMat.color.copy(baseGlassColor).multiplyScalar(1 + glow * 2.4);
+    haloMat.color.copy(baseHaloColor).multiplyScalar(1 + glow * 1.8);
+    hullMat.emissive.copy(baseHullEmissive).add(fuseTint.copy(activeWarm).multiplyScalar(glow * 0.85));
+    trimMat.emissive.copy(baseTrimEmissive).add(fuseTint.copy(activeWarm).multiplyScalar(glow * 0.7));
     for (let i = 0; i < halos.length; i++) {
-      halos[i].scale.setScalar(2.2 + 0.18 * Math.sin(env.time * 7.0 + i * 1.7));
+      const s = 2.2 + 0.18 * Math.sin(env.time * 7.0 + i * 1.7) + glow * (1.3 + 0.25 * Math.sin(env.time * 21.0 + i * 1.9));
+      halos[i].scale.setScalar(s);
     }
   };
 
-  return { group, update };
+  return { group, update, setEnemyKind, setFuseGlow };
 }

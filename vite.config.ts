@@ -11,6 +11,7 @@ export default defineConfig({
         index: `${root}index.html`,
         race: `${root}race.html`,
         duel: `${root}duel.html`,
+        run: `${root}run.html`,
       },
     },
   },

@@ -12,6 +12,8 @@ export class GameAudio {
   private noiseBuffer: AudioBuffer | null = null;
   private time = 0;
   private stressTimer = 2;
+  private tempestOn = false;
+  private tempestCuePlayed = false;
 
   get ready(): boolean {
     return this.ctx !== null;
@@ -123,6 +125,7 @@ export class GameAudio {
     this.engineOsc = osc;
     this.engineFilter = engineFilter;
     this.engineGain = engineGain;
+    this.playTempestCue();
   }
 
   update(
@@ -136,6 +139,7 @@ export class GameAudio {
   ): void {
     const ctx = this.ctx;
     if (!ctx || !this.oceanGain || !this.windGain || !this.rainGain || !this.engineGain) return;
+    this.playTempestCue();
     this.time += dt;
     const t = ctx.currentTime;
     const swell = 0.75 + 0.25 * Math.sin(this.time * 0.7) * Math.sin(this.time * 0.23 + 1.3);
@@ -143,7 +147,12 @@ export class GameAudio {
     this.oceanGain.gain.setTargetAtTime(ocean, t, 0.25);
 
     const speedN = Math.min(Math.abs(speed) / 26, 1);
-    const wind = (0.05 + storm * 0.16 + speedN * 0.22) * (airborne ? 1.3 : 1) * (extreme ? 1.7 : 1);
+    const tempest = this.tempestOn;
+    const wind =
+      (0.05 + storm * 0.16 + speedN * 0.22) *
+      (airborne ? 1.3 : 1) *
+      (extreme ? 1.7 : 1) *
+      (tempest ? 1.12 : 1);
     this.windGain.gain.setTargetAtTime(wind, t, 0.18);
     if (this.windFilter) {
       this.windFilter.frequency.setTargetAtTime(
@@ -152,7 +161,11 @@ export class GameAudio {
         0.15,
       );
     }
-    this.rainGain.gain.setTargetAtTime(Math.max(0, storm - 0.25) * 0.2, t, 0.3);
+    this.rainGain.gain.setTargetAtTime(
+      Math.max(0, storm - 0.25) * 0.2 * (tempest ? 1.35 : 1) + (tempest ? 0.008 : 0),
+      t,
+      0.3,
+    );
     this.engineGain.gain.setTargetAtTime(
       !engine ? 0 : airborne ? 0.02 : 0.045 + speedN * 0.05 + (boosting ? 0.04 : 0) + (extreme ? 0.06 : 0),
       t,
@@ -233,6 +246,7 @@ export class GameAudio {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(master);
+    src.loop = true;
     src.start(t, Math.random() * 2, duration + 0.05);
   }
 
@@ -322,13 +336,35 @@ export class GameAudio {
     }
   }
 
-  /** Four-gun broadside staggered over ~200ms, attenuated by distance. */
-  cannon(power = 1, dist = 0): void {
+  /** Four-gun broadside staggered over ~200ms, or 8-gun double-shot broadside when `double`. */
+  cannon(power = 1, dist = 0, double = false): void {
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master) return;
     const atten = 1 / (1 + dist * 0.02);
     const base = ctx.currentTime;
+    if (double) {
+      for (let i = 0; i < 8; i++) {
+        if (i > 0 && atten < 0.35) break;
+        const volley = i < 4 ? 0 : 1;
+        const k = i % 4;
+        const t = base + volley * 0.18 + k * 0.05 + Math.random() * 0.02;
+        const g = power * atten * (1 - k * 0.1) * (volley ? 0.9 : 1);
+        // Deeper thump.
+        this.toneAt(t, 'sine', 100 + k * 4, 34, 0.48, 0.25 * g);
+        // Heavier crack.
+        this.noiseAt(t, 0.13, 'bandpass', 220 + 700 * atten, 0.18 * g, 0.8);
+        // Longer smoke hiss.
+        this.noiseAt(t + 0.02, 0.85, 'highpass', 2200, 0.05 * g, 0.6);
+      }
+      if (atten >= 0.35) {
+        const g = power * atten;
+        // Layered sub boom + extra crack for the double-shot punch.
+        this.toneAt(base, 'sine', 70, 28, 0.75, 0.18 * g);
+        this.noiseAt(base + 0.02, 0.16, 'bandpass', 900 + 600 * atten, 0.12 * g, 0.9);
+      }
+      return;
+    }
     for (let i = 0; i < 4; i++) {
       if (i > 0 && atten < 0.35) break;
       const t = base + i * 0.055 + Math.random() * 0.022;
@@ -342,7 +378,7 @@ export class GameAudio {
     }
   }
 
-  hitWood(power = 1, dist = 0): void {
+  hitWood(power = 1, dist = 0, rake = false): void {
     const atten = 1 / (1 + dist * 0.02);
     const g = power * atten;
     if (!this.ctx) return;
@@ -350,6 +386,138 @@ export class GameAudio {
     this.noiseAt(t, 0.22, 'bandpass', 420, 0.3 * g, 1.6);
     this.noiseAt(t + 0.02, 0.12, 'highpass', 1800, 0.14 * g, 0.7);
     this.toneAt(t, 'sine', 90, 55, 0.16, 0.15 * g);
+    if (rake && g > 0.001) {
+      // Brighter, sharper crack + short metallic ring to reward rake hits.
+      this.noiseAt(t, 0.08, 'bandpass', 1350, 0.18 * g, 1.3);
+      this.noiseAt(t, 0.05, 'highpass', 3200, 0.09 * g, 0.8);
+      this.toneAt(t + 0.005, 'triangle', 1180, 1120, 0.2, 0.06 * g);
+      this.toneAt(t + 0.005, 'sine', 2360, 2240, 0.12, 0.025 * g);
+    }
+  }
+
+  /** Big Cinder detonation: sub drop, lowpass blast, debris cracks, tail hiss. */
+  explosion(power = 1, dist = 0): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const atten = 1 / (1 + dist * 0.02);
+    const p = Math.min(Math.max(power, 0), 2);
+    const g = p * atten;
+    if (g <= 0.001) return;
+    const t = ctx.currentTime;
+    // Deep sub drop + boom.
+    this.toneAt(t, 'sine', 120, 24, 0.9, 0.42 * g);
+    this.toneAt(t + 0.02, 'sine', 58, 22, 1.2, 0.3 * g);
+    // Lowpass noise blast.
+    this.noiseAt(t, 0.85, 'lowpass', 260, 0.4 * g, 0.9);
+    this.noiseAt(t, 0.35, 'bandpass', 520, 0.2 * g, 0.7);
+    // Debris crack.
+    for (let i = 0; i < 5; i++) {
+      const dt = 0.05 + Math.random() * 0.35;
+      this.noiseAt(
+        t + dt,
+        0.05 + Math.random() * 0.05,
+        'bandpass',
+        900 + Math.random() * 1800,
+        0.1 * g,
+        1.4,
+      );
+    }
+    // Tail hiss.
+    this.noiseAt(t + 0.08, 1.5, 'highpass', 2400, 0.06 * g, 0.7);
+  }
+
+  /** Short sizzling spark cue when a cinder fuse lights. */
+  fuseLit(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    this.noiseAt(t, 0.32, 'highpass', 3000, 0.055, 0.8);
+    this.toneAt(t, 'triangle', 320, 880, 0.28, 0.03);
+    for (let i = 0; i < 3; i++) {
+      this.noiseAt(
+        t + 0.04 + Math.random() * 0.26,
+        0.035,
+        'bandpass',
+        2200 + Math.random() * 2000,
+        0.035,
+        1.5,
+      );
+    }
+  }
+
+  /** Short subtle tick/ping when double-shot hold reaches full charge. */
+  chargeReady(): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const t = ctx.currentTime;
+    for (const [freq, gainPeak] of [
+      [1046.5, 0.055],
+      [1568, 0.025],
+    ] as const) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(gainPeak, t + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0006, t + 0.16);
+      osc.connect(gain);
+      gain.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.18);
+    }
+  }
+
+  /** Idempotent false→true edge plays a low storm surge / distant thunder stinger. */
+  setTempest(active: boolean): void {
+    if (active === this.tempestOn) return;
+    this.tempestOn = active;
+    if (!active) return;
+    this.tempestCuePlayed = false;
+    this.playTempestCue();
+  }
+
+  private playTempestCue(): void {
+    if (!this.tempestOn || this.tempestCuePlayed) return;
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    this.tempestCuePlayed = true;
+    const t = ctx.currentTime;
+    this.noiseAt(t, 1.8, 'lowpass', 180, 0.22, 0.7);
+    this.toneAt(t, 'sine', 48, 28, 1.4, 0.14);
+    this.thunder(0.2);
+  }
+
+  /** Soft positive two-tone UI confirm. */
+  uiConfirm(): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+    const t = ctx.currentTime;
+    for (const [freq, delay] of [
+      [660, 0],
+      [990, 0.09],
+    ] as const) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = freq;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 2600;
+      const gain = ctx.createGain();
+      const start = t + delay;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(0.085, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.22);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(master);
+      osc.start(start);
+      osc.stop(start + 0.25);
+    }
   }
 
   /** Low-hull creaking groans. Call every frame with current hull (0-100). */
@@ -394,6 +562,7 @@ export class GameAudio {
     // Water rush sweeping down in pitch.
     const src = ctx.createBufferSource();
     if (this.noiseBuffer) src.buffer = this.noiseBuffer;
+    src.loop = true;
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(600, t);
@@ -478,6 +647,7 @@ export class GameAudio {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(master);
+    src.loop = true;
     src.start(t, Math.random() * 1.5, 2.5);
   }
 }

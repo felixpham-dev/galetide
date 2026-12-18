@@ -5,7 +5,14 @@ import { makeDuelWaveSet } from './sim/waves.ts';
 import {
   broadsideBears,
   bearingTo,
+  BROADSIDE_RELOAD,
+  CINDER_BLAST_RADIUS,
+  DEFAULT_PLAYER_MODS,
+  DOUBLE_HOLD_TIME,
   DUEL_FIXED_DT,
+  LOW_HULL_RELOAD_MULT,
+  lowHullTempestActive,
+  lowHullThreshold,
   makeDuel,
   stepDuel,
   wrapAngle,
@@ -14,6 +21,17 @@ import {
   type DuelState,
   type ShipState,
 } from './sim/duel.ts';
+import {
+  RUN_BEST_KEY,
+  RUN_LENGTH,
+  RUN_STAGES,
+  RUN_STREAK_KEY,
+  applyRefit,
+  applyRepair,
+  stageDuelOptions,
+  stageSeed,
+  type RefitId,
+} from './sim/ladder.ts';
 
 const ids = {
   canvas: 'scene',
@@ -46,6 +64,25 @@ const ids = {
   resHull: 'res-hull',
   resSalvos: 'res-salvos',
   resHits: 'res-hits',
+  runHud: 'run-hud',
+  runStage: 'run-stage',
+  runBest: 'run-best',
+  captainBark: 'captain-bark',
+  fuseWarning: 'fuse-warning',
+  tempestBanner: 'tempest-banner',
+  fireCharge: 'fire-charge',
+  fireChargeFill: 'fire-charge-fill',
+  fireChargeLabel: 'fire-charge-label',
+  resCaptain: 'res-captain',
+  resStamp: 'res-stamp',
+  runRefit: 'run-refit',
+  resumeBtn: 'resume-btn',
+  refitHull: 'refit-hull',
+  refitRepair: 'refit-repair',
+  refitQuick: 'refit-quick',
+  refitPlated: 'refit-plated',
+  refitHelm: 'refit-helm',
+  duelAgain: 'duel-again',
 } as const;
 function el(id: keyof typeof ids): HTMLElement {
   const found = document.getElementById(ids[id]);
@@ -60,6 +97,9 @@ const lowQuality =
   params.get('low') === '1' ||
   window.matchMedia('(pointer: coarse)').matches ||
   ((navigator as Navigator & { hardwareConcurrency?: number }).hardwareConcurrency ?? 8) <= 4;
+const isRun =
+  document.body.dataset.mode === 'run' ||
+  location.pathname.replace(/\/+$/, '').endsWith('/run');
 
 const waves = makeDuelWaveSet(seed);
 const view = new GameView(el('canvas') as unknown as HTMLCanvasElement, waves);
@@ -68,26 +108,72 @@ const audio = new GameAudio();
 
 const STORM = 0.85;
 
+function readStoredInt(key: string): number | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null) return null;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+function writeStoredInt(key: string, value: number): void {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // Storage unavailable (private mode / blocked); run state still works in memory.
+  }
+}
+
 let duel: DuelState = makeDuel(waves, seed);
-let phase: 'countdown' | 'racing' | 'sinking' | 'over' = 'countdown';
+let phase: 'countdown' | 'racing' | 'sinking' | 'over' | 'refit' = 'countdown';
 let countdown = 1.5;
 let countdownTotal = 1.5;
 let paused = false;
 let throttleTarget = 0.5;
 let fireQueued = false;
+let fireQueuedDouble = false;
+let fireHeld = false;
+let fireHoldStart = 0;
+let fireChargeReadySent = false;
+let holdSource: 'key' | 'pointer' | null = null;
+let holdPointerId: number | null = null;
 let sinkTimer = 0;
+let sinkAudioPending = false;
 let salvos = 0;
 let hits = 0;
+let rakes = 0;
+let shotsByType = { normal: 0, double: 0 };
 let flash = 0;
 let lightningTimer = 4 + Math.random() * 3;
 let toastTimer = 0;
 let stormCur = 0.15;
+let hitStop = 0;
+let hitStopCooldown = 0;
+let lastPlayerShotDouble = false;
+let fuseLitNotified = false;
+let fuseAnnounced = false;
+let barkTimer = 0;
+let stageStarts = 0;
+let sessionTime = 0;
 const keys = new Set<string>();
 
-function showToast(text: string, cls?: 'ahead' | 'behind' | 'perfect' | 'miss'): void {
+let runStage = 0;
+let runHull = 100;
+let runMods = { ...DEFAULT_PLAYER_MODS };
+let runBest = Math.max(0, Math.min(RUN_LENGTH, readStoredInt(RUN_BEST_KEY) ?? 0));
+let runStreak = Math.max(0, readStoredInt(RUN_STREAK_KEY) ?? 0);
+
+function persistRun(): void {
+  writeStoredInt(RUN_BEST_KEY, runBest);
+  writeStoredInt(RUN_STREAK_KEY, runStreak);
+}
+
+function showToast(text: string, cls?: 'ahead' | 'behind' | 'perfect' | 'miss' | 'rake'): void {
   const t = el('toast');
   t.textContent = text;
-  t.classList.remove('ahead', 'behind', 'perfect', 'miss');
+  t.classList.remove('ahead', 'behind', 'perfect', 'miss', 'rake');
   if (cls) t.classList.add(cls);
   t.classList.add('show');
   toastTimer = 1.0;
@@ -100,39 +186,107 @@ function setPips(containerId: keyof typeof ids, ready: boolean): void {
   }
 }
 
-function restart(initial = false): void {
-  duel = makeDuel(waves, seed);
+function updateRunHud(): void {
+  el('runHud').hidden = !isRun;
+  if (!isRun) return;
+  const stage = RUN_STAGES[runStage];
+  el('runStage').textContent = `FIGHT ${runStage + 1}/${RUN_LENGTH} · ${stage.captain.toUpperCase()}`;
+  el('runBest').textContent = `BEST ${runBest}/${RUN_LENGTH} · STREAK ${runStreak}`;
+}
+
+function cancelHold(): void {
+  holdSource = null;
+  holdPointerId = null;
+  fireHeld = false;
+  fireHoldStart = 0;
+  fireChargeReadySent = false;
+}
+
+function startStage(initial = false): void {
+  stageStarts++;
+  if (isRun) {
+    duel = makeDuel(waves, stageSeed(seed, runStage), stageDuelOptions(runStage, runHull, runMods));
+  } else {
+    duel = makeDuel(waves, seed);
+  }
+  view.setDuelEnemyKind(duel.preset.kind);
   phase = 'countdown';
   countdown = initial ? 1.5 : 0.8;
   countdownTotal = countdown;
   paused = false;
   throttleTarget = 0.5;
   fireQueued = false;
+  fireQueuedDouble = false;
+  cancelHold();
   sinkTimer = 0;
+  sinkAudioPending = false;
   salvos = 0;
   hits = 0;
+  rakes = 0;
+  shotsByType = { normal: 0, double: 0 };
   flash = 0;
-  stormCur = 0.15;
   lightningTimer = 4 + Math.random() * 3;
+  stormCur = 0.15;
   toastTimer = 0;
   keys.clear();
+  hitStop = 0;
+  hitStopCooldown = 0;
+  lastPlayerShotDouble = false;
+  fuseLitNotified = false;
+  fuseAnnounced = false;
+  barkTimer = isRun ? 6.0 : 0;
   view.resetCameraDuel(duel);
   el('hud').hidden = false;
   el('result').hidden = true;
   el('result').dataset.outcome = '';
+  el('runRefit').hidden = true;
   el('pause').hidden = true;
   el('arrow').hidden = true;
   el('marker').hidden = true;
   el('countdown').hidden = false;
   el('countdown').textContent = 'READY';
-  el('toast').classList.remove('show', 'ahead', 'behind', 'perfect', 'miss');
-  document.body.classList.remove('low-hull');
+  el('toast').classList.remove('show', 'ahead', 'behind', 'perfect', 'miss', 'rake');
+  document.body.classList.remove('low-hull', 'tempest');
+  el('fuseWarning').hidden = true;
+  el('tempestBanner').hidden = true;
+  el('fireCharge').hidden = true;
+  el('fireCharge').classList.remove('ready');
+  el('resCaptain').hidden = true;
+  el('resStamp').hidden = true;
+  if (isRun) {
+    el('runHud').hidden = false;
+    const bark = el('captainBark');
+    bark.textContent = RUN_STAGES[runStage].intro;
+    bark.hidden = false;
+  } else {
+    el('runHud').hidden = true;
+    el('captainBark').hidden = true;
+  }
+  updateRunHud();
   updateHud();
+  (document.activeElement as HTMLElement | null)?.blur?.();
+}
+
+function restart(initial = false): void {
+  if (isRun) {
+    runStage = 0;
+    runHull = 100;
+    runMods = { ...DEFAULT_PLAYER_MODS };
+  }
+  startStage(initial);
+}
+
+function requestHitStop(ms: number): void {
+  if (phase !== 'racing') return;
+  if (hitStopCooldown > 0) return;
+  hitStop = Math.max(hitStop, ms / 1000);
+  hitStopCooldown = 0.12;
 }
 
 function handleEvents(events: DuelEvents): void {
   let enemyHitCount = 0;
   let enemyHitDmg = 0;
+  let enemyRakeCount = 0;
   let playerHitCount = 0;
   let playerHitDmg = 0;
   let playerMisses = 0;
@@ -140,22 +294,35 @@ function handleEvents(events: DuelEvents): void {
 
   for (const f of events.fired) {
     const ship = f.owner === 'player' ? duel.player : duel.enemy;
-    view.broadsideFx(ship, f.side);
-    audio.cannon(f.owner === 'player' ? 1 : 0.72, f.owner === 'player' ? 0 : 16);
+    const distCheck = f.owner === 'player' ? 0 : 16;
+    view.broadsideFx(ship, f.side, f.double);
+    audio.cannon(f.owner === 'player' ? 1 : 0.72, distCheck, f.double);
+    view.duelRecoil(ship, f.double ? 1.6 : 1, f.side);
     view.addShake(f.owner === 'player' ? 0.18 : 0.1);
-    if (f.owner === 'player') salvos++;
+    if (f.owner === 'player') {
+      salvos++;
+      shotsByType[f.double ? 'double' : 'normal']++;
+      lastPlayerShotDouble = f.double;
+    }
   }
   for (const h of events.hits) {
     const ship = h.target === 'player' ? duel.player : duel.enemy;
     const attacker = h.target === 'player' ? duel.enemy : duel.player;
     const dist = Math.hypot(h.x - attacker.x, h.z - attacker.z);
-    view.woodHitFx(ship, h.x, h.y, h.z);
-    audio.hitWood(1, h.target === 'player' ? 0.1 : dist * 0.015);
+    view.woodHitFx(ship, h.x, h.y, h.z, h.rake);
+    audio.hitWood(1, h.target === 'player' ? 0.1 : dist * 0.015, h.rake);
+    const hitSide: BroadsideSide =
+      (attacker.x - ship.x) * Math.cos(ship.yaw) - (attacker.z - ship.z) * Math.sin(ship.yaw) >= 0 ? 1 : -1;
+    view.duelRecoil(ship, 0.7, hitSide);
     view.addShake(h.target === 'player' ? 0.3 : 0.16);
     if (h.target === 'enemy') {
       hits++;
       enemyHitCount++;
       enemyHitDmg += h.damage;
+      if (h.rake) {
+        rakes++;
+        enemyRakeCount++;
+      }
     } else {
       playerHitCount++;
       playerHitDmg += h.damage;
@@ -167,13 +334,17 @@ function handleEvents(events: DuelEvents): void {
       : Math.hypot(s.x - duel.player.x, s.z - duel.player.z);
     view.splashFx(s.x, s.y, s.z, 1);
     audio.splash(5, dist * 0.015);
-    if (s.owner === 'player') {
+    if (s.owner === 'player' && phase === 'racing' && duel.outcome === null) {
       playerMisses++;
       if (s.near) playerNearMiss = true;
     }
   }
   if (enemyHitCount > 0) {
-    showToast(enemyHitCount > 1 ? `HIT x${enemyHitCount}  -${enemyHitDmg}` : `HIT  -${enemyHitDmg}`, 'perfect');
+    if (enemyRakeCount === enemyHitCount && enemyRakeCount > 0) {
+      showToast(`RAKE${enemyHitCount > 1 ? ` x${enemyHitCount}` : ''}  -${enemyHitDmg}`, 'rake');
+    } else {
+      showToast(enemyHitCount > 1 ? `HIT x${enemyHitCount}  -${enemyHitDmg}` : `HIT  -${enemyHitDmg}`, 'perfect');
+    }
     el('hullEnemy').animate([{ filter: 'brightness(2.2)' }, { filter: 'brightness(1)' }], { duration: 260 });
   } else if (playerMisses > 0) {
     showToast(playerNearMiss ? 'MISS — WIDE' : 'MISS — SHORT', 'miss');
@@ -182,19 +353,113 @@ function handleEvents(events: DuelEvents): void {
     showToast(playerHitCount > 1 ? `HULL HIT x${playerHitCount}  -${playerHitDmg}` : `HULL HIT  -${playerHitDmg}`, 'behind');
     el('hullPlayer').animate([{ filter: 'brightness(2.2)' }, { filter: 'brightness(1)' }], { duration: 260 });
   }
+  for (const ex of events.explosions) {
+    view.explosionFx(ex.x, ex.y, ex.z, ex.radius);
+    const dist = Math.hypot(ex.x - duel.player.x, ex.z - duel.player.z);
+    audio.explosion(1, dist * 0.015);
+    view.addShake(ex.hit ? 0.75 : 0.5);
+    if (ex.hit) showToast(`CINDER BLAST  -${ex.damage}`, 'behind');
+    else showToast('CINDER DETONATED', 'perfect');
+  }
+
+  if (events.hits.length > 0 || events.explosions.length > 0) {
+    let stopMs = 25;
+    const lethal = duel.enemy.dead || duel.enemy.hull <= 0 || duel.player.dead || duel.player.hull <= 0;
+    if (lethal) stopMs = 80;
+    else if (events.explosions.length > 0) stopMs = 50;
+    else if (enemyHitCount > 0 && lastPlayerShotDouble) stopMs = 50;
+    requestHitStop(stopMs);
+  }
 }
 
 function showResult(): void {
   const win = duel.outcome === 'win';
+  cancelHold();
+  sinkAudioPending = false;
+  fireQueued = false;
+  fireQueuedDouble = false;
+  el('captainBark').hidden = true;
+  el('fireCharge').hidden = true;
+  el('fireCharge').classList.remove('ready');
+
+  if (isRun) {
+    if (win && runStage < RUN_LENGTH - 1) {
+      runBest = Math.max(runBest, Math.min(RUN_LENGTH, runStage + 1));
+      writeStoredInt(RUN_BEST_KEY, runBest);
+      runHull = Math.max(1, Math.min(100, Math.round(duel.player.hull)));
+      phase = 'refit';
+      keys.clear();
+      el('countdown').hidden = true;
+      el('result').hidden = true;
+      el('result').dataset.outcome = '';
+      el('arrow').hidden = true;
+      el('marker').hidden = true;
+      el('fuseWarning').hidden = true;
+      el('tempestBanner').hidden = true;
+      document.body.classList.remove('low-hull', 'tempest');
+      audio.setTempest(false);
+      el('runRefit').hidden = false;
+      el('refitHull').textContent = `HULL ${runHull} / 100`;
+      updateRunHud();
+      audio.uiConfirm();
+      (el('refitRepair') as HTMLButtonElement).disabled = runHull >= 100;
+      (el('refitPlated') as HTMLButtonElement).disabled = runMods.firstHitHalf;
+      const panel = el('runRefit').querySelector<HTMLElement>('.panel');
+      if (panel) {
+        panel.tabIndex = -1;
+        panel.focus();
+      }
+      return;
+    }
+    const stage = RUN_STAGES[runStage];
+    if (win) {
+      runBest = Math.max(runBest, RUN_LENGTH);
+      runStreak += 1;
+    } else {
+      runBest = Math.max(runBest, Math.min(RUN_LENGTH, runStage));
+      runStreak = 0;
+    }
+    persistRun();
+    el('result').dataset.outcome = win ? 'win' : 'loss';
+    if (win) {
+      el('resultSub').textContent = 'RUN COMPLETE';
+      el('resultTitle').textContent = `${stage.captain.toUpperCase()} BROUGHT TO BAY`;
+      el('resCaptain').textContent = `${stage.shipName} — ${stage.win}`;
+      el('resCaptain').hidden = false;
+      el('resStamp').textContent = 'WANTED';
+      el('resStamp').hidden = false;
+    } else {
+      el('resultSub').textContent = 'DEFEATED';
+      el('resultTitle').textContent = `${stage.shipName.toUpperCase()} CLAIMS YOUR HULL`;
+      el('resCaptain').textContent = `${stage.captain} — ${stage.loss}`;
+      el('resCaptain').hidden = false;
+      el('resStamp').hidden = true;
+    }
+    el('duelAgain').textContent = 'RUN AGAIN';
+    el('resTime').textContent = `${duel.t.toFixed(1)}s`;
+    el('resHull').textContent = String(Math.max(0, Math.round(duel.player.hull)));
+    el('resSalvos').textContent = String(salvos);
+    el('resHits').textContent = String(hits);
+    el('result').hidden = false;
+    updateRunHud();
+    audio.stinger(win);
+    el('duelAgain').focus();
+    return;
+  }
+
   el('resultSub').textContent = win ? 'VICTORY' : 'DEFEATED';
   el('resultTitle').textContent = win ? 'ENEMY SHIP SUNK' : 'YOUR SHIP SANK';
   el('result').dataset.outcome = win ? 'win' : 'loss';
+  el('resCaptain').hidden = true;
+  el('resStamp').hidden = true;
+  el('duelAgain').textContent = 'SAIL AGAIN';
   el('resTime').textContent = `${duel.t.toFixed(1)}s`;
   el('resHull').textContent = String(Math.max(0, Math.round(duel.player.hull)));
   el('resSalvos').textContent = String(salvos);
   el('resHits').textContent = String(hits);
   el('result').hidden = false;
   audio.stinger(win);
+  el('duelAgain').focus();
 }
 
 function renderSide(
@@ -209,7 +474,13 @@ function renderSide(
   const loaded = reload <= 0;
   const bears = broadsideBears(ship, enemy.x, enemy.z, side);
   setPips(pipsKey, loaded);
-  el(boxKey).classList.toggle('fire', loaded && bears);
+  const box = el(boxKey);
+  box.classList.toggle('fire', loaded && bears);
+  const normalReload =
+    ship.side === 'player'
+      ? BROADSIDE_RELOAD * duel.mods.reloadMul
+      : duel.preset.reload * (ship.hull <= lowHullThreshold(ship) ? LOW_HULL_RELOAD_MULT : 1);
+  box.classList.toggle('double-reload', reload > normalReload + 0.05);
   if (loaded) {
     if (bears) {
       el(stateKey).textContent = 'FIRE';
@@ -227,12 +498,35 @@ function renderSide(
 function updateHud(): void {
   const p = duel.player;
   const e = duel.enemy;
+
+  if (duel.enemyFuse >= 0 && !e.dead) {
+    if (!fuseAnnounced) {
+      fuseAnnounced = true;
+      showToast(`FUSE LIT — CLEAR ${CINDER_BLAST_RADIUS}m`, 'behind');
+    }
+    if (!fuseLitNotified && audio.ready) {
+      fuseLitNotified = true;
+      audio.fuseLit();
+    }
+  } else if (duel.enemyFuse < 0) {
+    fuseAnnounced = false;
+    fuseLitNotified = false;
+  }
+  const fuseEl = el('fuseWarning');
+  fuseEl.hidden = !(duel.enemyFuse >= 0 && phase === 'racing' && !e.dead);
+  fuseEl.textContent = `FUSE ${Math.max(0, duel.enemyFuse).toFixed(1)}s — CLEAR ${CINDER_BLAST_RADIUS}m`;
+
+  const showTempest = lowHullTempestActive(duel) && phase !== 'over' && phase !== 'refit';
+  document.body.classList.toggle('tempest', showTempest);
+  el('tempestBanner').hidden = !showTempest;
+  audio.setTempest(showTempest);
+
   const pHull = el('hullPlayer');
   const eHull = el('hullEnemy');
-  pHull.style.width = `${Math.max(0, p.hull)}%`;
-  eHull.style.width = `${Math.max(0, e.hull)}%`;
-  pHull.classList.toggle('low', p.hull <= 30);
-  eHull.classList.toggle('low', e.hull <= 30);
+  pHull.style.width = `${Math.max(0, (p.hull / p.hullMax) * 100)}%`;
+  eHull.style.width = `${Math.max(0, (e.hull / e.hullMax) * 100)}%`;
+  pHull.classList.toggle('low', p.hull <= lowHullThreshold(p));
+  eHull.classList.toggle('low', e.hull <= lowHullThreshold(e));
   el('hullPlayerNum').textContent = String(Math.max(0, Math.round(p.hull)));
   el('hullEnemyNum').textContent = String(Math.max(0, Math.round(e.hull)));
 
@@ -261,11 +555,31 @@ function updateHud(): void {
   const ready =
     (portBears && p.reloadPort <= 0) || (starBears && p.reloadStar <= 0);
 
-  document.body.classList.toggle('low-hull', p.hull <= 30 && !p.dead && phase !== 'over');
+  document.body.classList.toggle(
+    'low-hull',
+    p.hull <= lowHullThreshold(p) && !p.dead && phase !== 'over' && phase !== 'refit',
+  );
+
+  const charge = el('fireCharge');
+  if (fireHeld && phase === 'racing' && !paused) {
+    const elapsed = (performance.now() - fireHoldStart) / (DOUBLE_HOLD_TIME * 1000);
+    const readyDouble = elapsed >= 1;
+    charge.hidden = false;
+    el('fireChargeFill').style.width = `${Math.min(1, elapsed) * 100}%`;
+    el('fireChargeLabel').textContent = readyDouble ? 'DOUBLE READY — RELEASE' : 'HOLD FOR DOUBLE';
+    charge.classList.toggle('ready', readyDouble);
+    if (readyDouble && !fireChargeReadySent) {
+      fireChargeReadySent = true;
+      audio.chargeReady();
+    }
+  } else {
+    charge.hidden = true;
+    charge.classList.remove('ready');
+  }
 
   // Enemy marker above the ship when on-screen.
   const marker = el('marker');
-  if (e.dead || phase === 'over' || phase === 'sinking') {
+  if (e.dead || phase === 'over' || phase === 'sinking' || phase === 'refit') {
     marker.hidden = true;
   } else {
     const proj = view.projectPoint(e.x, e.y + 13, e.z);
@@ -284,7 +598,7 @@ function updateHud(): void {
 
   // Enemy edge arrow when off-screen.
   const arrow = el('arrow');
-  if (e.dead || phase === 'over') {
+  if (e.dead || phase === 'over' || phase === 'sinking' || phase === 'refit') {
     arrow.hidden = true;
   } else {
     const proj = view.projectPoint(e.x, e.y + 8, e.z);
@@ -315,53 +629,142 @@ function updateHud(): void {
       arrow.style.transform = `translate(-50%, -50%) rotate(${deg.toFixed(1)}deg)`;
     }
   }
+
+  updateRunHud();
 }
 
 function togglePause(): void {
   if (phase !== 'racing' && phase !== 'countdown' && phase !== 'sinking') return;
   paused = !paused;
   el('pause').hidden = !paused;
-  if (paused) keys.clear();
+  if (paused) {
+    keys.clear();
+    cancelHold();
+    fireQueued = false;
+    fireQueuedDouble = false;
+    el('resumeBtn').focus();
+  } else {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  }
+}
+
+function startHold(source: 'key' | 'pointer', pointerId?: number): void {
+  if (phase !== 'racing' || paused || holdSource !== null) return;
+  holdSource = source;
+  holdPointerId = source === 'pointer' ? (pointerId ?? null) : null;
+  fireHeld = true;
+  fireHoldStart = performance.now();
+  fireChargeReadySent = false;
+}
+
+function releaseFire(durationMs: number, source: 'key' | 'pointer', pointerId?: number): void {
+  if (!fireHeld) return;
+  if (holdSource !== source) return;
+  if (source === 'pointer' && holdPointerId !== (pointerId ?? null)) return;
+  holdSource = null;
+  holdPointerId = null;
+  fireHeld = false;
+  fireChargeReadySent = false;
+  if (phase === 'racing' && !paused) {
+    fireQueued = true;
+    fireQueuedDouble = durationMs >= DOUBLE_HOLD_TIME * 1000;
+  }
 }
 
 function bindInput(): void {
   const isControl = (code: string) =>
     ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(code);
   window.addEventListener('keydown', (e) => {
-    if (isControl(e.code)) e.preventDefault();
+    const interactive = !!(e.target as Element | null)?.closest?.(
+      'button, a, input, select, textarea, [contenteditable="true"]',
+    );
+    if (isControl(e.code) && !interactive) e.preventDefault();
     audio.start();
-    keys.add(e.code);
+    if (!interactive) keys.add(e.code);
     if (e.repeat) return;
     if (e.code === 'KeyR') {
-      restart();
+      cancelHold();
+      if (isRun) {
+        // Sinking is already decided and refit is mid-run: don't reroll/erase the run.
+        if (phase === 'countdown' || phase === 'racing') {
+          startStage(phase === 'countdown');
+        } else if (phase === 'over') {
+          restart();
+        }
+      } else {
+        restart();
+      }
     } else if (e.code === 'Escape') {
       togglePause();
+    } else if (interactive) {
+      return;
     } else if (e.code === 'Space') {
-      if (phase === 'racing' && !paused) fireQueued = true;
+      startHold('key');
     } else if (e.code === 'Enter') {
       if (phase === 'over') restart();
     }
   });
-  window.addEventListener('keyup', (e) => keys.delete(e.code));
-  window.addEventListener('blur', () => keys.clear());
+  window.addEventListener('keyup', (e) => {
+    keys.delete(e.code);
+    if (e.code === 'Space') releaseFire(performance.now() - fireHoldStart, 'key');
+  });
+  window.addEventListener('blur', () => {
+    keys.clear();
+    cancelHold();
+    fireQueued = false;
+    fireQueuedDouble = false;
+  });
 
   window.addEventListener('pointerdown', (e) => {
     audio.start();
-    if (phase !== 'racing' || paused) return;
+    if (phase !== 'racing' || paused || e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target && target.closest('button, a, .overlay')) return;
-    fireQueued = true;
+    startHold('pointer', e.pointerId);
+    try {
+      (e.target as Element | null)?.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Capture is best-effort; blur/pointercancel still cancel the hold.
+    }
     e.preventDefault();
   });
+  window.addEventListener('pointerup', (e) => {
+    releaseFire(performance.now() - fireHoldStart, 'pointer', e.pointerId);
+  });
+  window.addEventListener('pointercancel', (e) => {
+    if (holdSource === 'pointer' && holdPointerId === e.pointerId) cancelHold();
+  });
+  window.addEventListener('lostpointercapture', (e) => {
+    if (holdSource === 'pointer' && holdPointerId === e.pointerId) cancelHold();
+  });
 
-  document.getElementById('duel-again')!.addEventListener('click', () => {
+  el('duelAgain').addEventListener('click', () => {
     audio.start();
     restart();
   });
-  document.getElementById('resume-btn')!.addEventListener('click', () => {
+  el('resumeBtn').addEventListener('click', () => {
     audio.start();
     togglePause();
   });
+
+  const refitChoices: [keyof typeof ids, RefitId | 'repair'][] = [
+    ['refitRepair', 'repair'],
+    ['refitQuick', 'quick_powder'],
+    ['refitPlated', 'plated_hull'],
+    ['refitHelm', 'sharp_helm'],
+  ];
+  for (const [key, choice] of refitChoices) {
+    el(key).addEventListener('click', () => {
+      if (phase !== 'refit') return;
+      audio.start();
+      audio.uiConfirm();
+      if (choice === 'repair') runHull = applyRepair(runHull);
+      else runMods = applyRefit(runMods, choice);
+      el('runRefit').hidden = true;
+      runStage++;
+      startStage(false);
+    });
+  }
 }
 
 function init(): void {
@@ -371,6 +774,12 @@ function init(): void {
   if (params.get('debug') === '1') {
     (window as unknown as { __galetideDebug?: unknown }).__galetideDebug = {
       snapshot: () => ({
+        mode: isRun ? 'run' : 'duel',
+        runStage,
+        runHull,
+        runMods: { ...runMods },
+        runBest,
+        runStreak,
         phase,
         paused,
         countdown,
@@ -380,7 +789,14 @@ function init(): void {
         enemy: { ...duel.enemy },
         salvos,
         hits,
+        rakes,
+        shotsByType: { ...shotsByType },
+        enemyFuse: duel.enemyFuse,
         shells: duel.shells.length,
+        fireHeld,
+        hitStop,
+        stageStarts,
+        sessionTime,
       }),
       perf: () => ({
         calls: view.renderer.info.render.calls,
@@ -405,8 +821,20 @@ function init(): void {
   const frame = (now: number): void => {
     const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
     last = now;
+    sessionTime += dt;
 
+    let hitStopping = false;
     if (!paused) {
+      hitStopping = (phase === 'racing' || phase === 'sinking') && hitStop > 0;
+      if (hitStop > 0) hitStop = Math.max(0, hitStop - dt);
+      if (!hitStopping && hitStop <= 0 && hitStopCooldown > 0) {
+        hitStopCooldown = Math.max(0, hitStopCooldown - dt);
+      }
+      if (phase === 'sinking' && sinkAudioPending && hitStop <= 0) {
+        audio.sinking(2.2);
+        sinkAudioPending = false;
+      }
+
       if (phase === 'countdown') {
         countdown -= dt;
         if (countdown <= 0) {
@@ -420,12 +848,12 @@ function init(): void {
       }
 
       const stepping = phase === 'countdown' || phase === 'racing' || phase === 'sinking';
-      if (stepping) {
+      if (stepping && !hitStopping) {
         acc += dt;
         let steps = 0;
         while (acc >= DUEL_FIXED_DT && steps < 5) {
           if (phase === 'countdown') {
-            handleEvents(stepDuel(duel, { throttle: 0, rudder: 0, fire: false }, DUEL_FIXED_DT));
+            handleEvents(stepDuel(duel, { throttle: 0, rudder: 0, fire: false, frozen: true }, DUEL_FIXED_DT));
           } else if (phase === 'racing') {
             if (keys.has('KeyW') || keys.has('ArrowUp')) {
               throttleTarget = Math.min(1, throttleTarget + 1.4 * DUEL_FIXED_DT);
@@ -437,13 +865,16 @@ function init(): void {
             if (keys.has('KeyA') || keys.has('ArrowLeft')) rudder += 1;
             if (keys.has('KeyD') || keys.has('ArrowRight')) rudder -= 1;
             const fire = fireQueued;
+            const doubleShot = fireQueuedDouble;
             fireQueued = false;
-            handleEvents(stepDuel(duel, { throttle: throttleTarget, rudder, fire }, DUEL_FIXED_DT));
+            fireQueuedDouble = false;
+            handleEvents(stepDuel(duel, { throttle: throttleTarget, rudder, fire, doubleShot }, DUEL_FIXED_DT));
             if (duel.outcome) {
               phase = 'sinking';
               sinkTimer = 2.2;
               acc = 0;
-              audio.sinking(2.2);
+              if (hitStop > 0) sinkAudioPending = true;
+              else audio.sinking(2.2);
               showToast(duel.outcome === 'win' ? 'ENEMY SUNK' : 'SUNK', duel.outcome === 'win' ? 'perfect' : 'behind');
               break;
             }
@@ -459,18 +890,24 @@ function init(): void {
           }
           acc -= DUEL_FIXED_DT;
           steps++;
+          if (phase === 'racing' && hitStop > 0) {
+            acc = 0;
+            break;
+          }
         }
         if (steps >= 5) acc = 0;
       }
 
       // Lightning.
       flash = Math.max(0, flash - dt * 3.0);
-      if (phase !== 'over') {
+      if (!hitStopping && phase !== 'over' && phase !== 'refit') {
         lightningTimer -= dt;
         if (lightningTimer <= 0) {
           flash = 1;
           view.triggerLightning();
-          lightningTimer = 3.4 + Math.random() * 4.5;
+          lightningTimer = lowHullTempestActive(duel)
+            ? 2.0 + Math.random() * 2.5
+            : 3.4 + Math.random() * 4.5;
           audio.thunder(0.25 + Math.random() * 0.25);
         }
       }
@@ -480,7 +917,7 @@ function init(): void {
     const stormTarget =
       phase === 'countdown'
         ? 0.2 + 0.65 * (1 - Math.max(0, countdown) / Math.max(0.1, countdownTotal))
-        : phase === 'over'
+        : phase === 'over' || phase === 'refit'
           ? 0.68
           : STORM;
     stormCur += (stormTarget - stormCur) * Math.min(1, 1.6 * dt);
@@ -489,12 +926,17 @@ function init(): void {
       toastTimer -= dt;
       if (toastTimer <= 0) el('toast').classList.remove('show');
     }
+    if (barkTimer > 0 && !paused) {
+      barkTimer = Math.max(0, barkTimer - dt);
+      if (barkTimer <= 0) el('captainBark').hidden = true;
+    }
 
-    view.updateDuel(paused ? 0 : dt, duel, duel.t, stormCur, duel.ampScale, flash);
+    const showTempest = lowHullTempestActive(duel) && phase !== 'over' && phase !== 'refit';
+    view.updateDuel(paused || hitStopping ? 0 : dt, duel, duel.t, stormCur, duel.ampScale, flash, showTempest);
     updateHud();
 
     if (audio.ready) {
-      const adt = paused ? 0 : dt;
+      const adt = paused || hitStopping ? 0 : dt;
       audio.update(stormCur, duel.player.speed, false, false, false, adt, false);
       if (phase === 'racing' || phase === 'sinking') audio.hullStress(duel.player.hull, adt);
     }

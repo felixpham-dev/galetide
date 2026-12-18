@@ -14,7 +14,7 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a1219'/%3E%3Cpath d='M3 20c4-5 8-5 12 0s8 5 14 0v4c-6 5-10 5-14 0s-8-5-12 0z' fill='%236fe3f2'/%3E%3C/svg%3E"
     />
   </head>
-  <body>
+  <body data-mode="duel">
     <canvas id="scene"></canvas>
     <svg aria-hidden="true" class="svg-sprite">
       <symbol id="i-ship" viewBox="0 0 24 24">
@@ -38,6 +38,11 @@
     </svg>
     <div id="hud-vignette"></div>
     <div id="hit-vignette"></div>
+
+    <div id="run-hud" class="run-hud" hidden><span id="run-stage" class="run-stage"></span><span id="run-best" class="run-best"></span></div>
+    <div id="captain-bark" class="captain-bark" role="status" aria-live="polite" hidden></div>
+    <div id="fuse-warning" class="fuse-warning" role="status" aria-live="off" hidden>FUSE LIT — CLEAR 35m</div>
+    <div id="tempest-banner" class="tempest-banner" role="status" hidden>LOW-HULL TEMPEST</div>
 
     <div id="duel-hud" hidden>
       <div class="duel-hulls">
@@ -84,6 +89,8 @@
         </div>
       </div>
 
+      <div id="fire-charge" class="fire-charge" hidden aria-hidden="true"><div id="fire-charge-fill" class="fire-charge-fill"></div><span id="fire-charge-label" class="fire-charge-label">HOLD FOR DOUBLE</span></div>
+
       <div id="enemy-arrow" hidden><svg class="icon" aria-hidden="true"><use href="#i-chevron" /></svg></div>
       <div id="enemy-marker" hidden>
         <span class="marker-ring"></span>
@@ -91,7 +98,7 @@
       </div>
       <div id="duel-toast" class="toast" role="status" aria-live="polite"></div>
       <div class="duel-controls">
-        W/S throttle · A/D steer · SPACE / click fire · R restart · ESC pause
+        W/S throttle · A/D steer · TAP SPACE/click = broadside · HOLD = double-shot · R restart · ESC pause
       </div>
     </div>
 
@@ -107,11 +114,27 @@
       </div>
     </div>
 
+    <div id="run-refit" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="refit-title">
+      <div class="panel refit-panel">
+        <p class="sub">INTERMISSION</p>
+        <h2 id="refit-title">REFIT &amp; REPAIR</h2>
+        <p id="refit-hull" class="refit-hull">HULL 100 / 100</p>
+        <div class="refit-options">
+          <button id="refit-repair" class="refit-btn" type="button"><strong>+25 HULL</strong><span>Patch the planking</span></button>
+          <button id="refit-quick" class="refit-btn" type="button"><strong>QUICK POWDER</strong><span>Reload −15%</span></button>
+          <button id="refit-plated" class="refit-btn" type="button"><strong>PLATED HULL</strong><span>First hit −50%</span></button>
+          <button id="refit-helm" class="refit-btn" type="button"><strong>SHARP HELM</strong><span>Turn +25%</span></button>
+        </div>
+      </div>
+    </div>
+
     <div id="duel-result" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="duel-result-title">
       <div class="panel">
         <svg class="panel-icon" aria-hidden="true"><use href="#i-ship" /></svg>
+        <p id="res-stamp" class="res-stamp" hidden>WANTED</p>
         <p class="sub" id="duel-result-sub">VICTORY</p>
         <h2 id="duel-result-title">ENEMY SHIP SUNK</h2>
+        <p id="res-captain" class="res-captain" hidden></p>
         <div class="stats">
           <div><span class="label">DUEL TIME</span><span id="res-time" class="value">—</span></div>
           <div><span class="label">HULL LEFT</span><span id="res-hull" class="value">—</span></div>

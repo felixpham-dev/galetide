@@ -16,15 +16,45 @@ import {
   solveBallistic,
   pickFireSide,
   bearingTo,
+  distanceBetween,
+  lowHullTempestActive,
+  lowHullThreshold,
+  ENEMY_PRESETS,
   DUEL_FIXED_DT,
   ARENA_RADIUS,
   BROADSIDE_RELOAD,
+  BROADSIDE_MIN_RANGE,
+  BROADSIDE_MAX_RANGE,
   SHELL_SPEED,
   SHIP_SPEED_MAX,
   SINK_TIME,
+  BALL_DAMAGE,
+  DOUBLE_GUNS,
+  DOUBLE_DAMAGE,
+  DOUBLE_RELOAD,
+  LOW_HULL_TEMPEST,
+  LOW_HULL_RELOAD_MULT,
+  CINDER_FUSE_TIME,
+  CINDER_FUSE_DIST,
+  CINDER_BLAST_RADIUS,
+  CINDER_BLAST_DAMAGE,
   wrapAngle,
   type DuelState,
+  type PlayerMods,
 } from '../src/sim/duel.ts';
+import {
+  RUN_STAGES,
+  REFITS,
+  REPAIR_AMOUNT,
+  RUN_LENGTH,
+  RUN_BEST_KEY,
+  RUN_STREAK_KEY,
+  applyRefit,
+  applyRepair,
+  stageDuelOptions,
+  stageSeed,
+  type RefitId,
+} from '../src/sim/ladder.ts';
 import { makeCourse, gateTest, gateCrossing, stormTargetFor, GATE_COUNT } from '../src/sim/course.ts';
 import { createBoat, stepBoat, FIXED_DT, type BoatState } from '../src/sim/boat.ts';
 import {
@@ -568,6 +598,24 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(init.player.reloadPort === 0 && init.enemy.reloadPort === 0, 'duel starts loaded');
   approx(bearingTo(init.player, init.enemy.x, init.enemy.z), 0, 1e-6, 'duel starts bow-on');
 
+  // READY countdown freeze: ships bob in place; AI/reload/positions do not advance.
+  {
+    const d = makeDuel(dw, 9);
+    const ex = d.enemy.x;
+    const ez = d.enemy.z;
+    const eyaw = d.enemy.yaw;
+    const espeed = d.enemy.speed;
+    const aiTick = d.ai.tick;
+    const aiState = d.ai.state;
+    for (let i = 0; i < 90; i++) stepDuel(d, { throttle: 0, rudder: 0, fire: false, frozen: true }, dt);
+    approx(d.enemy.x, ex, 1e-12, 'frozen countdown keeps enemy x');
+    approx(d.enemy.z, ez, 1e-12, 'frozen countdown keeps enemy z');
+    approx(d.enemy.yaw, eyaw, 1e-12, 'frozen countdown keeps enemy yaw');
+    ok(d.enemy.speed === espeed, 'frozen countdown keeps enemy speed');
+    ok(d.ai.tick === aiTick && d.ai.state === aiState, 'frozen countdown keeps AI idle');
+    ok(d.t > 1.4 && Number.isFinite(d.enemy.y) && Number.isFinite(d.player.y), 'frozen countdown advances time/buoyancy only');
+  }
+
   // Broadside arc + range gating (port = +x at yaw 0).
   {
     const d = makeDuel(dw, 2);
@@ -819,6 +867,763 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     approx(a.enemy.hull, b.enemy.hull, 1e-9, 'duel deterministic hull');
     ok(a.shells.length === b.shells.length, 'duel deterministic shells count');
     approx(a.player.hull, b.player.hull, 1e-9, 'duel deterministic player hull');
+  }
+}
+
+// --- duel combat features, enemy archetypes, ladder ---
+{
+  const dw = makeDuelWaveSet(20261215);
+  const dt = DUEL_FIXED_DT;
+  const place = (d: DuelState, px: number, pz: number, pyaw: number, ex: number, ez: number, eyaw: number) => {
+    d.player.x = px;
+    d.player.z = pz;
+    d.player.yaw = pyaw;
+    d.player.speed = 0;
+    d.player.throttle = 0;
+    d.player.reloadPort = 0;
+    d.player.reloadStar = 0;
+    d.enemy.x = ex;
+    d.enemy.z = ez;
+    d.enemy.yaw = eyaw;
+    d.enemy.speed = 0;
+    d.enemy.throttle = 0;
+    d.enemy.reloadPort = 0;
+    d.enemy.reloadStar = 0;
+  };
+  const silenceAi = (d: DuelState) => {
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+  };
+  const idle = { throttle: 0, rudder: 0, fire: false };
+
+  // A. Double-shot: 8 shells, 5 damage, 7.5s reload; normal is 4/6/5 and flag false.
+  {
+    const d = makeDuel(dw, 101);
+    place(d, 0, 0, 0, 80, 0, 0);
+    silenceAi(d);
+    const ev = stepDuel(d, { throttle: 0, rudder: 0, fire: true, doubleShot: true }, dt);
+    ok(ev.fired.length === 1 && ev.fired[0].owner === 'player' && ev.fired[0].double === true, 'double shot flagged');
+    ok(d.shells.length === DOUBLE_GUNS, 'double shot spawns 8 shells');
+    ok(d.shells.every((s) => s.damage === DOUBLE_DAMAGE), 'double shot shells deal 5');
+    approx(d.player.reloadPort, DOUBLE_RELOAD, 1e-9, 'double shot reload starts at 7.5s');
+    for (let i = 0; i < 444; i++) stepDuel(d, idle, dt);
+    ok(d.player.reloadPort > 0, 'double shot reload not finished at 7.4s');
+    for (let i = 0; i < 10; i++) stepDuel(d, idle, dt);
+    ok(d.player.reloadPort === 0, 'double shot reload finished after 7.5s');
+
+    const explicit = makeDuel(dw, 102);
+    place(explicit, 0, 0, 0, 80, 0, 0);
+    silenceAi(explicit);
+    const evExplicit = stepDuel(explicit, { throttle: 0, rudder: 0, fire: true, doubleShot: false }, dt);
+    ok(evExplicit.fired[0]?.double === false, 'explicit doubleShot false is normal');
+    ok(explicit.shells.length === 4 && explicit.shells.every((s) => s.damage === BALL_DAMAGE), 'normal shot 4 shells of 6');
+    approx(explicit.player.reloadPort, BROADSIDE_RELOAD, 1e-9, 'normal shot reload 5s');
+
+    const omitted = makeDuel(dw, 103);
+    place(omitted, 0, 0, 0, 80, 0, 0);
+    silenceAi(omitted);
+    const evOmitted = stepDuel(omitted, { throttle: 0, rudder: 0, fire: true }, dt);
+    ok(evOmitted.fired[0]?.double === false, 'omitted doubleShot is normal');
+    ok(omitted.shells.length === 4 && omitted.shells.every((s) => s.damage === BALL_DAMAGE), 'omitted doubleShot 4 shells of 6');
+  }
+
+  // B. Rake shot: bow/stern axial hits deal 9 (6*1.5); perpendicular/broadside hits deal 6.
+  {
+    const d = makeDuel(dw, 201);
+    place(d, 0, -80, -Math.PI / 2, 0, 0, Math.PI);
+    silenceAi(d);
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 1, 'rake geometry port bears');
+    const hits: { damage: number; rake: boolean }[] = [];
+    let salvos = 0;
+    for (let s = 0; s < 40 && !d.enemy.dead; s++) {
+      d.player.reloadPort = 0;
+      d.player.reloadStar = 0;
+      const ev0 = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+      if (ev0.fired.length > 0) salvos++;
+      for (const h of ev0.hits) if (h.target === 'enemy') hits.push({ damage: h.damage, rake: h.rake });
+      for (let k = 0; k < 120 && !d.enemy.dead; k++) {
+        const ev = stepDuel(d, idle, dt);
+        for (const h of ev.hits) if (h.target === 'enemy') hits.push({ damage: h.damage, rake: h.rake });
+      }
+    }
+    ok(salvos > 0 && hits.length > 0, `rake geometry landed hits (${hits.length})`);
+    ok(hits.every((h) => typeof h.rake === 'boolean'), 'every hit reports boolean rake');
+    ok(hits.some((h) => h.rake && h.damage === 9), 'raking hit deals 9 damage');
+    ok(hits.every((h) => (h.rake ? h.damage === 9 : h.damage === 6)), 'rake 9 / non-rake 6 damage');
+  }
+  {
+    const d = makeDuel(dw, 202);
+    place(d, 0, 0, 0, 80, 0, 0);
+    silenceAi(d);
+    const hits: { damage: number; rake: boolean }[] = [];
+    for (let s = 0; s < 12 && !d.enemy.dead; s++) {
+      d.player.reloadPort = 0;
+      d.player.reloadStar = 0;
+      const ev0 = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+      for (const h of ev0.hits) if (h.target === 'enemy') hits.push({ damage: h.damage, rake: h.rake });
+      for (let k = 0; k < 120 && !d.enemy.dead; k++) {
+        const ev = stepDuel(d, idle, dt);
+        for (const h of ev.hits) if (h.target === 'enemy') hits.push({ damage: h.damage, rake: h.rake });
+      }
+    }
+    ok(hits.length > 0, 'broadside geometry landed hits');
+    ok(hits.every((h) => h.rake === false && h.damage === 6), 'perpendicular broadside hits are non-rake 6');
+  }
+  {
+    const d = makeDuel(dw, 203);
+    place(d, 0, -80, -Math.PI / 2, 0, 0, Math.PI);
+    silenceAi(d);
+    const hits: { damage: number; rake: boolean }[] = [];
+    let doubleFlag = false;
+    for (let s = 0; s < 40 && !d.enemy.dead; s++) {
+      d.player.reloadPort = 0;
+      d.player.reloadStar = 0;
+      const ev0 = stepDuel(d, { throttle: 0, rudder: 0, fire: true, doubleShot: true }, dt);
+      if (ev0.fired[0]?.double === true) doubleFlag = true;
+      for (const h of ev0.hits) if (h.target === 'enemy') hits.push({ damage: h.damage, rake: h.rake });
+      for (let k = 0; k < 120 && !d.enemy.dead; k++) {
+        const ev = stepDuel(d, idle, dt);
+        for (const h of ev.hits) if (h.target === 'enemy') hits.push({ damage: h.damage, rake: h.rake });
+      }
+    }
+    ok(doubleFlag, 'double-shot rake salvos flagged');
+    ok(hits.length > 0, 'double-shot rake landed hits');
+    ok(hits.some((h) => h.rake && h.damage === Math.round(DOUBLE_DAMAGE * 1.5)), 'double-shot rake deals 8 (5*1.5)');
+    ok(hits.every((h) => (h.rake ? h.damage === Math.round(DOUBLE_DAMAGE * 1.5) : h.damage === DOUBLE_DAMAGE)), 'double rake 8 / non-rake 5');
+  }
+  {
+    const d = makeDuel(dw, 204);
+    place(d, 0, 0, 0, 80, 0, 0);
+    silenceAi(d);
+    const hits: { damage: number; rake: boolean }[] = [];
+    for (let s = 0; s < 20 && !d.enemy.dead; s++) {
+      d.player.reloadPort = 0;
+      d.player.reloadStar = 0;
+      const ev0 = stepDuel(d, { throttle: 0, rudder: 0, fire: true, doubleShot: true }, dt);
+      for (const h of ev0.hits) if (h.target === 'enemy') hits.push({ damage: h.damage, rake: h.rake });
+      for (let k = 0; k < 120 && !d.enemy.dead; k++) {
+        const ev = stepDuel(d, idle, dt);
+        for (const h of ev.hits) if (h.target === 'enemy') hits.push({ damage: h.damage, rake: h.rake });
+      }
+    }
+    ok(hits.length > 0, 'double broadside landed hits');
+    ok(hits.every((h) => h.rake === false && h.damage === DOUBLE_DAMAGE), 'double broadside non-rake 5');
+  }
+
+  // C. Player refit mods: reloadMul, turnMul, firstHitHalf.
+  {
+    const rp = makeDuel(dw, 301, { playerMods: { reloadMul: 0.85 } });
+    place(rp, 0, 0, 0, 80, 0, 0);
+    silenceAi(rp);
+    stepDuel(rp, { throttle: 0, rudder: 0, fire: true }, dt);
+    approx(rp.player.reloadPort, BROADSIDE_RELOAD * 0.85, 1e-9, 'quick powder normal reload 4.25');
+
+    const rd = makeDuel(dw, 302, { playerMods: { reloadMul: 0.85 } });
+    place(rd, 0, 0, 0, 80, 0, 0);
+    silenceAi(rd);
+    stepDuel(rd, { throttle: 0, rudder: 0, fire: true, doubleShot: true }, dt);
+    approx(rd.player.reloadPort, DOUBLE_RELOAD * 0.85, 1e-9, 'quick powder double reload 6.375');
+  }
+  {
+    const turnRun = (mods?: Partial<PlayerMods>) => {
+      const d = makeDuel(dw, 305, mods ? { playerMods: mods } : {});
+      place(d, 0, 0, 0, 80, 0, 0);
+      d.ai.tick = 1e9;
+      const y0 = d.player.yaw;
+      for (let i = 0; i < 180; i++) stepDuel(d, { throttle: 1, rudder: 1, fire: false }, dt);
+      return wrapAngle(d.player.yaw - y0);
+    };
+    const baseTurn = turnRun();
+    const modTurn = turnRun({ turnMul: 1.25 });
+    ok(Math.abs(baseTurn) > 0.1, 'base turn made progress');
+    approx(modTurn / baseTurn, 1.25, 1e-6, 'sharp helm turn ratio 1.25');
+  }
+  {
+    const blastAt = (firstHitHalf: boolean) => {
+      const d = makeDuel(dw, 306, { enemyKind: 'cinder', playerMods: { firstHitHalf } });
+      place(d, 0, 0, 0, 0, 25, Math.PI);
+      for (let i = 0; i < 60 * 11; i++) {
+        const ev = stepDuel(d, idle, dt);
+        if (ev.explosions.length > 0) return { d, explosion: ev.explosions[0] };
+      }
+      return null;
+    };
+    const half = blastAt(true);
+    ok(half !== null, 'firstHitHalf cinder blast occurred');
+    if (half) {
+      ok(half.explosion.damage === 18, 'firstHitHalf rounds blast 35 to 18');
+      ok(half.d.player.hull === 82, 'firstHitHalf player hull 100->82');
+    }
+    const full = blastAt(false);
+    ok(full !== null, 'full cinder blast occurred');
+    if (full) {
+      ok(full.explosion.damage === 35, 'without firstHitHalf blast deals 35');
+      ok(full.d.player.hull === 65, 'full blast player hull 100->65');
+    }
+  }
+  {
+    const d = makeDuel(dw, 307, { playerMods: { firstHitHalf: true } });
+    place(d, 0, 0, 0, 60, 0, 0);
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 0;
+    d.ai.react = 0;
+    const playerHits: number[] = [];
+    for (let i = 0; i < 60 * 20 && playerHits.length < 2; i++) {
+      const ev = stepDuel(d, idle, dt);
+      for (const h of ev.hits) if (h.target === 'player') playerHits.push(h.damage);
+    }
+    ok(playerHits.length >= 2, `enemy landed two hits on player (${playerHits.length})`);
+    ok(playerHits[0] === 3, 'firstHitHalf first shell deals 3');
+    ok(playerHits.slice(1).every((dmg) => dmg === 6), 'firstHitHalf only applies once');
+    ok(d.firstHitUsed, 'firstHitHalf guard consumed');
+  }
+
+  // D. Low-hull Tempest + enemy reload only.
+  {
+    const d = makeDuel(dw, 401);
+    d.player.hull = 31;
+    d.enemy.hull = 100;
+    ok(!lowHullTempestActive(d), 'low hull inactive at 31');
+    d.player.hull = LOW_HULL_TEMPEST;
+    ok(lowHullTempestActive(d), 'low hull active for player at 30');
+    d.player.hull = 31;
+    d.enemy.hull = LOW_HULL_TEMPEST;
+    ok(lowHullTempestActive(d), 'low hull active for enemy at 30');
+    d.enemy.hull = 31;
+    ok(!lowHullTempestActive(d), 'low hull inactive for enemy at 31');
+    d.player.hull = LOW_HULL_TEMPEST;
+    d.player.dead = true;
+    ok(!lowHullTempestActive(d), 'low hull inactive when player dead');
+    d.player.dead = false;
+    d.player.hull = 31;
+    d.enemy.hull = LOW_HULL_TEMPEST;
+    d.enemy.dead = true;
+    ok(!lowHullTempestActive(d), 'low hull inactive when enemy dead');
+  }
+  {
+    const c = makeDuel(dw, 404, { enemyKind: 'cinder' });
+    const th = lowHullThreshold(c.enemy);
+    approx(th, 8.4, 1e-9, 'cinder low-hull threshold is 30% of 28 hull');
+    ok(!lowHullTempestActive(c), 'cinder at full 28 hull is not low-hull');
+    c.enemy.hull = th + 0.01;
+    ok(!lowHullTempestActive(c), 'cinder above threshold is not low-hull');
+    c.enemy.hull = th - 0.01;
+    ok(lowHullTempestActive(c), 'cinder at/below threshold is low-hull');
+    c.enemy.hull = 28;
+    ok(!lowHullTempestActive(c), 'cinder restored to full is not low-hull');
+  }
+  {
+    const enemyReload = (kind: 'duel' | 'barnacle', enemyHull: number, playerHull = 100) => {
+      const d = makeDuel(dw, 402, { enemyKind: kind, enemyHull, playerHull });
+      place(d, 0, 0, 0, 60, 0, 0);
+      d.ai.tick = 1e9;
+      d.enemy.reloadPort = 999;
+      d.enemy.reloadStar = 0;
+      d.ai.react = 0;
+      let fired = false;
+      for (let i = 0; i < 60 * 3 && !fired; i++) {
+        const ev = stepDuel(d, idle, dt);
+        if (ev.fired.some((f) => f.owner === 'enemy')) fired = true;
+      }
+      ok(fired, `enemy ${kind} fires at hull ${enemyHull}`);
+      return d.enemy.reloadStar;
+    };
+    approx(enemyReload('duel', 30), BROADSIDE_RELOAD * LOW_HULL_RELOAD_MULT, 1e-9, 'low hull enemy reload 3.8');
+    approx(enemyReload('duel', 31), BROADSIDE_RELOAD, 1e-9, 'enemy hull 31 reload 5');
+    approx(enemyReload('barnacle', 30), ENEMY_PRESETS.barnacle.reload * LOW_HULL_RELOAD_MULT, 1e-9, 'low hull barnacle reload 6.08');
+    approx(enemyReload('barnacle', 31), ENEMY_PRESETS.barnacle.reload, 1e-9, 'barnacle hull 31 reload 8');
+    approx(enemyReload('duel', 100, 30), BROADSIDE_RELOAD, 1e-9, 'player low hull does not speed enemy reload');
+
+    const pd = makeDuel(dw, 403, { playerHull: 30 });
+    place(pd, 0, 0, 0, 80, 0, 0);
+    silenceAi(pd);
+    stepDuel(pd, { throttle: 0, rudder: 0, fire: true }, dt);
+    approx(pd.player.reloadPort, BROADSIDE_RELOAD, 1e-9, 'low hull player keeps normal reload');
+  }
+
+  // E. Cinder fuse and blast.
+  {
+    const base = makeDuel(dw, 501, { enemyKind: 'cinder' });
+    ok(base.enemy.hullMax === 28 && base.enemy.hull === 28, 'cinder hull 28');
+    ok(base.preset.kind === 'cinder', 'cinder preset kind');
+  }
+  {
+    const d = makeDuel(dw, 502, { enemyKind: 'cinder' });
+    place(d, 0, 0, 0, 0, 25, Math.PI);
+    let fuseFirst = -1;
+    let fuseStep = -1;
+    let explosionStep = -1;
+    let explosion: ReturnType<typeof stepDuel>['explosions'][number] | null = null;
+    let enemyFired = false;
+    for (let i = 0; i < 60 * 11; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) enemyFired = true;
+      if (fuseFirst < 0 && d.enemyFuse >= 0) {
+        fuseFirst = d.enemyFuse;
+        fuseStep = i;
+      }
+      if (ev.explosions.length > 0) {
+        explosion = ev.explosions[0];
+        explosionStep = i;
+        break;
+      }
+    }
+    ok(fuseFirst > 0 && Math.abs(fuseFirst - CINDER_FUSE_TIME) <= dt + 1e-9, `cinder fuse starts at ${CINDER_FUSE_TIME}s (${fuseFirst.toFixed(3)})`);
+    ok(explosion !== null, 'cinder blast fired');
+    if (explosion) {
+      const fuseTime = (explosionStep - fuseStep + 1) * dt;
+      ok(Math.abs(fuseTime - CINDER_FUSE_TIME) <= 2 * dt + 1e-9, `cinder fuse lasts ${CINDER_FUSE_TIME}s (${fuseTime.toFixed(3)})`);
+      ok(explosion.owner === 'enemy' && explosion.radius === CINDER_BLAST_RADIUS, 'cinder blast owner/radius');
+      ok(explosion.hit === true && explosion.damage === CINDER_BLAST_DAMAGE, 'cinder close blast hits for 35');
+      ok(d.player.hull === 65, 'cinder blast hull 100->65');
+      ok(d.enemy.dead && d.outcome === 'win', 'cinder dies to own blast, player wins');
+    }
+    ok(!enemyFired, 'cinder never fires guns');
+  }
+  {
+    const d = makeDuel(dw, 503, { enemyKind: 'cinder', playerMods: { firstHitHalf: true } });
+    place(d, 0, 0, 0, 0, 25, Math.PI);
+    let explosion: ReturnType<typeof stepDuel>['explosions'][number] | null = null;
+    let fused = false;
+    for (let i = 0; i < 60 * 11; i++) {
+      if (fused) {
+        d.player.x = d.enemy.x;
+        d.player.z = d.enemy.z - 40;
+      }
+      const ev = stepDuel(d, idle, dt);
+      if (d.enemyFuse >= 0) fused = true;
+      if (ev.explosions.length > 0) {
+        explosion = ev.explosions[0];
+        break;
+      }
+    }
+    ok(fused && explosion !== null, 'cinder far blast occurred');
+    if (explosion) {
+      ok(explosion.hit === false && explosion.damage === 0, 'cinder far blast misses');
+      ok(d.player.hull === 100, 'far blast leaves player untouched');
+      ok(d.enemy.dead && d.outcome === 'win', 'far blast still kills cinder');
+      ok(!d.firstHitUsed, 'missed blast does not consume firstHitHalf');
+    }
+  }
+  {
+    const d = makeDuel(dw, 504, { enemyKind: 'cinder', playerHull: 20 });
+    place(d, 0, 0, 0, 0, 25, Math.PI);
+    let explosion: ReturnType<typeof stepDuel>['explosions'][number] | null = null;
+    for (let i = 0; i < 60 * 11; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.explosions.length > 0) {
+        explosion = ev.explosions[0];
+        break;
+      }
+    }
+    ok(explosion !== null && explosion.hit === true, 'cinder lethal blast hit');
+    ok(d.player.dead && d.player.hull === 0, 'cinder blast kills 20-hull player');
+    ok(d.enemy.dead && d.outcome === 'lose', 'mutual destruction is a loss');
+  }
+
+  // Cinder sunk by gunfire while fuse is lit: no blast, fuse state cleared.
+  {
+    const d = makeDuel(dw, 1, { enemyKind: 'cinder', enemyHull: 1 });
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.ai.tick = 1e9;
+    d.enemyFuse = CINDER_FUSE_TIME;
+    let explosions = 0;
+    let ev = stepDuel(d, { throttle: 0, rudder: 0, fire: true }, dt);
+    explosions += ev.explosions.length;
+    for (let i = 0; i < 120 && d.enemy.hull > 0; i++) {
+      ev = stepDuel(d, idle, dt);
+      explosions += ev.explosions.length;
+    }
+    ok(ev.hits.some((h) => h.target === 'enemy'), 'cinder sunk by gunfire while fuse lit');
+    ok(d.enemy.dead && d.outcome === 'win', 'cinder gunfire win before blast');
+    ok(d.enemyFuse === -1, 'enemyFuse cleared when cinder sunk');
+    ok(explosions === 0, 'no blast after cinder sunk');
+  }
+
+  // F. Enemy archetypes and AI.
+  {
+    ok(ENEMY_PRESETS.cinder.speed === 11 && ENEMY_PRESETS.cinder.hull === 28, 'cinder preset values');
+    ok(
+      ENEMY_PRESETS.longtom.reload === 6 &&
+        ENEMY_PRESETS.longtom.minRange === 100 &&
+        ENEMY_PRESETS.longtom.maxRange === 170 &&
+        ENEMY_PRESETS.longtom.react === 0.3,
+      'longtom preset values',
+    );
+    ok(
+      ENEMY_PRESETS.barnacle.hull === 160 &&
+        ENEMY_PRESETS.barnacle.speed === 6.5 &&
+        ENEMY_PRESETS.barnacle.reload === 8 &&
+        ENEMY_PRESETS.barnacle.damage === 9 &&
+        ENEMY_PRESETS.barnacle.react === 1.4,
+      'barnacle preset values',
+    );
+  }
+  {
+    const d = makeDuel(dw, 601);
+    place(d, 0, 0, 0, 120, 0, 0);
+    d.player.reloadPort = 0;
+    d.player.reloadStar = 999;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z, 100, 170) === 1, 'longtom arc accepts 120m');
+    d.enemy.x = 90;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z, 100, 170) === 0, 'longtom arc rejects 90m');
+    d.enemy.x = 180;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z, 100, 170) === 0, 'longtom arc rejects 180m');
+    d.enemy.x = 160;
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z, 100, 170) === 1, 'longtom arc accepts 160m');
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z) === 0, 'default arc rejects 160m');
+    ok(pickFireSide(d.player, d.enemy.x, d.enemy.z, BROADSIDE_MIN_RANGE, BROADSIDE_MAX_RANGE) === 0, 'default range max 150');
+  }
+  {
+    const d = makeDuel(dw, 602, { enemyKind: 'longtom' });
+    place(d, 0, 0, 0, 160, 0, 0);
+    d.ai.state = 'broadside';
+    d.ai.tick = 0;
+    d.ai.react = 0;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 0;
+    let fired = false;
+    let fireDist = 0;
+    for (let i = 0; i < 60 * 4 && !fired; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) {
+        fired = true;
+        fireDist = distanceBetween(d.player, d.enemy);
+      }
+    }
+    ok(fired && fireDist > 150 && fireDist <= ENEMY_PRESETS.longtom.maxRange, `longtom fires beyond 150m (${fireDist.toFixed(1)})`);
+    approx(d.enemy.reloadStar, ENEMY_PRESETS.longtom.reload, 1e-9, 'longtom reload 6');
+  }
+  {
+    const throttleAt = (dist: number) => {
+      const d = makeDuel(dw, 603, { enemyKind: 'longtom' });
+      place(d, 0, 0, 0, dist, 0, 0);
+      d.ai.state = 'broadside';
+      d.ai.tick = 0;
+      d.ai.react = 0;
+      d.enemy.reloadPort = 999;
+      d.enemy.reloadStar = 0;
+      stepDuel(d, idle, dt);
+      return d.enemy.throttle;
+    };
+    ok(throttleAt(120) === 0, 'longtom throttle 0 inside 130m');
+    approx(throttleAt(140), 0.4, 1e-9, 'longtom throttle 0.4 mid range');
+    approx(throttleAt(155), 0.85, 1e-9, 'longtom throttle 0.85 beyond 150m');
+  }
+  {
+    const d = makeDuel(dw, 604, { enemyKind: 'barnacle' });
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.ai.state = 'broadside';
+    d.ai.tick = 0;
+    d.ai.react = 0;
+    d.enemy.reloadPort = 3;
+    d.enemy.reloadStar = 3;
+    let sawCross = false;
+    let sawApproach = false;
+    let sawBroadside = false;
+    let maxSpeed = 0;
+    for (let i = 0; i < 60 * 4; i++) {
+      stepDuel(d, idle, dt);
+      if ((d.ai.state as string) === 'cross') sawCross = true;
+      if ((d.ai.state as string) === 'approach') sawApproach = true;
+      if ((d.ai.state as string) === 'broadside') sawBroadside = true;
+      maxSpeed = Math.max(maxSpeed, d.enemy.speed);
+    }
+    ok(!sawCross && sawBroadside && !sawApproach, 'barnacle never crosses and holds broadside');
+    ok(maxSpeed <= ENEMY_PRESETS.barnacle.speed + 1e-6, `barnacle speed capped (${maxSpeed.toFixed(2)})`);
+  }
+  {
+    // Long-range Barnacle: stays broadside, never crosses/approaches, presents its side and closes.
+    const d = makeDuel(dw, 607, { enemyKind: 'barnacle' });
+    place(d, 0, 0, 0, 0, 200, Math.PI - Math.PI / 3);
+    d.ai.tick = 0;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 999;
+    const startDist = distanceBetween(d.player, d.enemy);
+    stepDuel(d, idle, dt);
+    ok(d.ai.state === 'broadside', 'barnacle at 200m is broadside after a tick');
+    let badState = false;
+    let minBearing = Infinity;
+    for (let i = 0; i < 60 * 6; i++) {
+      stepDuel(d, idle, dt);
+      if (d.ai.state !== 'broadside') badState = true;
+      if (i > 60) minBearing = Math.min(minBearing, Math.abs(bearingTo(d.enemy, d.player.x, d.player.z)));
+    }
+    const endDist = distanceBetween(d.player, d.enemy);
+    ok(!badState, 'barnacle stays broadside at long range');
+    ok(endDist < startDist - 10, `barnacle closes from 200m (${startDist.toFixed(1)} -> ${endDist.toFixed(1)})`);
+    ok(minBearing > (45 * Math.PI) / 180, `barnacle presents its side at long range (${((minBearing * 180) / Math.PI).toFixed(1)} deg)`);
+
+    const k = makeDuel(dw, 608, { enemyKind: 'barnacle' });
+    place(k, 0, 0, 0, 0, 200, Math.PI - Math.PI / 3);
+    k.ai.tick = 0;
+    let kiteBad = false;
+    for (let i = 0; i < 60 * 6; i++) {
+      stepDuel(k, { throttle: 1, rudder: 0.3, fire: false }, dt);
+      if (k.ai.state !== 'broadside') kiteBad = true;
+    }
+    ok(!kiteBad, 'barnacle stays broadside while player kites');
+  }
+  {
+    // Non-finite hulls and mods fall back to safe finite defaults.
+    const d = makeDuel(dw, 901, {
+      playerHull: Number.NaN,
+      enemyHull: Number.NaN,
+      playerMods: { reloadMul: Number.NaN, turnMul: Number.POSITIVE_INFINITY },
+    });
+    ok(Number.isFinite(d.player.hull) && d.player.hull === 100, 'makeDuel NaN playerHull falls back to 100');
+    ok(
+      Number.isFinite(d.enemy.hull) && d.enemy.hull === ENEMY_PRESETS.duel.hull,
+      'makeDuel NaN enemyHull falls back to preset hull',
+    );
+    ok(Number.isFinite(d.mods.reloadMul) && d.mods.reloadMul === 1, 'makeDuel NaN reloadMul falls back to 1');
+    ok(Number.isFinite(d.mods.turnMul) && d.mods.turnMul === 1, 'makeDuel Infinity turnMul falls back to 1');
+    const inf = makeDuel(dw, 902, {
+      enemyKind: 'barnacle',
+      playerHull: Number.POSITIVE_INFINITY,
+      enemyHull: Number.POSITIVE_INFINITY,
+    });
+    ok(
+      inf.player.hull === 100 && inf.enemy.hull === ENEMY_PRESETS.barnacle.hull,
+      'makeDuel Infinity hulls clamp to max',
+    );
+    const cinderNan = makeDuel(dw, 903, { enemyKind: 'cinder', enemyHull: Number.NaN });
+    ok(cinderNan.enemy.hull === 28, 'makeDuel cinder NaN enemyHull falls back to preset');
+  }
+  {
+    const d = makeDuel(dw, 605, { enemyKind: 'barnacle' });
+    place(d, 0, 0, 0, 80, 0, 0);
+    d.ai.tick = 1e9;
+    d.enemy.reloadPort = 999;
+    d.enemy.reloadStar = 0;
+    d.ai.react = 0;
+    let fired = false;
+    let shellCount = 0;
+    let shellDamage: number[] = [];
+    for (let i = 0; i < 60 * 5 && !fired; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (ev.fired.some((f) => f.owner === 'enemy')) {
+        fired = true;
+        shellCount = d.shells.length;
+        shellDamage = d.shells.map((s) => s.damage);
+      }
+    }
+    ok(fired, 'barnacle fires');
+    ok(shellCount === 4 && shellDamage.every((v) => v === 9), 'barnacle shells deal 9');
+    approx(d.enemy.reloadStar, ENEMY_PRESETS.barnacle.reload, 1e-9, 'barnacle reload 8');
+    const hits: { damage: number; rake: boolean }[] = [];
+    for (let i = 0; i < 120; i++) {
+      const ev = stepDuel(d, idle, dt);
+      for (const h of ev.hits) if (h.target === 'player') hits.push({ damage: h.damage, rake: h.rake });
+    }
+    ok(hits.length > 0, `barnacle landed hits (${hits.length})`);
+    ok(hits.every((h) => h.damage === 9 && h.rake === false), 'barnacle hits deal 9 non-rake');
+  }
+  {
+    const d = makeDuel(dw, 606, { enemyKind: 'cinder' });
+    place(d, 0, 0, 0, 0, 110, Math.PI);
+    let sawApproach = false;
+    let otherState = false;
+    let enemyFired = false;
+    let maxSpeed = 0;
+    let fuseDist = -1;
+    for (let i = 0; i < 60 * 13; i++) {
+      const ev = stepDuel(d, idle, dt);
+      if (d.outcome === null) {
+        if (d.ai.state === 'approach') sawApproach = true;
+        else otherState = true;
+      }
+      if (ev.fired.some((f) => f.owner === 'enemy')) enemyFired = true;
+      maxSpeed = Math.max(maxSpeed, d.enemy.speed);
+      if (fuseDist < 0 && d.enemyFuse >= 0) fuseDist = distanceBetween(d.player, d.enemy);
+      if (ev.explosions.length > 0) break;
+    }
+    ok(sawApproach && !otherState, 'cinder AI stays in approach');
+    ok(!enemyFired, 'cinder AI never fires guns');
+    ok(maxSpeed > ENEMY_PRESETS.cinder.speed - 0.1 && maxSpeed <= ENEMY_PRESETS.cinder.speed + 1e-6, `cinder speed reaches 11 (${maxSpeed.toFixed(2)})`);
+    ok(fuseDist > 0 && fuseDist <= CINDER_FUSE_DIST + 1e-6, `cinder fuse triggers at <=30m (${fuseDist.toFixed(2)})`);
+  }
+  {
+    const enemyShot = (seed: number, dist: number, playerReload: number) => {
+      const d = makeDuel(dw, seed);
+      place(d, 0, 0, 0, dist, 0, 0);
+      d.ai.tick = 1e9;
+      d.enemy.reloadPort = 999;
+      d.enemy.reloadStar = 0;
+      d.ai.react = 0;
+      d.player.reloadPort = playerReload;
+      d.player.reloadStar = playerReload;
+      for (let i = 0; i < 60 * 3; i++) {
+        const ev = stepDuel(d, idle, dt);
+        const f = ev.fired.find((e) => e.owner === 'enemy');
+        if (f) return { d, double: f.double, shells: d.shells.map((s) => s.damage), reload: d.enemy.reloadStar };
+      }
+      return null;
+    };
+    const near = enemyShot(701, 55, 8);
+    ok(near !== null && near.double === true, 'enemy AI doubles inside 65m while player reloads');
+    if (near) {
+      ok(near.shells.length === 8 && near.shells.every((v) => v === 5), 'enemy double shot 8 shells of 5');
+      approx(near.reload, DOUBLE_RELOAD, 1e-9, 'enemy double reload 7.5');
+    }
+    const far = enemyShot(702, 80, 8);
+    ok(far !== null && far.double === false, 'enemy AI single-shot beyond 65m');
+    if (far) {
+      ok(far.shells.length === 4 && far.shells.every((v) => v === 6), 'enemy single shot 4 shells of 6');
+      approx(far.reload, BROADSIDE_RELOAD, 1e-9, 'enemy single reload 5');
+    }
+    const ready = enemyShot(703, 55, 0);
+    ok(ready !== null && ready.double === false, 'enemy AI single-shot when player batteries loaded');
+    if (ready) ok(ready.shells.length === 4 && ready.shells.every((v) => v === 6), 'ready-player enemy shot 4 shells of 6');
+  }
+  {
+    const runPath = (kind: 'duel' | 'cinder', seed: number, doubleShot: boolean) => {
+      const d = makeDuel(dw, seed, { enemyKind: kind });
+      place(d, 0, 0, 0, 80, 0, 0);
+      let eventCount = 0;
+      for (let i = 0; i < 240; i++) {
+        const ev = stepDuel(
+          d,
+          { throttle: 0.5, rudder: i % 60 < 30 ? 1 : -1, fire: i % 90 === 0, doubleShot },
+          dt,
+        );
+        eventCount += ev.fired.length + ev.hits.length + ev.splashes.length + ev.explosions.length;
+      }
+      return { d, eventCount };
+    };
+    for (const [kind, seed, dbl] of [
+      ['duel', 801, true],
+      ['cinder', 802, true],
+    ] as const) {
+      const a = runPath(kind, seed, dbl);
+      const b = runPath(kind, seed, dbl);
+      approx(a.d.player.x, b.d.player.x, 1e-9, `${kind} deterministic player x`);
+      approx(a.d.player.z, b.d.player.z, 1e-9, `${kind} deterministic player z`);
+      approx(a.d.enemy.x, b.d.enemy.x, 1e-9, `${kind} deterministic enemy x`);
+      approx(a.d.enemy.hull, b.d.enemy.hull, 1e-9, `${kind} deterministic enemy hull`);
+      approx(a.d.player.hull, b.d.player.hull, 1e-9, `${kind} deterministic player hull`);
+      ok(a.d.shells.length === b.d.shells.length, `${kind} deterministic shells count`);
+      ok(a.d.outcome === b.d.outcome && a.eventCount === b.eventCount, `${kind} deterministic events/outcome`);
+    }
+  }
+
+  // G. Ladder data and helpers.
+  {
+    ok(RUN_LENGTH === 3 && RUN_STAGES.length === 3, 'ladder length 3');
+    ok(RUN_STAGES.map((s) => s.id).join(',') === 'cinder,longtom,barnacle', 'ladder stage order');
+    ok(
+      RUN_STAGES.every((s) => s.enemyKind === s.id && s.captain.length > 0 && s.shipName.length > 0 && s.title.length > 0),
+      'ladder stage identity fields',
+    );
+    ok(
+      RUN_STAGES.every((s) => s.intro.length > 0 && s.win.length > 0 && s.loss.length > 0),
+      'ladder stage text fields nonempty',
+    );
+    ok(
+      REFITS.map((r) => r.id).join(',') === 'quick_powder,plated_hull,sharp_helm' && REFITS.every((r) => r.name.length > 0),
+      'refit ids and names',
+    );
+    ok(REPAIR_AMOUNT === 25, 'repair amount 25');
+    ok(RUN_BEST_KEY === 'galetide.run.best' && RUN_STREAK_KEY === 'galetide.run.streak', 'run storage keys');
+
+    const base: PlayerMods = { reloadMul: 1, turnMul: 1, firstHitHalf: false };
+    const powder = applyRefit(base, 'quick_powder');
+    ok(powder !== base && base.reloadMul === 1 && base.turnMul === 1 && base.firstHitHalf === false, 'applyRefit does not mutate');
+    approx(powder.reloadMul, 0.85, 1e-12, 'quick powder reloadMul 0.85');
+    ok(powder.firstHitHalf === false && powder.turnMul === 1, 'quick powder keeps other mods');
+    const plated = applyRefit(base, 'plated_hull');
+    ok(plated.firstHitHalf === true && plated.reloadMul === 1 && plated.turnMul === 1, 'plated hull firstHitHalf');
+    const helm = applyRefit(base, 'sharp_helm');
+    approx(helm.turnMul, 1.25, 1e-12, 'sharp helm turnMul 1.25');
+    const stacked = applyRefit(powder, 'quick_powder');
+    approx(stacked.reloadMul, 0.7225, 1e-12, 'quick powder stacks to 0.7225');
+    const unknown = applyRefit(base, 'not_a_refit' as RefitId);
+    ok(unknown !== base && unknown.reloadMul === 1 && unknown.turnMul === 1 && unknown.firstHitHalf === false, 'unknown refit returns copy');
+
+    ok(applyRepair(90) === 100, 'repair caps at 100');
+    ok(applyRepair(10) === 35, 'repair adds 25');
+    ok(applyRepair(200) === 100, 'repair caps high input');
+    ok(applyRepair(-100) === 0, 'repair clamps negative result');
+    ok(applyRepair(-10) === 15, 'repair adds to negative hull then clamps');
+    ok(applyRepair(Number.NaN) === 25, 'repair NaN treated as 0 + 25');
+    ok(applyRepair(Number.POSITIVE_INFINITY) === 100, 'repair Infinity clamps to 100');
+
+    const ladderMods: PlayerMods = { reloadMul: 0.85, turnMul: 1.25, firstHitHalf: true };
+    const opts0 = stageDuelOptions(0, 42, ladderMods);
+    ok(opts0.enemyKind === 'cinder' && opts0.playerHull === 42, 'stage 0 options');
+    ok(stageDuelOptions(1, 42, ladderMods).enemyKind === 'longtom', 'stage 1 options');
+    ok(stageDuelOptions(2, 42, ladderMods).enemyKind === 'barnacle', 'stage 2 options');
+    ok(stageDuelOptions(-1, 42, ladderMods).enemyKind === 'cinder', 'stage index clamps low');
+    ok(stageDuelOptions(99, 42, ladderMods).enemyKind === 'barnacle', 'stage index clamps high');
+    ok(stageDuelOptions(1.9, 42, ladderMods).enemyKind === 'longtom', 'stage index truncates');
+    ok(stageDuelOptions(Number.NaN, 42, ladderMods).enemyKind === 'cinder', 'stage index NaN falls back');
+    ok(stageDuelOptions(0, -5, ladderMods).playerHull === 1, 'stage hull clamps low to 1');
+    ok(stageDuelOptions(0, 0, ladderMods).playerHull === 1, 'stage hull 0 clamps to 1');
+    ok(stageDuelOptions(0, 150, ladderMods).playerHull === 100, 'stage hull clamps high to 100');
+    ok(stageDuelOptions(0, Number.NaN, ladderMods).playerHull === 100, 'stage hull NaN falls back to 100');
+    ok(stageDuelOptions(0, Number.POSITIVE_INFINITY, ladderMods).playerHull === 100, 'stage hull Infinity falls back to 100');
+    const nanMods: PlayerMods = { reloadMul: Number.NaN, turnMul: Number.POSITIVE_INFINITY, firstHitHalf: false };
+    const nanStage = stageDuelOptions(0, 42, nanMods);
+    ok(nanStage.playerMods?.reloadMul === 1, 'stage options NaN reloadMul falls back to 1');
+    ok(nanStage.playerMods?.turnMul === 1, 'stage options Infinity turnMul falls back to 1');
+    const copied = stageDuelOptions(0, 42, ladderMods).playerMods;
+    ok(copied !== undefined && copied !== ladderMods, 'stage options copies playerMods');
+    if (copied) {
+      approx(copied.reloadMul!, 0.85, 1e-12, 'stage options mods reloadMul');
+      approx(copied.turnMul!, 1.25, 1e-12, 'stage options mods turnMul');
+      ok(copied.firstHitHalf === true, 'stage options mods firstHitHalf');
+    }
+    ladderMods.reloadMul = 0;
+    if (copied) approx(copied.reloadMul!, 0.85, 1e-12, 'stage options mods detached from input');
+
+    ok(stageSeed(1234, 0) === stageSeed(1234, 0), 'stage seed deterministic');
+    ok(stageSeed(1234, 0) === 1234 >>> 0, 'stage seed base');
+    ok(stageSeed(1234, 1) === (1234 + 7919) >>> 0, 'stage seed offset 1');
+    ok(new Set([stageSeed(1234, 0), stageSeed(1234, 1), stageSeed(1234, 2)]).size === 3, 'stage seeds distinct');
+  }
+
+  // H. Simple deterministic broadside bot sanity across the three ladder stages.
+  {
+    const botMods: PlayerMods = { reloadMul: 1, turnMul: 1, firstHitHalf: false };
+    const stats: string[] = [];
+    for (let stage = 0; stage < RUN_LENGTH; stage++) {
+      const d = makeDuel(dw, stageSeed(20261215, stage), stageDuelOptions(stage, 100, botMods));
+      const cap = 60 * 120;
+      let steps = 0;
+      let salvos = 0;
+      let hits = 0;
+      let finite = true;
+      for (; steps < cap && d.outcome === null; steps++) {
+        const ang = bearingTo(d.player, d.enemy.x, d.enemy.z);
+        const portReady = d.player.reloadPort <= 0;
+        const starReady = d.player.reloadStar <= 0;
+        // Cinder: hold the preferred broadside instead of spinning to a cold starboard battery.
+        const side = stage === 0
+          ? (ang >= 0 ? 1 : -1)
+          : (portReady && !starReady ? 1 : starReady && !portReady ? -1 : ang >= 0 ? 1 : -1);
+        const toTarget = Math.atan2(d.enemy.x - d.player.x, d.enemy.z - d.player.z);
+        const desiredYaw = toTarget - side * (Math.PI / 2);
+        const rudder = Math.max(-1, Math.min(1, wrapAngle(desiredYaw - d.player.yaw) * 3));
+        const dist = distanceBetween(d.player, d.enemy);
+        const throttle = stage === 0 ? 0.45 : dist > 100 ? 1 : dist < 40 ? 0.2 : 0.45;
+        const fire = pickFireSide(d.player, d.enemy.x, d.enemy.z) !== 0;
+        const ev = stepDuel(d, { throttle, rudder, fire }, dt);
+        for (const f of ev.fired) if (f.owner === 'player') salvos++;
+        for (const h of ev.hits) if (h.target === 'enemy') hits++;
+        if (!Number.isFinite(d.player.x + d.player.z + d.player.yaw + d.player.hull + d.enemy.x + d.enemy.z + d.enemy.hull + d.t)) {
+          finite = false;
+        }
+      }
+      ok(finite, `bot stage ${stage} state finite`);
+      ok(d.outcome === 'win', `bot stage ${stage} wins (${d.outcome ?? 'timeout'})`);
+      ok(hits > 0, `bot stage ${stage} lands player hits`);
+      stats.push(
+        `${RUN_STAGES[stage].id}:${d.outcome ?? 'timeout'}@${(steps * dt).toFixed(1)}s salvos=${salvos} hits=${hits} php=${d.player.hull.toFixed(0)} ehp=${d.enemy.hull.toFixed(0)}`,
+      );
+    }
+    console.log(`bot: ${stats.join(' | ')}`);
   }
 }
 

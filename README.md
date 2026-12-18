@@ -19,15 +19,33 @@ How it works:
 - The **closeout wall** behind you keeps accelerating. When the gap hits zero you are swallowed; a hard landing is a wipeout. Either way, results come with **Save Postcard** (PNG) and **Copy Link** (`?seed=...#s=score`).
 - Best score is saved locally per swell.
 
-### Broadside Duel
+### Broadside Duel (`/duel`)
 
-Mode at `/duel` (multi-page `duel.html`): 1v1 sailing duel against an AI ship in a storm arena. Procedural tall ships with billowing sails, rigging, lanterns, storm VFX, cannon broadsides, damage smoke/fire and sinking.
+`/duel` (multi-page `duel.html`): a single 1v1 sailing duel against the default AI ship in a storm arena. Procedural tall ships with billowing sails, rigging, lanterns, storm VFX, cannon broadsides, damage smoke/fire and sinking.
 
 - **W / S** — throttle target 0–100% · **A / D** — rudder (left / right)
-- **Space / click** — fire the loaded broadside that bears (target 60–120° off the bow, 25–150 m)
+- **Tap Space / click** — fire the loaded broadside that bears (target 60–120° off the bow, 25–150 m)
+- **Hold Space / click ≥ 0.45 s, then release** — double-shot: 8 shells × 5 damage, wider spread, 7.5 s reload
 - **R** — instant restart · **Esc** — pause
 - Hold a broadside on the enemy to fire; turn bow-on while reloading to deny theirs. 100 hull, 6 damage per ball, 4 guns/side, 5 s reload. First to sink the other wins.
-- Greybox go/kill gate (day 5) still needs a human playtest — see `docs/PIRATE_PIVOT.md` §8.
+- **Rake shot** — a hit along the target's bow/stern axis deals 9 damage instead of 6 (beats bow/stern spheres).
+- **Low-Hull Tempest** — shows when either ship is low: ≤ 30 hull, or ≤ 30% for small hulls such as Cinder's 28; a low enemy reloads 24% faster.
+
+### Storm Run (`/run`)
+
+`/run` (multi-page `run.html`): a 3-fight ladder with the same sailing and broadside controls, against three AI archetypes:
+
+1. **Cinder** (`Redhowl`) — a 28-hull powder ship with no guns that closes to within 30 m and lights a 2.5 s fuse (35 m blast, 35 damage), slowing while it burns; sink her first or clear the blast radius.
+2. **Long Tom** — a long-range mortar ketch whose guns cannot reach inside 100 m; close in and fight her up close.
+3. **Barnacle** — a slow, heavily armoured ironclad (160 hull) with hard-hitting, slow-reloading broadsides; hit her during the reload and rake her decks.
+
+Between fights, repair **+25 hull** (capped at 100) or choose one refit (refits persist for the rest of the run):
+
+- **Quick Powder** — reload −15%
+- **Plated Hull** — first hit taken in a duel takes −50% damage
+- **Sharp Helm** — turn rate +25%
+
+Losing ends the run. **R** retries the current fight while sailing/counting down, is ignored once sinking or at the refit screen, and starts a new run from the result screen. Local best (most fights cleared out of 3) and win streak (consecutive completed runs) are saved in `localStorage`.
 
 ### Legacy mode
 
@@ -39,7 +57,7 @@ The earlier 12-gate **Storm Race** is still available at [`race.html`](https://g
 npm install
 npm run dev       # local dev server
 npm run check     # assert-based sim self-check (waves, boat, course, ghost, surf, duel)
-npm run build     # tsc --noEmit && vite build → dist/ (index.html + race.html + duel.html)
+npm run build     # tsc --noEmit && vite build → dist/ (index.html + race.html + duel.html + run.html)
 ```
 
 ## Deploy (Cloudflare Pages, free tier)
@@ -55,7 +73,7 @@ npx wrangler@4 pages deploy dist --project-name galetide --branch main
 - 6-wave Gerstner sum shared between vertex shader and CPU physics sampler; `makeOneWaveSet` adds a dominant swell rolling in from ahead for One Wave; `makeDuelWaveSet` uses longer swell for 35 m tall ships
 - Fixed 60 Hz sim: `src/sim/surf.ts` (One Wave), `src/sim/duel.ts` (Broadside Duel: kinematic sailing, broadside arc/lead/shells, damage/sink, AI FSM) and `src/sim/boat.ts`/`course.ts`/`hazards.ts`/`par.ts` (legacy Storm Race)
 - Procedural tall ships (`src/render/ship.ts`, `textures.ts`), pooled instanced-billboard FX (`src/render/fx.ts`), gameplay-neutral bloom (`src/render/postfx.ts`), sky/storm, ocean foam/SSS, storm wall, rain/lightning, WebAudio synth (no asset files)
-- `?low=1` on `/duel` forces the low-quality path (no bloom, reduced particles)
+- `?low=1` forces the low-quality path (no bloom, reduced particles); `?debug=1` exposes `window.__galetideDebug` snapshot/perf hooks
 - Quantized transform-sample ghosts (10 Hz, int16, deflate-raw) in `localStorage` and URL `#g=` (legacy race)
 
 ## License

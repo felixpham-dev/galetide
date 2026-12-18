@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { sampleWave, type WaveSet } from '../sim/waves.ts';
-import { ARENA_RADIUS, bearingTo, type DuelState, type ShipState } from '../sim/duel.ts';
+import { ARENA_RADIUS, bearingTo, type BroadsideSide, type DuelState, type EnemyKind, type ShipState } from '../sim/duel.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
 import { PostFX } from './postfx.ts';
@@ -383,6 +383,13 @@ export class GameView {
   private flashLight!: THREE.DirectionalLight;
   private pointLights: THREE.PointLight[] = [];
   private muzzleLightT = [0, 0];
+  private muzzleLightPower = [1, 1];
+  private recoil = [
+    { roll: 0, pitch: 0, y: 0 },
+    { roll: 0, pitch: 0, y: 0 },
+  ];
+  private enemyFuseAccum = 0;
+  private blastFlash = 0;
   private stormWallUniforms: { uTime: { value: number }; uAlert: { value: number }; uFlash: { value: number }; uFogColor: { value: THREE.Color } } | null = null;
   private rainLines: THREE.LineSegments | null = null;
   private rainLinePositions: Float32Array | null = null;
@@ -877,17 +884,27 @@ export class GameView {
     cx: number,
     cz: number,
     mode: 'legacy' | 'duel' = 'legacy',
+    tempest = false,
   ): void {
     const duel = mode === 'duel';
+    const stormDuel = duel && tempest ? storm * 1.3 : storm;
+    const stormMix = Math.min(1, stormDuel);
     if (duel) {
-      mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_DUEL.top, storm);
-      mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_DUEL.horizon, storm);
-      mixColor(tmpColorC, PALETTE_CALM.fog, PALETTE_DUEL.fog, storm);
-      mixColor(this.ocean.uniforms.uDeep.value, PALETTE_CALM.deep, PALETTE_DUEL.deep, storm);
-      mixColor(this.ocean.uniforms.uShallow.value, PALETTE_CALM.shallow, PALETTE_DUEL.shallow, storm);
-      this.fog.near = 26;
-      this.fog.far = 330;
-      this.renderer.toneMappingExposure = 1.04 + 0.16 * storm;
+      mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_DUEL.top, stormMix);
+      mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_DUEL.horizon, stormMix);
+      mixColor(tmpColorC, PALETTE_CALM.fog, PALETTE_DUEL.fog, stormMix);
+      mixColor(this.ocean.uniforms.uDeep.value, PALETTE_CALM.deep, PALETTE_DUEL.deep, stormMix);
+      mixColor(this.ocean.uniforms.uShallow.value, PALETTE_CALM.shallow, PALETTE_DUEL.shallow, stormMix);
+      if (tempest) {
+        tmpColorA.multiplyScalar(0.84);
+        tmpColorB.multiplyScalar(0.84);
+        tmpColorC.multiplyScalar(0.84);
+        this.ocean.uniforms.uDeep.value.multiplyScalar(0.84);
+        this.ocean.uniforms.uShallow.value.multiplyScalar(0.84);
+      }
+      this.fog.near = tempest ? 20 : 26;
+      this.fog.far = tempest ? 240 : 330;
+      this.renderer.toneMappingExposure = (1.04 + 0.16 * stormMix) * (tempest ? 0.88 : 1);
     } else {
       mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_STORM.top, storm);
       mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_STORM.horizon, storm);
@@ -920,23 +937,23 @@ export class GameView {
     this.sky.uniforms.uHorizon.value.copy(tmpColorB);
     this.sky.uniforms.uFogColor.value.copy(tmpColorC);
     this.sky.uniforms.uTime.value = time;
-    this.sky.uniforms.uStorm.value = storm;
+    this.sky.uniforms.uStorm.value = duel ? stormMix : storm;
     this.sky.uniforms.uFlash.value = flash;
     this.sky.uniforms.uFlashColor.value.setHex(0xdceaff);
     this.sky.uniforms.uMoonDir.value.copy(DUEL_MOON_DIR);
     this.sky.uniforms.uMoonColor.value.setHex(0xbfd9ff);
-    this.sky.uniforms.uMoonStrength.value = duel ? 0.35 + 0.72 * storm : 0;
+    this.sky.uniforms.uMoonStrength.value = duel ? 0.35 + 0.72 * stormDuel : 0;
     this.sky.mesh.position.copy(this.camera.position);
 
     if (duel) {
       this.hemi.color.setHex(0x8aa8c2);
       this.hemi.groundColor.setHex(0x12222c);
-      this.hemi.intensity = 1.05 - 0.2 * storm + 0.6 * flash;
+      this.hemi.intensity = 1.05 - 0.2 * stormDuel + 0.6 * flash;
       this.sun.color.copy(DUEL_KEY_COLOR);
-      this.sun.intensity = (2.6 - 0.5 * storm) * (1 - 0.35 * flash);
+      this.sun.intensity = (2.6 - 0.5 * stormDuel) * (1 - 0.35 * flash);
       if (this.rimLight) {
         this.rimLight.color.copy(DUEL_RIM_COLOR);
-        this.rimLight.intensity = 0.5 + 1.2 * storm + 1.5 * flash;
+        this.rimLight.intensity = 0.5 + 1.2 * stormDuel + 1.5 * flash;
         this.rimLight.position.copy(DUEL_MOON_DIR).multiplyScalar(100);
       }
       if (this.flashLight) {
@@ -961,11 +978,11 @@ export class GameView {
       const linePos = this.rainLinePositions;
       if (rl && drops && linePos) {
         const rlMat = rl.material as THREE.LineBasicMaterial;
-        rlMat.opacity = 0.14 + storm * 0.2 + flash * 0.35;
+        rlMat.opacity = 0.14 + stormDuel * 0.2 + flash * 0.35;
         rlMat.color.setRGB(0.62 + flash * 0.35, 0.74 + flash * 0.3, 0.82 + flash * 0.25);
-        const fall = 30 + storm * 8;
-        const windX = 5.5;
-        const windZ = -4.0;
+        const fall = 30 + stormDuel * 8;
+        const windX = 5.5 * (tempest ? 1.3 : 1);
+        const windZ = -4.0 * (tempest ? 1.3 : 1);
         const camX = this.camera.position.x;
         const camY = this.camera.position.y;
         const camZ = this.camera.position.z;
@@ -1071,6 +1088,7 @@ export class GameView {
     this.scene.add(player.group);
     this.scene.add(enemy.group);
     this.duelShips = { player, enemy };
+    this.setDuelEnemyKind('duel');
 
     if (opts.postfx !== false) {
       this.postfx = new PostFX(this.renderer, this.scene, this.camera);
@@ -1197,18 +1215,48 @@ export class GameView {
     this.fireAccumDuel = [0, 0];
     this.sinkFxDone = [false, false];
     this.muzzleLightT = [0, 0];
+    this.muzzleLightPower = [1, 1];
+    for (const r of this.recoil) {
+      r.roll = 0;
+      r.pitch = 0;
+      r.y = 0;
+    }
+    this.enemyFuseAccum = 0;
+    this.blastFlash = 0;
     this.boltTimer = 0;
     this.fovKick = 0;
+    this.duelShips?.enemy.setFuseGlow(0);
     if (this.bolt) this.bolt.visible = false;
   }
 
-  broadsideFx(ship: ShipState, side: 1 | -1): void {
-    if (!this.fx) return;
-    this.fx.broadside(ship.x, ship.y, ship.z, ship.yaw, side, ship.side);
-    this.muzzleLightT[ship.side === 'player' ? 0 : 1] = 0.1;
+  setDuelEnemyKind(kind: EnemyKind): void {
+    this.duelShips?.enemy.setEnemyKind(kind);
+    this.enemyFuseAccum = 0;
+    this.duelShips?.enemy.setFuseGlow(0);
   }
 
-  woodHitFx(ship: ShipState, x: number, y: number, z: number): void {
+  duelRecoil(ship: ShipState, strength = 1, side?: BroadsideSide): void {
+    const r = this.recoil[ship.side === 'player' ? 0 : 1];
+    // Explicit side is authoritative; reload comparison is a fallback for hits.
+    const rollSign = side !== undefined ? side : ship.reloadPort >= ship.reloadStar ? 1 : -1;
+    r.pitch = Math.min(0.07, r.pitch + 0.025 * strength);
+    r.roll = Math.max(-0.09, Math.min(0.09, r.roll + rollSign * 0.045 * strength));
+    r.y = Math.max(-0.65, r.y - 0.22 * strength);
+  }
+
+  hitKick(degrees: number): void {
+    this.fovKick = Math.max(0, Math.min(2.5, this.fovKick + degrees));
+  }
+
+  broadsideFx(ship: ShipState, side: 1 | -1, double = false): void {
+    if (!this.fx) return;
+    this.fx.broadside(ship.x, ship.y, ship.z, ship.yaw, side, ship.side, double);
+    const idx = ship.side === 'player' ? 0 : 1;
+    this.muzzleLightT[idx] = 0.1;
+    this.muzzleLightPower[idx] = double ? 1.7 : 1;
+  }
+
+  woodHitFx(ship: ShipState, x: number, y: number, z: number, rake = false): void {
     if (!this.fx) return;
     let nx = x - ship.x;
     let nz = z - ship.z;
@@ -1220,8 +1268,18 @@ export class GameView {
       nx /= len;
       nz /= len;
     }
-    this.fx.woodHit(x, y, z, nx, nz);
-    if (ship.side === 'player') this.fovKick = 1;
+    this.fx.woodHit(x, y, z, nx, nz, rake);
+    if (ship.side === 'player') {
+      this.hitKick(rake ? 1.6 : 0.9);
+      this.addShake(rake ? 0.22 : 0.1);
+    }
+  }
+
+  explosionFx(x: number, y: number, z: number, radius = 35): void {
+    this.fx?.explosion(x, y, z, radius);
+    this.addShake(0.9);
+    this.hitKick(1.5);
+    this.blastFlash = Math.min(1, this.blastFlash + 0.85);
   }
 
   splashFx(x: number, y: number, z: number, scale = 1): void {
@@ -1253,9 +1311,22 @@ export class GameView {
     return { x: px, y: py, visible, infront };
   }
 
-  updateDuel(dt: number, duel: DuelState, time: number, storm: number, ampScale: number, flash: number): void {
+  updateDuel(
+    dt: number,
+    duel: DuelState,
+    time: number,
+    storm: number,
+    ampScale: number,
+    flash: number,
+    tempest = false,
+  ): void {
     const p = duel.player;
     const e = duel.enemy;
+    const fuseLit = duel.enemyFuse >= 0 && !e.dead;
+    const fuseUrgency = fuseLit ? Math.min(1, 1 / (0.35 + duel.enemyFuse)) : 0;
+    const blastFlash = this.blastFlash;
+    this.blastFlash = Math.max(0, this.blastFlash - dt * 3.5);
+    const vfxFlash = flash + blastFlash;
     const fx = Math.sin(p.yaw);
     const fz = Math.cos(p.yaw);
 
@@ -1293,12 +1364,18 @@ export class GameView {
 
     this.shake = Math.max(0, this.shake - dt * 2.8);
     this.fovKick = Math.max(0, this.fovKick - dt * 5);
+    const recoilDecay = Math.exp(-dt * 7.5);
+    for (const r of this.recoil) {
+      r.roll *= recoilDecay;
+      r.pitch *= recoilDecay;
+      r.y *= recoilDecay;
+    }
     const sh = this.shake * this.shake;
     const jx = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.7 : 0;
     const jy = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.5 : 0;
     const jz = sh > 0.0001 ? (Math.random() - 0.5) * sh * 0.7 : 0;
     this.camera.position.set(this.camPos.x + jx, this.camPos.y + jy, this.camPos.z + jz);
-    const fovTarget = 58 + 4 * ws + (duel.outcome ? 2 : 0) + this.fovKick * 1.4;
+    const fovTarget = 58 + 4 * ws + (duel.outcome ? 2 : 0) + this.fovKick;
     this.camera.fov += (fovTarget - this.camera.fov) * kPos;
     this.camera.updateProjectionMatrix();
     this.camera.lookAt(
@@ -1307,41 +1384,51 @@ export class GameView {
       this.camTarget.z + jz * 0.4,
     );
 
-    this.updateEnvironment(dt, time, storm, ampScale, flash, p.x, p.z, 'duel');
+    this.updateEnvironment(dt, time, storm, ampScale, vfxFlash, p.x, p.z, 'duel', tempest);
 
     // Ship visuals + env uniforms.
     if (this.duelShips) {
       const env = this.duelEnv;
       env.time = time;
-      env.flash = flash;
+      env.flash = vfxFlash;
       env.keyDir.copy(this.sunDir);
       env.keyColor.copy(DUEL_KEY_COLOR);
       env.rimDir.copy(DUEL_MOON_DIR);
       env.rimColor.copy(DUEL_RIM_COLOR);
       env.ambient.copy(DUEL_AMBIENT);
       env.fogColor.copy(this.fog.color);
-      env.fogDensity = 0.0018;
+      env.fogDensity = tempest ? 0.0018 * 1.3 : 0.0018;
       env.flashColor.copy(DUEL_FLASH_COLOR);
       const place = (vis: TallShipVisual, s: ShipState): void => {
         const sink = s.sinkT;
+        const rec = this.recoil[s.side === 'player' ? 0 : 1];
         const g = vis.group;
-        g.position.set(s.x, s.y - sink * sink * 24, s.z);
+        g.position.set(s.x, s.y - sink * sink * 24 + rec.y, s.z);
         g.rotation.y = s.yaw;
-        g.rotation.x = -s.pitch + sink * 0.35;
-        g.rotation.z = s.roll + sink * 1.15 * (s.side === 'player' ? 1 : -1);
+        g.rotation.x = -(s.pitch + rec.pitch) + sink * 0.35;
+        g.rotation.z = s.roll + rec.roll + sink * 1.15 * (s.side === 'player' ? 1 : -1);
         g.visible = sink < 0.99;
-        vis.update(env, s.dead ? 0 : s.speed, s.hull / 100);
+        vis.update(env, s.dead ? 0 : s.speed, s.hull / (s.hullMax || 100));
       };
       place(this.duelShips.player, p);
       place(this.duelShips.enemy, e);
+      if (fuseLit) {
+        const hz = 2.2 + 3.2 * fuseUrgency;
+        const pulse = 0.5 + 0.5 * Math.sin(time * hz * Math.PI * 2);
+        this.duelShips.enemy.setFuseGlow(pulse * (0.45 + 0.55 * fuseUrgency));
+      } else {
+        this.duelShips.enemy.setFuseGlow(0);
+        this.enemyFuseAccum = 0;
+      }
     }
 
     // Storm wall alert + lightning bolt fade.
     if (this.stormWallUniforms) {
       const pr = Math.hypot(p.x, p.z);
+      const alert = Math.max(0, Math.min(1, (pr - (ARENA_RADIUS - 70)) / 60));
       this.stormWallUniforms.uTime.value = time;
-      this.stormWallUniforms.uAlert.value = Math.max(0, Math.min(1, (pr - (ARENA_RADIUS - 70)) / 60));
-      this.stormWallUniforms.uFlash.value = flash;
+      this.stormWallUniforms.uAlert.value = tempest ? Math.min(1, alert * 1.3) : alert;
+      this.stormWallUniforms.uFlash.value = vfxFlash;
       this.stormWallUniforms.uFogColor.value.copy(this.fog.color);
     }
     if (this.boltTimer > 0 && this.bolt && this.boltMat) {
@@ -1448,6 +1535,26 @@ export class GameView {
         }
       }
 
+      // Cinder fuse telegraph: sparks/flame/smoke on the enemy deck at 12-20Hz scaled by urgency.
+      if (fuseLit && !e.dead) {
+        this.enemyFuseAccum += (12 + 8 * fuseUrgency) * dt;
+        const sx = Math.sin(e.yaw);
+        const sz = Math.cos(e.yaw);
+        const wx = Math.cos(e.yaw);
+        const wz = -Math.sin(e.yaw);
+        while (this.enemyFuseAccum >= 1) {
+          this.enemyFuseAccum -= 1;
+          const fwd = -3 + Math.random() * 6;
+          const lat = (Math.random() - 0.5) * 3.2;
+          const bx = e.x + sx * fwd + wx * lat;
+          const bz = e.z + sz * fwd + wz * lat;
+          fxs.flame(bx, e.y + 3.4 + Math.random() * 1.4, bz, 0.65 + 0.65 * fuseUrgency);
+          if (Math.random() < 0.4) fxs.smokePuff(bx, e.y + 4.9, bz, 0.12, 0.85 + 0.4 * fuseUrgency);
+        }
+      } else {
+        this.enemyFuseAccum = 0;
+      }
+
       // Point light pool: 2 muzzle flashes + 2 deck fires.
       for (let i = 0; i < 2; i++) {
         const ship = i === 0 ? p : e;
@@ -1460,7 +1567,7 @@ export class GameView {
           const lx = Math.cos(ship.yaw) * this.duelCamSide;
           const lz = -Math.sin(ship.yaw) * this.duelCamSide;
           fl.position.set(ship.x + lx * 6 + sx * 2, ship.y + 2.0, ship.z + lz * 6 + sz * 2);
-          fl.intensity = 150 * (this.muzzleLightT[idx] / 0.1);
+          fl.intensity = 150 * this.muzzleLightPower[idx] * (this.muzzleLightT[idx] / 0.1);
         }
       }
       for (let i = 0; i < 2; i++) {

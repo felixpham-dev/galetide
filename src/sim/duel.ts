@@ -23,17 +23,112 @@ export const SINK_TIME = 2.2;
 export const AI_TICK = 0.2;
 export const AI_REACTION = 0.9;
 export const START_DISTANCE = 110;
-export const SHIP_COLLISION_DIST = 24;
+export const SHIP_COLLISION_DIST = 27;
 export const SHIP_HIT_RADIUS = 4;
 export const SHIP_HIT_OFFSETS = [-10, 0, 10] as const;
 const HULL_HALF_LENGTH = 14;
 const HULL_HALF_BEAM = 4;
 const MUZZLE_HEIGHT = 1.5;
 const GUN_OFFSETS = [-5.25, -1.75, 1.75, 5.25] as const;
+export const DOUBLE_GUNS = 8;
+export const DOUBLE_DAMAGE = 5;
+export const DOUBLE_RELOAD = 7.5;
+export const DOUBLE_SPREAD = (6.5 * Math.PI) / 180;
+export const DOUBLE_HOLD_TIME = 0.45;
+export const RAKE_DAMAGE_MULT = 1.5;
+export const RAKE_ANGLE = (35 * Math.PI) / 180;
+export const LOW_HULL_TEMPEST = 30;
+export const LOW_HULL_FRACTION = 0.3;
+export const LOW_HULL_RELOAD_MULT = 0.76;
+export const CINDER_FUSE_TIME = 2.5;
+export const CINDER_FUSE_DIST = 30;
+export const CINDER_BLAST_RADIUS = 35;
+export const CINDER_BLAST_DAMAGE = 35;
 
 export type ShipSide = 'player' | 'enemy';
 /** Port = +1 (left of the ship, world +x at yaw 0), starboard = -1. */
 export type BroadsideSide = 1 | -1;
+
+export type EnemyKind = 'duel' | 'cinder' | 'longtom' | 'barnacle';
+
+export interface EnemyPreset {
+  kind: EnemyKind;
+  hull: number;
+  speed: number;
+  turn: number;
+  reload: number;
+  damage: number;
+  react: number;
+  minRange: number;
+  maxRange: number;
+  supportsDouble: boolean;
+}
+
+export const ENEMY_PRESETS: Record<EnemyKind, EnemyPreset> = {
+  duel: {
+    kind: 'duel',
+    hull: HULL_MAX,
+    speed: SHIP_SPEED_MAX,
+    turn: SHIP_TURN_RATE,
+    reload: BROADSIDE_RELOAD,
+    damage: BALL_DAMAGE,
+    react: AI_REACTION,
+    minRange: BROADSIDE_MIN_RANGE,
+    maxRange: BROADSIDE_MAX_RANGE,
+    supportsDouble: true,
+  },
+  cinder: {
+    kind: 'cinder',
+    hull: 28,
+    speed: 11,
+    turn: (12 * Math.PI) / 180,
+    reload: 0,
+    damage: 0,
+    react: 0,
+    minRange: 0,
+    maxRange: 0,
+    supportsDouble: false,
+  },
+  longtom: {
+    kind: 'longtom',
+    hull: 100,
+    speed: 10,
+    turn: (11 * Math.PI) / 180,
+    reload: 6,
+    damage: 6,
+    react: 0.3,
+    minRange: 100,
+    maxRange: 170,
+    supportsDouble: false,
+  },
+  barnacle: {
+    kind: 'barnacle',
+    hull: 160,
+    speed: 6.5,
+    turn: (9 * Math.PI) / 180,
+    reload: 8,
+    damage: 9,
+    react: 1.4,
+    minRange: 25,
+    maxRange: 150,
+    supportsDouble: true,
+  },
+};
+
+export interface PlayerMods {
+  reloadMul: number;
+  turnMul: number;
+  firstHitHalf: boolean;
+}
+
+export const DEFAULT_PLAYER_MODS: PlayerMods = { reloadMul: 1, turnMul: 1, firstHitHalf: false };
+
+export interface DuelOptions {
+  enemyKind?: EnemyKind;
+  enemyHull?: number;
+  playerHull?: number;
+  playerMods?: Partial<PlayerMods>;
+}
 
 export interface ShipState {
   side: ShipSide;
@@ -45,6 +140,7 @@ export interface ShipState {
   throttle: number;
   rudder: number;
   hull: number;
+  hullMax: number;
   reloadPort: number;
   reloadStar: number;
   pitch: number;
@@ -61,6 +157,7 @@ export interface ShellState {
   vy: number;
   vz: number;
   owner: ShipSide;
+  damage: number;
   age: number;
 }
 
@@ -83,18 +180,26 @@ export interface DuelState {
   outcome: 'win' | 'lose' | null;
   outcomeT: number;
   ai: DuelAi;
+  preset: EnemyPreset;
+  mods: PlayerMods;
+  firstHitUsed: boolean;
+  enemyFuse: number;
 }
 
 export interface DuelInput {
   throttle: number;
   rudder: number;
   fire: boolean;
+  doubleShot?: boolean;
+  /** Pre-fight READY countdown: bob in place without AI/throttle movement. */
+  frozen?: boolean;
 }
 
 export interface DuelEvents {
-  fired: { owner: ShipSide; side: BroadsideSide; x: number; y: number; z: number }[];
-  hits: { x: number; y: number; z: number; target: ShipSide; damage: number }[];
+  fired: { owner: ShipSide; side: BroadsideSide; x: number; y: number; z: number; double: boolean }[];
+  hits: { x: number; y: number; z: number; target: ShipSide; damage: number; rake: boolean }[];
   splashes: { x: number; y: number; z: number; owner: ShipSide; near: boolean }[];
+  explosions: { x: number; y: number; z: number; owner: ShipSide; radius: number; damage: number; hit: boolean }[];
 }
 
 export interface BallisticSolution {
@@ -127,23 +232,48 @@ export function distanceBetween(a: ShipState, b: ShipState): number {
   return Math.hypot(b.x - a.x, b.z - a.z);
 }
 
-export function broadsideBears(ship: ShipState, tx: number, tz: number, side: BroadsideSide): boolean {
+function broadsideBearsRange(
+  ship: ShipState,
+  tx: number,
+  tz: number,
+  side: BroadsideSide,
+  minRange: number,
+  maxRange: number,
+): boolean {
   const dist = Math.hypot(tx - ship.x, tz - ship.z);
-  if (dist < BROADSIDE_MIN_RANGE || dist > BROADSIDE_MAX_RANGE) return false;
+  if (dist < minRange || dist > maxRange) return false;
   const ang = bearingTo(ship, tx, tz);
   const mag = Math.abs(ang);
   if (mag < BROADSIDE_MIN_ANGLE || mag > BROADSIDE_MAX_ANGLE) return false;
   return side === 1 ? ang > 0 : ang < 0;
 }
 
+export function broadsideBears(ship: ShipState, tx: number, tz: number, side: BroadsideSide): boolean {
+  return broadsideBearsRange(ship, tx, tz, side, BROADSIDE_MIN_RANGE, BROADSIDE_MAX_RANGE);
+}
+
 /** Best loaded side that currently bears on target; 0 if none. */
-export function pickFireSide(ship: ShipState, tx: number, tz: number): BroadsideSide | 0 {
-  if (ship.reloadPort <= 0 && broadsideBears(ship, tx, tz, 1)) return 1;
-  if (ship.reloadStar <= 0 && broadsideBears(ship, tx, tz, -1)) return -1;
+export function pickFireSide(
+  ship: ShipState,
+  tx: number,
+  tz: number,
+  minRange = BROADSIDE_MIN_RANGE,
+  maxRange = BROADSIDE_MAX_RANGE,
+): BroadsideSide | 0 {
+  if (ship.reloadPort <= 0 && broadsideBearsRange(ship, tx, tz, 1, minRange, maxRange)) return 1;
+  if (ship.reloadStar <= 0 && broadsideBearsRange(ship, tx, tz, -1, minRange, maxRange)) return -1;
   return 0;
 }
 
-function makeShip(side: ShipSide, x: number, z: number, yaw: number, waves: WaveSet, ampScale: number): ShipState {
+function makeShip(
+  side: ShipSide,
+  x: number,
+  z: number,
+  yaw: number,
+  waves: WaveSet,
+  ampScale: number,
+  hullMax: number = HULL_MAX,
+): ShipState {
   const ship: ShipState = {
     side,
     x,
@@ -153,7 +283,8 @@ function makeShip(side: ShipSide, x: number, z: number, yaw: number, waves: Wave
     speed: 0,
     throttle: 0,
     rudder: 0,
-    hull: HULL_MAX,
+    hull: hullMax,
+    hullMax,
     reloadPort: 0,
     reloadStar: 0,
     pitch: 0,
@@ -165,11 +296,23 @@ function makeShip(side: ShipSide, x: number, z: number, yaw: number, waves: Wave
   return ship;
 }
 
-export function makeDuel(waves: WaveSet, seed: number): DuelState {
+export function makeDuel(waves: WaveSet, seed: number, opts: DuelOptions = {}): DuelState {
   const half = START_DISTANCE / 2;
   const ampScale = 0.9;
-  const player = makeShip('player', 0, -half, 0, waves, ampScale);
-  const enemy = makeShip('enemy', 0, half, Math.PI, waves, ampScale);
+  const preset = ENEMY_PRESETS[opts.enemyKind ?? 'duel'];
+  const reloadMul = opts.playerMods?.reloadMul;
+  const turnMul = opts.playerMods?.turnMul;
+  const mods: PlayerMods = {
+    reloadMul: Number.isFinite(reloadMul) ? (reloadMul as number) : DEFAULT_PLAYER_MODS.reloadMul,
+    turnMul: Number.isFinite(turnMul) ? (turnMul as number) : DEFAULT_PLAYER_MODS.turnMul,
+    firstHitHalf: opts.playerMods?.firstHitHalf ?? DEFAULT_PLAYER_MODS.firstHitHalf,
+  };
+  const player = makeShip('player', 0, -half, 0, waves, ampScale, HULL_MAX);
+  const enemy = makeShip('enemy', 0, half, Math.PI, waves, ampScale, preset.hull);
+  const playerHull = opts.playerHull ?? HULL_MAX;
+  const enemyHull = opts.enemyHull ?? preset.hull;
+  player.hull = Number.isFinite(playerHull) ? clamp(playerHull, 1, HULL_MAX) : HULL_MAX;
+  enemy.hull = Number.isFinite(enemyHull) ? clamp(enemyHull, 1, preset.hull) : preset.hull;
   player.throttle = 0.5;
   return {
     t: 0,
@@ -182,11 +325,27 @@ export function makeDuel(waves: WaveSet, seed: number): DuelState {
     outcome: null,
     outcomeT: 0,
     ai: { state: 'approach', tick: 0, react: 0 },
+    preset,
+    mods,
+    firstHitUsed: false,
+    enemyFuse: -1,
   };
 }
 
 export function emptyEvents(): DuelEvents {
-  return { fired: [], hits: [], splashes: [] };
+  return { fired: [], hits: [], splashes: [], explosions: [] };
+}
+
+/** Small-hull enemies (Cinder 28) shouldn't start "low" at full health. */
+export function lowHullThreshold(ship: ShipState): number {
+  return Math.min(LOW_HULL_TEMPEST, ship.hullMax * LOW_HULL_FRACTION);
+}
+
+export function lowHullTempestActive(duel: DuelState): boolean {
+  return (
+    (!duel.player.dead && duel.player.hull <= lowHullThreshold(duel.player)) ||
+    (!duel.enemy.dead && duel.enemy.hull <= lowHullThreshold(duel.enemy))
+  );
 }
 
 function fitBuoyancy(ship: ShipState, waves: WaveSet, t: number, ampScale: number, blend: number): void {
@@ -208,13 +367,21 @@ function fitBuoyancy(ship: ShipState, waves: WaveSet, t: number, ampScale: numbe
   ship.y = cy;
 }
 
-function advanceShip(ship: ShipState, dt: number, waves: WaveSet, t: number, ampScale: number): void {
-  const target = clamp(ship.throttle, 0, 1) * SHIP_SPEED_MAX;
+function advanceShip(
+  ship: ShipState,
+  dt: number,
+  waves: WaveSet,
+  t: number,
+  ampScale: number,
+  maxSpeed: number,
+  turnRate: number,
+): void {
+  const target = clamp(ship.throttle, 0, 1) * maxSpeed;
   if (ship.speed < target) ship.speed = Math.min(target, ship.speed + SHIP_ACCEL * dt);
   else ship.speed = Math.max(target, ship.speed - SHIP_DECEL * dt);
   // Rudder authority fades at very low speed so a stopped ship still turns, slowly.
   const authority = clamp(ship.speed / 4, 0.25, 1);
-  ship.yaw = wrapAngle(ship.yaw + clamp(ship.rudder, -1, 1) * SHIP_TURN_RATE * authority * dt);
+  ship.yaw = wrapAngle(ship.yaw + clamp(ship.rudder, -1, 1) * turnRate * authority * dt);
   const fx = Math.sin(ship.yaw);
   const fz = Math.cos(ship.yaw);
   ship.x += fx * ship.speed * dt;
@@ -265,11 +432,37 @@ export function solveBallistic(
   return { vx: (dx / h) * vh, vy, vz: (dz / h) * vh, time: h / vh };
 }
 
-function fireBroadside(duel: DuelState, ship: ShipState, side: BroadsideSide, events: DuelEvents): void {
-  if (side === 1) ship.reloadPort = BROADSIDE_RELOAD;
-  else ship.reloadStar = BROADSIDE_RELOAD;
+function fireBroadside(
+  duel: DuelState,
+  ship: ShipState,
+  side: BroadsideSide,
+  events: DuelEvents,
+  double = false,
+): void {
+  const isPlayer = ship.side === 'player';
+  const lowHull = !isPlayer && ship.hull <= lowHullThreshold(ship) ? LOW_HULL_RELOAD_MULT : 1;
+  let reload: number;
+  if (isPlayer) {
+    reload = (double ? DOUBLE_RELOAD : BROADSIDE_RELOAD) * duel.mods.reloadMul;
+  } else {
+    reload = double
+      ? duel.preset.reload * (DOUBLE_RELOAD / BROADSIDE_RELOAD) * lowHull
+      : duel.preset.reload * lowHull;
+  }
+  if (side === 1) ship.reloadPort = reload;
+  else ship.reloadStar = reload;
 
-  const target = ship.side === 'player' ? duel.enemy : duel.player;
+  const baseDamage = isPlayer
+    ? double
+      ? DOUBLE_DAMAGE
+      : BALL_DAMAGE
+    : double
+      ? (duel.preset.damage * DOUBLE_DAMAGE) / BALL_DAMAGE
+      : duel.preset.damage;
+  const spread = double ? DOUBLE_SPREAD : SHELL_SPREAD;
+  const totalShots = double ? DOUBLE_GUNS : GUNS_PER_SIDE;
+
+  const target = isPlayer ? duel.enemy : duel.player;
   const fx = Math.sin(ship.yaw);
   const fz = Math.cos(ship.yaw);
   const lx = Math.cos(ship.yaw) * side;
@@ -280,8 +473,8 @@ function fireBroadside(duel: DuelState, ship: ShipState, side: BroadsideSide, ev
   let mx = 0;
   let my = 0;
   let mz = 0;
-  for (let g = 0; g < GUNS_PER_SIDE; g++) {
-    const off = GUN_OFFSETS[g];
+  for (let g = 0; g < totalShots; g++) {
+    const off = GUN_OFFSETS[double ? g >> 1 : g];
     mx = ship.x + lx * (HULL_HALF_BEAM + 0.4) + fx * off;
     my = ship.y + MUZZLE_HEIGHT;
     mz = ship.z + lz * (HULL_HALF_BEAM + 0.4) + fz * off;
@@ -294,16 +487,16 @@ function fireBroadside(duel: DuelState, ship: ShipState, side: BroadsideSide, ev
     const sol = solveBallistic(mx, my, mz, ax, ay, az, SHELL_SPEED);
     if (!sol) continue;
     // Deterministic spread around the ballistic solution.
-    const yawSpread = (duel.rnd() * 2 - 1) * SHELL_SPREAD;
-    const pitchSpread = (duel.rnd() * 2 - 1) * SHELL_SPREAD;
+    const yawSpread = (duel.rnd() * 2 - 1) * spread;
+    const pitchSpread = (duel.rnd() * 2 - 1) * spread;
     const cs = Math.cos(yawSpread);
     const sn = Math.sin(yawSpread);
     const vx = sol.vx * cs - sol.vz * sn;
     const vz = sol.vx * sn + sol.vz * cs;
     const vh = Math.hypot(vx, vz);
     const vy = sol.vy + vh * Math.tan(pitchSpread);
-    duel.shells.push({ x: mx, y: my, z: mz, vx, vy, vz, owner: ship.side, age: 0 });
-    if (g === 0) events.fired.push({ owner: ship.side, side, x: mx, y: my, z: mz });
+    duel.shells.push({ x: mx, y: my, z: mz, vx, vy, vz, owner: ship.side, damage: baseDamage, age: 0 });
+    if (g === 0) events.fired.push({ owner: ship.side, side, x: mx, y: my, z: mz, double });
   }
 }
 
@@ -337,16 +530,24 @@ function segmentHitsSphere(
   return t >= 0 && t <= 1;
 }
 
-function shellHitsShip(shell: ShellState, ox: number, oy: number, oz: number, ship: ShipState): boolean {
+function shellHitsShip(shell: ShellState, ox: number, oy: number, oz: number, ship: ShipState): number | null {
   const fx = Math.sin(ship.yaw);
   const fz = Math.cos(ship.yaw);
   const cy = ship.y + MUZZLE_HEIGHT;
   for (const off of SHIP_HIT_OFFSETS) {
     if (segmentHitsSphere(ox, oy, oz, shell.x, shell.y, shell.z, ship.x + fx * off, cy, ship.z + fz * off, SHIP_HIT_RADIUS)) {
-      return true;
+      return off;
     }
   }
-  return false;
+  return null;
+}
+
+function applyFirstHitGuard(duel: DuelState, target: ShipState, raw: number): number {
+  if (target.side === 'player' && duel.mods.firstHitHalf && !duel.firstHitUsed && raw > 0) {
+    duel.firstHitUsed = true;
+    return Math.max(1, Math.round(raw * 0.5));
+  }
+  return raw;
 }
 
 function updateShells(duel: DuelState, dt: number, events: DuelEvents): void {
@@ -365,12 +566,27 @@ function updateShells(duel: DuelState, dt: number, events: DuelEvents): void {
     let consumed = false;
     if (targetable) {
       const target = sh.owner === 'player' ? duel.enemy : duel.player;
-      if (!target.dead && shellHitsShip(sh, ox, oy, oz, target)) {
-        target.hull = Math.max(0, target.hull - BALL_DAMAGE);
-        events.hits.push({ x: sh.x, y: sh.y, z: sh.z, target: target.side, damage: BALL_DAMAGE });
+      const off = target.dead ? null : shellHitsShip(sh, ox, oy, oz, target);
+      if (off !== null) {
+        let raw = sh.damage;
+        let rake = false;
+        if (off !== 0) {
+          const tfx = Math.sin(target.yaw);
+          const tfz = Math.cos(target.yaw);
+          const vh = Math.hypot(sh.vx, sh.vz);
+          // A bow/stern hit whose shell runs along the hull axis is a raking shot.
+          if (vh > 1e-9 && Math.abs((sh.vx * tfx + sh.vz * tfz) / vh) >= Math.cos(RAKE_ANGLE)) {
+            rake = true;
+            raw = Math.round(sh.damage * RAKE_DAMAGE_MULT);
+          }
+        }
+        const damage = applyFirstHitGuard(duel, target, raw);
+        target.hull = Math.max(0, target.hull - damage);
+        events.hits.push({ x: sh.x, y: sh.y, z: sh.z, target: target.side, damage, rake });
         if (target.hull <= 0) {
           target.dead = true;
           target.sinkT = 0;
+          if (target.side === 'enemy') duel.enemyFuse = -1;
         }
         consumed = true;
       }
@@ -398,6 +614,7 @@ function steerTo(ship: ShipState, desiredYaw: number): void {
 function updateAi(duel: DuelState, dt: number): void {
   const enemy = duel.enemy;
   const player = duel.player;
+  const kind = duel.preset.kind;
   duel.ai.tick -= dt;
   if (duel.ai.tick > 0) return;
   duel.ai.tick += AI_TICK;
@@ -414,6 +631,13 @@ function updateAi(duel: DuelState, dt: number): void {
     return;
   }
 
+  if (kind === 'cinder') {
+    duel.ai.state = 'approach';
+    steerTo(enemy, toTarget);
+    enemy.throttle = duel.enemyFuse >= 0 ? 0 : 1;
+    return;
+  }
+
   // Prefer the side the target is already on (no needless 180s); only swap to the other
   // loaded battery when the preferred one is still reloading.
   const ang = bearingTo(enemy, player.x, player.z);
@@ -423,6 +647,45 @@ function updateAi(duel: DuelState, dt: number): void {
   const side: BroadsideSide =
     preferReload > otherReload + 0.05 && otherReload <= 0 ? ((-preferSide) as BroadsideSide) : preferSide;
   const anyLoaded = enemy.reloadPort <= 0 || enemy.reloadStar <= 0;
+
+  if (kind === 'longtom') {
+    if (dist > 165) {
+      duel.ai.state = 'approach';
+      steerTo(enemy, toTarget);
+      enemy.throttle = 1;
+      return;
+    }
+    if (duel.ai.state === 'approach') {
+      steerTo(enemy, toTarget);
+      enemy.throttle = 1;
+      duel.ai.state = 'broadside';
+      return;
+    }
+    if (duel.ai.state === 'broadside') {
+      if (!anyLoaded) {
+        duel.ai.state = 'cross';
+        steerTo(enemy, toTarget);
+        enemy.throttle = 0.5;
+        return;
+      }
+      steerTo(enemy, toTarget - preferSide * (Math.PI / 2));
+      enemy.throttle = dist < 130 ? 0 : dist > 150 ? 0.85 : 0.4;
+      return;
+    }
+    steerTo(enemy, toTarget);
+    enemy.throttle = 0.5;
+    if (anyLoaded) duel.ai.state = 'broadside';
+    return;
+  }
+
+  if (kind === 'barnacle') {
+    // Never crosses or falls back to bow-on approach; at long range angle toward the broadside arc edge to keep closing.
+    duel.ai.state = 'broadside';
+    const offset = dist > 160 ? Math.PI / 3 : Math.PI / 2;
+    steerTo(enemy, toTarget - preferSide * offset);
+    enemy.throttle = dist > 110 ? 0.85 : dist < 70 ? 0.35 : 0.55;
+    return;
+  }
 
   if (duel.ai.state === 'approach') {
     steerTo(enemy, toTarget);
@@ -452,9 +715,47 @@ function updateAi(duel: DuelState, dt: number): void {
   }
 }
 
+function updateCinderFuse(duel: DuelState, dt: number, events: DuelEvents): void {
+  const { player, enemy } = duel;
+  if (enemy.dead) return;
+  if (duel.enemyFuse < 0) {
+    if (Math.hypot(player.x - enemy.x, player.z - enemy.z) <= CINDER_FUSE_DIST) {
+      duel.enemyFuse = CINDER_FUSE_TIME;
+    }
+  }
+  if (duel.enemyFuse >= 0 && !enemy.dead) {
+    duel.enemyFuse = Math.max(0, duel.enemyFuse - dt);
+    if (duel.enemyFuse === 0) {
+      const hit = Math.hypot(player.x - enemy.x, player.z - enemy.z) <= CINDER_BLAST_RADIUS;
+      const raw = hit ? CINDER_BLAST_DAMAGE : 0;
+      const damage = applyFirstHitGuard(duel, player, raw);
+      if (hit) {
+        player.hull = Math.max(0, player.hull - damage);
+        if (player.hull <= 0) {
+          player.dead = true;
+          player.sinkT = 0;
+        }
+      }
+      events.explosions.push({
+        x: enemy.x,
+        y: enemy.y,
+        z: enemy.z,
+        owner: 'enemy',
+        radius: CINDER_BLAST_RADIUS,
+        damage,
+        hit,
+      });
+      duel.enemyFuse = -1;
+      enemy.hull = 0;
+      enemy.dead = true;
+      enemy.sinkT = 0;
+    }
+  }
+}
+
 export function stepDuel(duel: DuelState, input: DuelInput, dt: number): DuelEvents {
   const events = emptyEvents();
-  const { waves, ampScale, player, enemy } = duel;
+  const { waves, ampScale, player, enemy, preset } = duel;
 
   if (duel.outcome !== null) {
     duel.outcomeT += dt;
@@ -467,11 +768,17 @@ export function stepDuel(duel: DuelState, input: DuelInput, dt: number): DuelEve
 
   duel.t += dt;
 
+  if (input.frozen) {
+    fitBuoyancy(player, waves, duel.t, ampScale, 1);
+    fitBuoyancy(enemy, waves, duel.t, ampScale, 1);
+    return events;
+  }
+
   player.throttle = clamp(input.throttle, 0, 1);
   player.rudder = clamp(input.rudder, -1, 1);
-  advanceShip(player, dt, waves, duel.t, ampScale);
+  advanceShip(player, dt, waves, duel.t, ampScale, SHIP_SPEED_MAX, SHIP_TURN_RATE * duel.mods.turnMul);
   updateAi(duel, dt);
-  advanceShip(enemy, dt, waves, duel.t, ampScale);
+  advanceShip(enemy, dt, waves, duel.t, ampScale, preset.speed, preset.turn);
 
   // Hulls push apart (no ramming damage in the greybox).
   const cdx = player.x - enemy.x;
@@ -496,24 +803,33 @@ export function stepDuel(duel: DuelState, input: DuelInput, dt: number): DuelEve
 
   if (input.fire) {
     const side = pickFireSide(player, enemy.x, enemy.z);
-    if (side !== 0) fireBroadside(duel, player, side, events);
+    if (side !== 0) fireBroadside(duel, player, side, events, input.doubleShot === true);
   }
 
   // AI fires after a short reaction delay once a loaded side bears.
-  const aiSide = pickFireSide(enemy, player.x, player.z);
-  if (aiSide !== 0) {
-    duel.ai.react += dt;
-    if (duel.ai.react >= AI_REACTION) {
-      fireBroadside(duel, enemy, aiSide, events);
+  if (preset.kind !== 'cinder') {
+    const aiSide = pickFireSide(enemy, player.x, player.z, preset.minRange, preset.maxRange);
+    if (aiSide !== 0) {
+      duel.ai.react += dt;
+      if (duel.ai.react >= preset.react) {
+        const dist = Math.hypot(player.x - enemy.x, player.z - enemy.z);
+        const doubleShot =
+          preset.supportsDouble && dist < 65 && Math.min(player.reloadPort, player.reloadStar) > 1.2;
+        fireBroadside(duel, enemy, aiSide, events, doubleShot);
+        duel.ai.react = 0;
+      }
+    } else {
       duel.ai.react = 0;
     }
-  } else {
-    duel.ai.react = 0;
   }
 
   updateShells(duel, dt, events);
+  if (preset.kind === 'cinder') updateCinderFuse(duel, dt, events);
 
-  if (enemy.dead) {
+  if (player.dead && enemy.dead) {
+    duel.outcome = 'lose';
+    duel.outcomeT = 0;
+  } else if (enemy.dead) {
     duel.outcome = 'win';
     duel.outcomeT = 0;
   } else if (player.dead) {
