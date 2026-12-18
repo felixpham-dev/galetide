@@ -472,6 +472,10 @@ export class GameView {
 
   private waves: WaveSet;
   private duelShips: { player: TallShipVisual; enemy: TallShipVisual } | null = null;
+  private duelGhost: TallShipVisual | null = null;
+  private duelGhostMat: THREE.MeshBasicMaterial | null = null;
+  private duelGhostLineMat: THREE.LineBasicMaterial | null = null;
+  private duelGhostSample: GhostSample | null = null;
   private shellPool: THREE.Mesh[] = [];
   private wakeAccumDuel = [0, 0];
   private sprayAccumDuel = [0, 0];
@@ -1213,6 +1217,8 @@ export class GameView {
     this.duelLow = !!opts.low;
     this.boat.group.visible = false;
     this.ghost.group.visible = false;
+    this.duelGhostSample = null;
+    if (this.duelGhost) this.duelGhost.group.visible = false;
     this.closeout.visible = false;
     for (const b of this.lowBuoys) b.visible = false;
     for (const r of this.highRings) r.visible = false;
@@ -1243,6 +1249,44 @@ export class GameView {
     this.scene.add(player.group);
     this.scene.add(enemy.group);
     this.duelShips = { player, enemy };
+
+    // Read-only spectral replay of the recorded player path (shared basic materials, no textures/shadows).
+    this.duelGhostMat = new THREE.MeshBasicMaterial({
+      color: 0x7fe9ff,
+      transparent: true,
+      opacity: 0.26,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    this.duelGhostLineMat = new THREE.LineBasicMaterial({
+      color: 0x7fe9ff,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const ghostMat = this.duelGhostMat;
+    const ghostLineMat = this.duelGhostLineMat;
+    const duelGhost = createTallShip('player');
+    duelGhost.group.traverse((obj) => {
+      if ((obj as THREE.Sprite).isSprite) {
+        obj.visible = false;
+        return;
+      }
+      if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh;
+        mesh.material = ghostMat;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+      } else if ((obj as THREE.Line).isLine) {
+        (obj as THREE.Line).material = ghostLineMat;
+      }
+    });
+    duelGhost.group.visible = false;
+    this.scene.add(duelGhost.group);
+    this.duelGhost = duelGhost;
+
     this.setDuelEnemyKind('duel');
 
     if (opts.postfx !== false) {
@@ -1481,6 +1525,8 @@ export class GameView {
   }
 
   resetDuelFx(): void {
+    if (this.duelGhost) this.duelGhost.group.visible = false;
+    this.duelGhostSample = null;
     this.fx?.reset();
     this.wakeAccumDuel = [0, 0];
     this.sprayAccumDuel = [0, 0];
@@ -1515,6 +1561,13 @@ export class GameView {
     this.duelShips?.enemy.setEnemyKind(kind);
     this.enemyFuseAccum = 0;
     this.duelShips?.enemy.setFuseGlow(0);
+  }
+
+  setDuelGhost(sample: GhostSample | null): void {
+    this.duelGhostSample = sample
+      ? { x: sample.x, y: sample.y, z: sample.z, yaw: sample.yaw, pitch: sample.pitch, roll: sample.roll }
+      : null;
+    if (!sample && this.duelGhost) this.duelGhost.group.visible = false;
   }
 
   duelRecoil(ship: ShipState, strength = 1, side?: BroadsideSide): void {
@@ -1810,6 +1863,19 @@ export class GameView {
       };
       place(this.duelShips.player, p);
       place(this.duelShips.enemy, e);
+      if (this.duelGhost) {
+        const gs = this.duelGhostSample;
+        const g = this.duelGhost.group;
+        if (gs) {
+          g.visible = true;
+          g.position.set(gs.x, gs.y, gs.z);
+          g.rotation.y = gs.yaw;
+          g.rotation.x = -gs.pitch;
+          g.rotation.z = gs.roll;
+        } else {
+          g.visible = false;
+        }
+      }
       if (fuseLit) {
         const hz = 2.2 + 3.2 * fuseUrgency;
         const pulse = 0.5 + 0.5 * Math.sin(time * hz * Math.PI * 2);

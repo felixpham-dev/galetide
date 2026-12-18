@@ -67,6 +67,25 @@ import {
   GHOST_HZ,
   type GhostSample,
 } from '../src/sim/ghost.ts';
+import {
+  DUEL_CHALLENGE_MAX_URL,
+  DUEL_DAILY_KEY,
+  DUEL_GHOST_MAX_SAMPLES,
+  DUEL_GHOST_VERSION,
+  buildChallengeUrl,
+  compareDuelResults,
+  currentDailyStreak,
+  dailyDateLabel,
+  decodeDuelChallenge,
+  emptyDailyState,
+  formatResultParam,
+  ghostSampleFromShip,
+  normalizeDailyState,
+  parseResultParam,
+  prevUtcDay,
+  recordDailyResult,
+  type DuelOutcomeMeta,
+} from '../src/sim/duelGhost.ts';
 import { makeParGhost } from '../src/sim/par.ts';
 import {
   checkRocks,
@@ -437,6 +456,169 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   }
   const longCode = await encodeGhost(long, 90);
   ok(longCode.length < 4000, `90 s ghost code compact (${longCode.length} chars)`);
+}
+
+// --- duel ghost + daily duel helpers ---
+{
+  ok(DUEL_GHOST_VERSION === 1, 'duel ghost version');
+  ok(DUEL_GHOST_MAX_SAMPLES === 1500, 'duel ghost max samples');
+  ok(DUEL_DAILY_KEY === 'galetide.duel.daily', 'duel daily key');
+  ok(dailySeed(new Date(Date.UTC(2026, 11, 15, 0, 0))) === 20261215, 'dailySeed standard matches UTC date');
+  ok(dailySeed(new Date(Date.UTC(2024, 1, 29, 23, 59))) === 20240229, 'dailySeed leap day');
+
+  ok(dailyDateLabel(20261215) === '2026-12-15', 'dailyDateLabel valid');
+  ok(dailyDateLabel(20260101) === '2026-01-01', 'dailyDateLabel pads month/day');
+  ok(dailyDateLabel(20240229) === '2024-02-29', 'dailyDateLabel leap day');
+  ok(dailyDateLabel(20260229) === null, 'dailyDateLabel rejects non-leap Feb 29');
+  ok(dailyDateLabel(20260230) === null, 'dailyDateLabel rejects Feb 30');
+  ok(dailyDateLabel(20261301) === null, 'dailyDateLabel rejects month 13');
+  ok(dailyDateLabel(0) === null && dailyDateLabel(-1) === null && dailyDateLabel(20261215.5) === null, 'dailyDateLabel rejects invalid numbers');
+
+  ok(prevUtcDay(20260301) === 20260228, 'prevUtcDay month boundary');
+  ok(prevUtcDay(20240301) === 20240229, 'prevUtcDay leap year boundary');
+  ok(prevUtcDay(20260101) === 20251231, 'prevUtcDay year boundary');
+  ok(prevUtcDay(20261231) === 20261230, 'prevUtcDay same month');
+  ok(prevUtcDay(20260230) === 0 && prevUtcDay(0) === 0, 'prevUtcDay invalid seed returns 0');
+
+  const empty = emptyDailyState();
+  ok(
+    empty.date === 0 && empty.attempts === 0 && empty.firstWin === null && empty.firstTime === null &&
+      empty.firstHull === null && empty.streak === 0 && empty.lastWinDate === null,
+    'emptyDailyState shape',
+  );
+  const snapshot = JSON.stringify(empty);
+  const day1 = recordDailyResult(empty, 20261215, 'win', 72.34, 99.6);
+  ok(JSON.stringify(empty) === snapshot, 'recordDailyResult does not mutate input');
+  ok(day1.counted && day1.state.date === 20261215, 'recordDailyResult first attempt counted');
+  ok(day1.state.attempts === 1 && day1.state.firstWin === true, 'recordDailyResult first attempt fields');
+  ok(day1.state.firstTime === 72.3 && day1.state.firstHull === 100, 'recordDailyResult rounds time/hull');
+  ok(day1.state.streak === 1 && day1.state.lastWinDate === 20261215, 'recordDailyResult first win streak');
+  const replay = recordDailyResult(day1.state, 20261215, 'lose', 12.3, 20);
+  ok(!replay.counted, 'recordDailyResult replay not counted');
+  ok(replay.state.attempts === 2, 'recordDailyResult replay increments attempts');
+  ok(
+    replay.state.firstWin === true && replay.state.firstTime === 72.3 && replay.state.firstHull === 100 &&
+      replay.state.streak === 1 && replay.state.lastWinDate === 20261215,
+    'recordDailyResult replay preserves first/streak fields',
+  );
+  ok(day1.state.attempts === 1, 'recordDailyResult replay does not mutate input');
+  const invalidDay = recordDailyResult(day1.state, 20260230, 'win', 10, 50);
+  ok(!invalidDay.counted && invalidDay.state.date === 20261215, 'recordDailyResult invalid day not counted');
+  const badNumbers = recordDailyResult(emptyDailyState(), 20261215, 'win', Number.NaN, Number.POSITIVE_INFINITY);
+  ok(badNumbers.counted && badNumbers.state.firstTime === 0 && badNumbers.state.firstHull === 0, 'recordDailyResult sanitizes non-finite numbers');
+
+  const day2 = recordDailyResult(day1.state, 20261216, 'win', 80, 60);
+  ok(day2.state.streak === 2 && day2.counted, 'streak increments on consecutive win day');
+  ok(currentDailyStreak(day2.state, 20261216) === 2, 'currentDailyStreak on played today');
+  ok(currentDailyStreak(day2.state, 20261217) === 2, 'currentDailyStreak carries to next day');
+  ok(currentDailyStreak(day2.state, 20261218) === 0, 'currentDailyStreak resets after missed day');
+  const day3Loss = recordDailyResult(day2.state, 20261217, 'lose', 40, 0);
+  ok(day3Loss.state.streak === 0 && day3Loss.state.firstWin === false && day3Loss.state.lastWinDate === 20261216, 'loss resets streak and keeps lastWinDate');
+  const gapWin = recordDailyResult(day1.state, 20261218, 'win', 70, 80);
+  ok(gapWin.state.streak === 1, 'streak resets after gap');
+  ok(currentDailyStreak(day3Loss.state, 20261217) === 0, 'currentDailyStreak shows zero after loss');
+
+  const corrupt = normalizeDailyState({
+    date: 20260230,
+    attempts: -3,
+    firstWin: 'yes',
+    firstTime: Number.NaN,
+    firstHull: Number.POSITIVE_INFINITY,
+    streak: 2.9,
+    lastWinDate: 20261301,
+  });
+  ok(
+    corrupt.date === 0 && corrupt.attempts === 0 && corrupt.firstWin === null &&
+      corrupt.firstTime === null && corrupt.firstHull === null && corrupt.streak === 2 && corrupt.lastWinDate === null,
+    'normalizeDailyState handles corrupt values',
+  );
+  const partial = normalizeDailyState({ date: 20261215, attempts: 3, firstWin: false, firstTime: 40.5, firstHull: 30, streak: 1, lastWinDate: 20261214 });
+  ok(
+    partial.date === 20261215 && partial.attempts === 3 && partial.firstWin === false &&
+      partial.firstTime === 40.5 && partial.firstHull === 30 && partial.streak === 1 && partial.lastWinDate === 20261214,
+    'normalizeDailyState preserves valid partial state',
+  );
+  ok(normalizeDailyState(null).date === 0 && normalizeDailyState('nope').attempts === 0, 'normalizeDailyState rejects primitives');
+
+  const meta: DuelOutcomeMeta = { outcome: 'win', time: 72.34, hull: 99.6, salvos: 5.2, hits: 3 };
+  const formatted = formatResultParam(meta);
+  ok(formatted === 'w72.3-100-5-3', `formatResultParam (${formatted})`);
+  assert.deepEqual(parseResultParam(formatted), { outcome: 'win', time: 72.3, hull: 100, salvos: 5, hits: 3 });
+  checks++;
+  const loseMeta: DuelOutcomeMeta = { outcome: 'lose', time: 30, hull: 0, salvos: 4, hits: 1 };
+  assert.deepEqual(parseResultParam(formatResultParam(loseMeta)), loseMeta);
+  checks++;
+  ok(parseResultParam('garbage') === null && parseResultParam('w72.3-100-5') === null, 'parseResultParam rejects malformed');
+  ok(parseResultParam('w-1-100-5-3') === null && parseResultParam(null) === null && parseResultParam('') === null, 'parseResultParam rejects bad/null');
+  ok(formatResultParam({ outcome: 'lose', time: Number.NaN, hull: -5, salvos: Number.POSITIVE_INFINITY, hits: 2.6 }) === 'l0.0-0-0-3', 'formatResultParam sanitizes bad numbers');
+
+  ok(compareDuelResults({ outcome: 'win', time: 50, hull: 10, salvos: 0, hits: 0 }, { outcome: 'lose', time: 10, hull: 100, salvos: 0, hits: 0 }) === 1, 'compare win beats lose');
+  ok(compareDuelResults({ outcome: 'lose', time: 10, hull: 100, salvos: 0, hits: 0 }, { outcome: 'win', time: 50, hull: 10, salvos: 0, hits: 0 }) === -1, 'compare lose worse than win');
+  ok(compareDuelResults({ outcome: 'win', time: 40, hull: 10, salvos: 0, hits: 0 }, { outcome: 'win', time: 50, hull: 90, salvos: 0, hits: 0 }) === 1, 'compare win lower time wins');
+  ok(compareDuelResults({ outcome: 'win', time: 40, hull: 80, salvos: 0, hits: 0 }, { outcome: 'win', time: 40, hull: 70, salvos: 0, hits: 0 }) === 1, 'compare win higher hull breaks time tie');
+  ok(compareDuelResults({ outcome: 'lose', time: 20, hull: 60, salvos: 0, hits: 0 }, { outcome: 'lose', time: 40, hull: 50, salvos: 0, hits: 0 }) === 1, 'compare lose higher hull wins');
+  ok(compareDuelResults({ outcome: 'lose', time: 50, hull: 60, salvos: 0, hits: 0 }, { outcome: 'lose', time: 40, hull: 60, salvos: 0, hits: 0 }) === 1, 'compare lose longer survival wins hull tie');
+  ok(compareDuelResults({ outcome: 'win', time: 10, hull: 50, salvos: 0, hits: 0 }, { outcome: 'win', time: 10, hull: 50, salvos: 0, hits: 0 }) === 0, 'compare tie returns 0');
+  ok(compareDuelResults({ outcome: 'win', time: Number.NaN, hull: 50, salvos: 0, hits: 0 }, { outcome: 'win', time: 5, hull: 50, salvos: 0, hits: 0 }) === 1, 'compare guards non-finite time');
+
+  const ship = ghostSampleFromShip({ x: 1, y: 2, z: 3, yaw: 4, pitch: 5, roll: 6, extra: 7 } as { x: number; y: number; z: number; yaw: number; pitch: number; roll: number });
+  assert.deepEqual(ship, { x: 1, y: 2, z: 3, yaw: 4, pitch: 5, roll: 6 });
+  checks++;
+  assert.deepEqual(ghostSampleFromShip({ x: Number.NaN, y: 1, z: Number.POSITIVE_INFINITY, yaw: 0, pitch: 0, roll: 0 }), { x: 0, y: 1, z: 0, yaw: 0, pitch: 0, roll: 0 });
+  checks++;
+
+  const duelSamples: GhostSample[] = [];
+  for (let i = 0; i < 30; i++) {
+    duelSamples.push({ x: i * 2, y: 1 + i * 0.05, z: -i * 1.5, yaw: i * 0.03, pitch: 0.01, roll: -0.02 });
+  }
+  const duelDuration = 5.8;
+  const duelCode = await encodeGhost(duelSamples, duelDuration);
+
+  const built = buildChallengeUrl('https://galetide.example/duel?foo=1#old', 20261215, meta, duelCode);
+  ok(built.ghostIncluded, 'buildChallengeUrl includes small ghost');
+  ok(built.length === built.url.length && built.length <= DUEL_CHALLENGE_MAX_URL, 'buildChallengeUrl returns length within limit');
+  const builtUrl = new URL(built.url);
+  ok(builtUrl.searchParams.get('seed') === '20261215', 'buildChallengeUrl sets seed param');
+  ok(builtUrl.searchParams.get('foo') === '1', 'buildChallengeUrl keeps other params');
+  ok(builtUrl.hash.includes('v=1') && builtUrl.hash.includes('r=w72.3-100-5-3') && builtUrl.hash.includes(`g=${duelCode}`), 'buildChallengeUrl hash compact');
+  const builtHash = builtUrl.hash;
+  ok(buildChallengeUrl('https://galetide.example/duel', 20261215, meta, null).ghostIncluded === false, 'buildChallengeUrl omits null ghost');
+
+  const huge = buildChallengeUrl('https://galetide.example/duel', 20261215, meta, 'x'.repeat(5000));
+  ok(!huge.ghostIncluded && huge.length <= DUEL_CHALLENGE_MAX_URL, 'buildChallengeUrl drops oversized ghost');
+  ok(huge.url.includes('seed=20261215') && new URL(huge.url).hash.includes('r=w72.3-100-5-3') && !new URL(huge.url).hash.includes('&g='), 'buildChallengeUrl keeps seed+result on ghost fallback');
+
+  const decoded = await decodeDuelChallenge(builtHash);
+  ok(decoded.version === 1 && decoded.versionOk, 'decodeDuelChallenge version ok');
+  ok(decoded.result !== null && decoded.result.outcome === 'win' && decoded.result.time === 72.3 && decoded.result.hull === 100, 'decodeDuelChallenge parses result');
+  ok(decoded.ghost !== null && decoded.ghostCode === duelCode && decoded.ghostDropped === null, 'decodeDuelChallenge roundtrip ghost');
+  if (decoded.ghost) {
+    ok(decoded.ghost.samples.length === duelSamples.length, 'decodeDuelChallenge ghost sample count');
+    approx(decoded.ghost.duration, duelDuration, 0.011, 'decodeDuelChallenge ghost duration');
+    ok(ghostAt(decoded.ghost, 0) !== null, 'decodeDuelChallenge ghost playable');
+  }
+  ok((await decodeDuelChallenge(builtHash.slice(1))).ghost !== null, 'decodeDuelChallenge tolerates missing leading #');
+
+  const wrongVersion = await decodeDuelChallenge(`#v=2&r=w72.3-100-5-3&g=${duelCode}`);
+  ok(!wrongVersion.versionOk && wrongVersion.version === 2, 'decodeDuelChallenge version mismatch detected');
+  ok(wrongVersion.ghost === null && wrongVersion.ghostCode === null && wrongVersion.ghostDropped === 'version', 'decodeDuelChallenge version mismatch drops ghost');
+  ok(wrongVersion.result !== null && wrongVersion.result.outcome === 'win', 'decodeDuelChallenge version mismatch keeps result');
+
+  const oversizedHash = `#v=1&r=w72.3-100-5-3&g=${'A'.repeat(DUEL_CHALLENGE_MAX_URL + 100)}`;
+  const oversize = await decodeDuelChallenge(oversizedHash);
+  ok(oversize.ghost === null && oversize.ghostDropped === 'length', 'decodeDuelChallenge oversized hash drops ghost');
+  ok(oversize.result !== null && oversize.result.time === 72.3, 'decodeDuelChallenge oversized hash keeps result');
+
+  const malformedGhost = await decodeDuelChallenge('#v=1&r=l30.0-40-2-1&g=not-a-ghost');
+  ok(malformedGhost.versionOk && malformedGhost.ghost === null && malformedGhost.ghostCode === null && malformedGhost.ghostDropped === 'invalid', 'decodeDuelChallenge malformed ghost invalid');
+  ok(malformedGhost.result !== null && malformedGhost.result.outcome === 'lose', 'decodeDuelChallenge malformed ghost keeps result');
+
+  const emptyDecoded = await decodeDuelChallenge('');
+  ok(emptyDecoded.version === null && emptyDecoded.versionOk === false && emptyDecoded.result === null && emptyDecoded.ghost === null && emptyDecoded.ghostDropped === null, 'decodeDuelChallenge empty returns null result');
+  const garbageDecoded = await decodeDuelChallenge('#not&a=challenge');
+  ok(garbageDecoded.version === null && garbageDecoded.result === null && garbageDecoded.ghost === null, 'decodeDuelChallenge garbage returns null result');
+  const resultOnly = await decodeDuelChallenge('#v=1&r=w55.5-70-3-2');
+  ok(resultOnly.versionOk && resultOnly.result !== null && resultOnly.ghost === null && resultOnly.ghostDropped === null, 'decodeDuelChallenge seed-only result');
 }
 
 // --- ONE WAVE surf mode ---

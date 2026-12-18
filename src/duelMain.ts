@@ -30,6 +30,24 @@ import {
   stageSeed,
   type RefitId,
 } from './sim/ladder.ts';
+import { dailySeed } from './sim/rng.ts';
+import { GHOST_HZ, encodeGhost, ghostAt, type Ghost, type GhostSample } from './sim/ghost.ts';
+import {
+  DUEL_DAILY_KEY,
+  DUEL_GHOST_MAX_SAMPLES,
+  buildChallengeUrl,
+  compareDuelResults,
+  currentDailyStreak,
+  dailyDateLabel,
+  decodeDuelChallenge,
+  emptyDailyState,
+  ghostSampleFromShip,
+  normalizeDailyState,
+  recordDailyResult,
+  type DecodedDuelChallenge,
+  type DuelDailyState,
+  type DuelOutcomeMeta,
+} from './sim/duelGhost.ts';
 
 const ids = {
   canvas: 'scene',
@@ -81,6 +99,13 @@ const ids = {
   refitPlated: 'refit-plated',
   refitHelm: 'refit-helm',
   duelAgain: 'duel-again',
+  modeTag: 'duel-mode-tag',
+  challengeBanner: 'challenge-banner',
+  resDaily: 'res-daily',
+  resChallenge: 'res-challenge',
+  shareBtn: 'share-btn',
+  postcardBtn: 'postcard-btn',
+  shareStatus: 'share-status',
 } as const;
 function el(id: keyof typeof ids): HTMLElement {
   const found = document.getElementById(ids[id]);
@@ -88,16 +113,21 @@ function el(id: keyof typeof ids): HTMLElement {
   return found;
 }
 
+const isRun =
+  document.body.dataset.mode === 'run' ||
+  location.pathname.replace(/\/+$/, '').endsWith('/run');
 const params = new URLSearchParams(location.search);
+const todaySeed = dailySeed();
 const seedParam = params.get('seed');
-const seed = seedParam && /^\d{1,9}$/.test(seedParam) ? parseInt(seedParam, 10) : 20261215;
+const seed =
+  seedParam && /^\d{1,9}$/.test(seedParam)
+    ? parseInt(seedParam, 10)
+    : (isRun ? 20261215 : todaySeed);
+const isDaily = !isRun && seed === todaySeed;
 const lowQuality =
   params.get('low') === '1' ||
   window.matchMedia('(pointer: coarse)').matches ||
   ((navigator as Navigator & { hardwareConcurrency?: number }).hardwareConcurrency ?? 8) <= 4;
-const isRun =
-  document.body.dataset.mode === 'run' ||
-  location.pathname.replace(/\/+$/, '').endsWith('/run');
 
 const waves = makeDuelWaveSet(seed);
 const view = new GameView(el('canvas') as unknown as HTMLCanvasElement, waves);
@@ -174,6 +204,288 @@ function persistRun(): void {
   writeStoredInt(RUN_STREAK_KEY, runStreak);
 }
 
+function readDailyState(): DuelDailyState {
+  try {
+    const raw = localStorage.getItem(DUEL_DAILY_KEY);
+    return raw ? normalizeDailyState(JSON.parse(raw)) : emptyDailyState();
+  } catch {
+    return emptyDailyState();
+  }
+}
+function persistDaily(): void {
+  try {
+    localStorage.setItem(DUEL_DAILY_KEY, JSON.stringify(dailyState));
+  } catch {
+    // Storage unavailable; daily state still lives in memory for this page.
+  }
+}
+
+let dailyState: DuelDailyState = readDailyState();
+let raceTime = 0;
+let ghostSamples: GhostSample[] = [];
+let ghostSampleAcc = 0;
+let ghostDuration = 0;
+let incoming: DecodedDuelChallenge = {
+  version: null,
+  versionOk: false,
+  result: null,
+  ghost: null,
+  ghostCode: null,
+  ghostDropped: null,
+};
+let incomingMeta: DuelOutcomeMeta | null = null;
+let incomingGhost: Ghost | null = null;
+let shareUrl = '';
+let shareUrlPromise: Promise<string> | null = null;
+let shareGhostIncluded = false;
+
+function updateModeTag(): void {
+  const tag = el('modeTag');
+  if (isRun) {
+    tag.hidden = true;
+    return;
+  }
+  tag.hidden = false;
+  if (isDaily) {
+    const label = dailyDateLabel(seed) ?? String(seed);
+    const streak = currentDailyStreak(dailyState, todaySeed);
+    tag.textContent = `DAILY DUEL · ${label}${streak > 0 ? ` · STREAK ${streak}` : ''}`;
+  } else {
+    tag.textContent = `BROADSIDE DUEL · SEED ${seed}`;
+  }
+  tag.classList.toggle('daily', isDaily);
+}
+
+function updateChallengeBanner(): void {
+  const b = el('challengeBanner');
+  if (isRun || (!incomingMeta && !incomingGhost)) {
+    b.hidden = true;
+    return;
+  }
+  let text = '';
+  if (incomingMeta) {
+    const m = incomingMeta;
+    text = `GHOST CHALLENGE — ${m.outcome === 'win' ? 'WIN' : 'LOSS'} · ${m.time.toFixed(1)}s · ${m.hull} HULL`;
+  } else {
+    text = 'GHOST CHALLENGE — REPLAY';
+  }
+  if (incomingGhost) text += ' · GHOST SHIP ABOARD';
+  else if (incoming.ghostDropped) text += ' · RESULT ONLY';
+  b.textContent = text;
+  b.hidden = false;
+}
+
+function currentMeta(outcome: 'win' | 'lose'): DuelOutcomeMeta {
+  return {
+    outcome,
+    time: raceTime,
+    hull: Math.max(0, Math.round(duel.player.hull)),
+    salvos,
+    hits,
+  };
+}
+
+function prepareShareLink(): void {
+  if (isRun || duel.outcome === null) {
+    shareUrl = '';
+    shareUrlPromise = null;
+    shareGhostIncluded = false;
+    return;
+  }
+  const meta = currentMeta(duel.outcome);
+  const base = `${location.origin}${location.pathname}`;
+  const fallback = buildChallengeUrl(base, seed, meta, null);
+  shareUrl = fallback.url;
+  shareGhostIncluded = false;
+  const samples = ghostSamples;
+  const duration = ghostDuration;
+  if (samples.length === 0) {
+    shareUrlPromise = Promise.resolve(fallback.url);
+    return;
+  }
+  shareUrlPromise = encodeGhost(samples, duration)
+    .catch(() => null)
+    .then((code) => {
+      const built = buildChallengeUrl(base, seed, meta, code);
+      shareUrl = built.url;
+      shareGhostIncluded = built.ghostIncluded;
+      return built.url;
+    });
+}
+
+async function copyShareLink(): Promise<void> {
+  const status = el('shareStatus');
+  if (!shareUrlPromise && !shareUrl) return;
+  const url = shareUrlPromise ? await shareUrlPromise : shareUrl;
+  if (!url) return;
+  const note = shareGhostIncluded ? 'with ghost' : 'seed + result only';
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url);
+      status.textContent = `Link copied (${url.length} chars, ${note})`;
+    } else {
+      status.textContent = url;
+    }
+  } catch {
+    status.textContent = url;
+  }
+}
+
+function wrapPosterText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+): number {
+  const words = text.split(' ');
+  let line = '';
+  let cy = y;
+  for (const word of words) {
+    const test = line ? `${line} ${word}` : word;
+    if (ctx.measureText(test).width > maxWidth && line) {
+      ctx.fillText(line, x, cy);
+      line = word;
+      cy += 42;
+    } else {
+      line = test;
+    }
+  }
+  if (line) ctx.fillText(line, x, cy);
+  return cy;
+}
+
+function makePostcard(): void {
+  const status = el('shareStatus');
+  const src = view.snapshot();
+  const w = 1200;
+  const h = 630;
+  const card = document.createElement('canvas');
+  card.width = w;
+  card.height = h;
+  const ctx = card.getContext('2d');
+  if (!ctx) {
+    status.textContent = 'Could not create poster in this browser.';
+    return;
+  }
+  ctx.fillStyle = '#081821';
+  ctx.fillRect(0, 0, w, h);
+  const sw = src.width;
+  const sh = src.height;
+  if (sw > 0 && sh > 0) {
+    const targetAspect = w / h;
+    let cw = sw;
+    let ch = sh;
+    let cx = 0;
+    let cy = 0;
+    if (sw / sh > targetAspect) {
+      cw = sh * targetAspect;
+      cx = (sw - cw) / 2;
+    } else {
+      ch = sw / targetAspect;
+      cy = (sh - ch) / 2;
+    }
+    try {
+      ctx.drawImage(src, cx, cy, cw, ch, 0, 0, w, h);
+    } catch {
+      // Keep the flat storm backdrop if the frame cannot be copied.
+    }
+  }
+
+  const grad = ctx.createLinearGradient(0, h * 0.28, 0, h);
+  grad.addColorStop(0, 'rgba(5,12,18,0)');
+  grad.addColorStop(0.55, 'rgba(5,12,18,0.72)');
+  grad.addColorStop(1, 'rgba(5,12,18,0.95)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.strokeStyle = 'rgba(255,209,102,0.55)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(22, 22, w - 44, h - 44);
+
+  const win = duel.outcome === 'win';
+  ctx.fillStyle = 'rgba(232,242,248,0.82)';
+  ctx.font = '700 22px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText('GALETIDE — LAST BROADSIDE', 56, 68);
+
+  ctx.save();
+  ctx.translate(w - 190, 96);
+  ctx.rotate(-0.09);
+  ctx.strokeStyle = win ? '#ffd166' : '#ff8a80';
+  ctx.fillStyle = win ? '#ffd166' : '#ff8a80';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(-140, -40, 280, 84);
+  ctx.font = '900 44px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(win ? 'WANTED' : 'SUNK', 0, 12);
+  ctx.restore();
+
+  const runStageInfo = isRun ? RUN_STAGES[runStage] : null;
+  let title = win ? 'ENEMY SHIP SUNK' : 'YOUR SHIP SANK';
+  let sub = win ? 'Brought to bay in the storm' : 'Lost beneath the swell';
+  if (runStageInfo) {
+    title = win ? `${runStageInfo.captain}` : `${runStageInfo.shipName}`;
+    sub = win ? `${runStageInfo.shipName} brought to bay` : `${runStageInfo.captain} holds the sea`;
+  }
+  ctx.fillStyle = win ? '#ffd166' : '#ff8a80';
+  ctx.font = '900 62px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(title, 56, 190);
+  ctx.fillStyle = '#e8f2f8';
+  ctx.font = '600 26px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(sub, 56, 234);
+
+  const hullLeft = Math.max(0, Math.round(duel.player.hull));
+  ctx.fillStyle = '#f4fbff';
+  ctx.font = '700 30px "Segoe UI", system-ui, sans-serif';
+  wrapPosterText(
+    ctx,
+    `TIME ${raceTime.toFixed(1)}s  ·  HULL LEFT ${hullLeft}  ·  SALVOS ${salvos}  ·  HITS ${hits}`,
+    56,
+    520,
+    w - 112,
+  );
+  ctx.fillStyle = 'rgba(168,193,204,0.95)';
+  ctx.font = '500 21px "Segoe UI", system-ui, sans-serif';
+  const label = isDaily && dailyDateLabel(seed)
+    ? `Daily Duel · ${dailyDateLabel(seed)}`
+    : `Duel · seed ${seed}`;
+  ctx.fillText(`${isRun ? `Storm Run ${runStage + 1}/${RUN_LENGTH}` : label} · galetide.pages.dev/duel`, 56, 588);
+
+  card.toBlob((blob) => {
+    if (!blob) {
+      status.textContent = 'Could not create poster in this browser.';
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `galetide-last-broadside-${seed}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    status.textContent = 'Poster saved.';
+  }, 'image/png');
+}
+
+async function loadIncomingChallenge(): Promise<void> {
+  if (isRun || location.hash.length <= 1) return;
+  try {
+    incoming = await decodeDuelChallenge(location.hash);
+  } catch {
+    incoming = {
+      version: null,
+      versionOk: false,
+      result: null,
+      ghost: null,
+      ghostCode: null,
+      ghostDropped: null,
+    };
+  }
+  incomingMeta = incoming.result;
+  incomingGhost = incoming.versionOk ? incoming.ghost : null;
+}
+
 function showToast(text: string, cls?: 'ahead' | 'behind' | 'perfect' | 'miss' | 'rake'): void {
   const t = el('toast');
   t.textContent = text;
@@ -224,6 +536,13 @@ function startStage(initial = false): void {
   cancelHold();
   sinkTimer = 0;
   sinkAudioPending = false;
+  raceTime = 0;
+  ghostSamples = [];
+  ghostSampleAcc = 0;
+  ghostDuration = 0;
+  shareUrl = '';
+  shareUrlPromise = null;
+  shareGhostIncluded = false;
   salvos = 0;
   hits = 0;
   rakes = 0;
@@ -245,6 +564,7 @@ function startStage(initial = false): void {
   fuseLitNotified = false;
   fuseAnnounced = false;
   barkTimer = isRun ? 6.0 : 0;
+  view.setDuelGhost(null);
   view.resetCameraDuel(duel);
   el('hud').hidden = false;
   el('result').hidden = true;
@@ -263,6 +583,11 @@ function startStage(initial = false): void {
   el('fireCharge').classList.remove('ready');
   el('resCaptain').hidden = true;
   el('resStamp').hidden = true;
+  el('resDaily').hidden = true;
+  el('resChallenge').hidden = true;
+  el('shareStatus').textContent = '';
+  el('shareBtn').hidden = isRun;
+  el('postcardBtn').hidden = false;
   if (isRun) {
     el('runHud').hidden = false;
     const bark = el('captainBark');
@@ -273,6 +598,8 @@ function startStage(initial = false): void {
     el('captainBark').hidden = true;
   }
   updateRunHud();
+  updateModeTag();
+  updateChallengeBanner();
   updateHud();
   (document.activeElement as HTMLElement | null)?.blur?.();
 }
@@ -483,10 +810,15 @@ function showResult(): void {
       el('resStamp').hidden = true;
     }
     el('duelAgain').textContent = 'RUN AGAIN';
-    el('resTime').textContent = `${duel.t.toFixed(1)}s`;
+    el('resTime').textContent = `${raceTime.toFixed(1)}s`;
     el('resHull').textContent = String(Math.max(0, Math.round(duel.player.hull)));
     el('resSalvos').textContent = String(salvos);
     el('resHits').textContent = String(hits);
+    el('resDaily').hidden = true;
+    el('resChallenge').hidden = true;
+    el('shareBtn').hidden = true;
+    el('postcardBtn').hidden = false;
+    el('shareStatus').textContent = '';
     el('result').hidden = false;
     updateRunHud();
     audio.stinger(win);
@@ -500,10 +832,47 @@ function showResult(): void {
   el('resCaptain').hidden = true;
   el('resStamp').hidden = true;
   el('duelAgain').textContent = 'SAIL AGAIN';
-  el('resTime').textContent = `${duel.t.toFixed(1)}s`;
+  el('resTime').textContent = `${raceTime.toFixed(1)}s`;
   el('resHull').textContent = String(Math.max(0, Math.round(duel.player.hull)));
   el('resSalvos').textContent = String(salvos);
   el('resHits').textContent = String(hits);
+
+  const meta = currentMeta(win ? 'win' : 'lose');
+  if (isDaily) {
+    const rec = recordDailyResult(dailyState, todaySeed, meta.outcome, raceTime, meta.hull);
+    dailyState = rec.state;
+    persistDaily();
+    const first = dailyState.firstWin ? 'WIN' : 'LOSS';
+    const firstTime = dailyState.firstTime !== null ? ` ${dailyState.firstTime.toFixed(1)}s` : '';
+    el('resDaily').textContent = rec.counted
+      ? `DAILY FIRST TRY — ${first} ${raceTime.toFixed(1)}s · HULL ${meta.hull} · STREAK ${dailyState.streak}`
+      : `DAILY PRACTICE — first try ${first}${firstTime} · STREAK ${dailyState.streak}`;
+    el('resDaily').hidden = false;
+  } else {
+    el('resDaily').hidden = true;
+  }
+  if (incomingMeta) {
+    const cmp = compareDuelResults(meta, incomingMeta);
+    const target = `${incomingMeta.outcome === 'win' ? 'WIN' : 'LOSS'} · ${incomingMeta.time.toFixed(1)}s · ${incomingMeta.hull} hull`;
+    const line = el('resChallenge');
+    line.className = `res-challenge${cmp > 0 ? ' win' : cmp < 0 ? ' loss' : ''}`;
+    line.textContent =
+      cmp > 0
+        ? `GHOST BEATEN — you ${raceTime.toFixed(1)}s / ${meta.hull} hull vs ghost ${target}`
+        : cmp < 0
+          ? `GHOST WON — you ${raceTime.toFixed(1)}s / ${meta.hull} hull vs ghost ${target}`
+          : `GHOST TIED — ${target}`;
+    line.hidden = false;
+  } else {
+    el('resChallenge').hidden = true;
+  }
+  el('resCaptain').hidden = true;
+  el('challengeBanner').hidden = true;
+  el('shareBtn').hidden = false;
+  el('postcardBtn').hidden = false;
+  el('shareStatus').textContent = '';
+  prepareShareLink();
+  updateModeTag();
   el('result').hidden = false;
   audio.stinger(win);
   el('duelAgain').focus();
@@ -821,9 +1190,18 @@ function bindInput(): void {
       startStage(false);
     });
   }
+  el('shareBtn').addEventListener('click', () => {
+    audio.start();
+    void copyShareLink();
+  });
+  el('postcardBtn').addEventListener('click', () => {
+    audio.start();
+    makePostcard();
+  });
 }
 
-function init(): void {
+async function init(): Promise<void> {
+  await loadIncomingChallenge();
   bindInput();
   restart(true);
 
@@ -831,6 +1209,22 @@ function init(): void {
     (window as unknown as { __galetideDebug?: unknown }).__galetideDebug = {
       snapshot: () => ({
         mode: isRun ? 'run' : 'duel',
+        seed,
+        isDaily,
+        raceTime,
+        dailyState: { ...dailyState, currentStreak: currentDailyStreak(dailyState, todaySeed) },
+        challenge: {
+          result: incomingMeta ? { ...incomingMeta } : null,
+          hasGhost: incomingGhost !== null,
+          versionOk: incoming.versionOk,
+          ghostDropped: incoming.ghostDropped,
+        },
+        ghost: {
+          samples: ghostSamples.length,
+          duration: ghostDuration,
+          shareUrl,
+          shareGhostIncluded,
+        },
         runStage,
         runHull,
         runMods: { ...runMods },
@@ -908,6 +1302,9 @@ function init(): void {
         if (countdown <= 0) {
           phase = 'racing';
           acc = 0;
+          raceTime = 0;
+          ghostSampleAcc = 0;
+          if (!isRun) ghostSamples = [ghostSampleFromShip(duel.player)];
           el('countdown').hidden = true;
           showToast('SAIL!', 'perfect');
         } else {
@@ -937,7 +1334,17 @@ function init(): void {
             fireQueued = false;
             fireQueuedDouble = false;
             handleEvents(stepDuel(duel, { throttle: throttleTarget, rudder, fire, doubleShot }, DUEL_FIXED_DT));
+            raceTime += DUEL_FIXED_DT;
+            if (!isRun && ghostSamples.length < DUEL_GHOST_MAX_SAMPLES) {
+              ghostSampleAcc += DUEL_FIXED_DT;
+              const interval = 1 / GHOST_HZ;
+              while (ghostSampleAcc >= interval && ghostSamples.length < DUEL_GHOST_MAX_SAMPLES) {
+                ghostSampleAcc -= interval;
+                ghostSamples.push(ghostSampleFromShip(duel.player));
+              }
+            }
             if (duel.outcome) {
+              ghostDuration = Math.max(raceTime, (ghostSamples.length - 1) / GHOST_HZ);
               phase = 'sinking';
               sinkTimer = 2.2;
               acc = 0;
@@ -1000,6 +1407,11 @@ function init(): void {
     }
 
     const showTempest = lowHullTempestActive(duel) && phase !== 'over' && phase !== 'refit';
+    const ghostPose =
+      incomingGhost && (phase === 'countdown' || phase === 'racing')
+        ? ghostAt(incomingGhost, phase === 'racing' ? raceTime : 0)
+        : null;
+    view.setDuelGhost(ghostPose);
     view.updateDuel(paused || hitStopping ? 0 : dt, duel, duel.t, stormCur, duel.ampScale, flash, showTempest);
     updateHud();
 
@@ -1013,4 +1425,4 @@ function init(): void {
   requestAnimationFrame(frame);
 }
 
-init();
+void init();

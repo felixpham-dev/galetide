@@ -31,6 +31,9 @@ How it works:
 - **Rake shot** — a hit along the target's bow/stern axis deals 9 damage instead of 6 (beats bow/stern spheres).
 - **Low-Hull Tempest** — shows when either ship is low: ≤ 30 hull, or ≤ 30% for small hulls such as Cinder's 28; a low enemy reloads 24% faster.
 - **Arena hazards** — each match seeds 4 reef clusters (radius 5–8 m) that block ship movement and shells: hitting one costs 15 hull, halves speed and triggers a 1.2 s cooldown, while shells below the rock top are destroyed on impact. Two telegraphed lightning strikes (2.8 s ring + beam + rising tone, radius 12 m, centred on the target's current position — player first, then enemy) deal 20 hull damage and add +2 s to both reload batteries; move clear before the strike. AI avoids telegraphs and reefs and holds fire when a reef blocks its line.
+- **Daily Duel** — `/duel` defaults to today's UTC seed `YYYYMMDD` (same as `?seed=YYYYMMDD`; any numeric seed works for free play). The first completed attempt of the day counts toward the local daily best and streak; later replays that day are practice only. The top tag shows `DAILY DUEL · YYYY-MM-DD · STREAK N` or `BROADSIDE DUEL · SEED N`.
+- **Ghost Challenge** — **Copy Challenge Link** copies a versioned URL hash with the seed, your result and your 5 Hz recorded path (`#v=1&r=...&g=...`); opening it replays your run as a ghost to beat. If the path is too long or the version is incompatible, the link falls back to seed + result only.
+- **Save Poster** — downloads a WANTED / LAST BROADSIDE PNG of the result; `/run` remains the unchanged 3-fight ladder.
 
 ### Storm Run (`/run`)
 

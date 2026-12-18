@@ -1812,3 +1812,483 @@ body.tempest::after {
     opacity: 0.8;
   }
 }
+
+/* ---------- Package C: Daily Duel, Ghost Challenge, result poster/share ---------- */
+
+/*
+ * Top rail: #duel-mode-tag and #challenge-banner sit above the duel HUD.
+ * When either is visible, :has() shifts the existing top-stack (hulls/run-hud,
+ * toast, captain bark, fuse warning) down by the reserved rail height so the
+ * overlays never cover hull bars or controls. Hidden elements change nothing.
+ */
+body:has(.duel-mode-tag:not([hidden])) {
+  --pc-top: 38px;
+}
+
+body:has(.challenge-banner:not([hidden])) {
+  --pc-top: 57px;
+}
+
+body:has(.duel-mode-tag:not([hidden])):has(.challenge-banner:not([hidden])) {
+  --pc-top: 88px;
+}
+
+.duel-mode-tag {
+  position: fixed;
+  top: calc(6px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  padding: 4px 12px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: 0.14em;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #dff7ff;
+  background: linear-gradient(180deg, rgba(12, 34, 46, 0.95), rgba(6, 18, 26, 0.94));
+  border: 1px solid rgba(111, 227, 242, 0.5);
+  border-radius: 99px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4), inset 0 1px rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(10px);
+  text-shadow: 0 1px 2px #000;
+  pointer-events: none;
+}
+
+/* Daily variant: main may add .daily/.is-daily or set body.daily. */
+.duel-mode-tag.daily,
+.duel-mode-tag.is-daily,
+body.daily .duel-mode-tag,
+body.is-daily .duel-mode-tag {
+  color: #ffe9b8;
+  border-color: rgba(255, 209, 102, 0.65);
+  background: linear-gradient(180deg, rgba(46, 34, 12, 0.95), rgba(12, 18, 24, 0.94));
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4), 0 0 16px rgba(255, 209, 102, 0.18),
+    inset 0 1px rgba(255, 255, 255, 0.1);
+}
+
+/* Ghost challenge plaque: amber top edge + square corners vs. round teal pill/toast. */
+.challenge-banner {
+  position: fixed;
+  top: calc(36px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  width: max-content;
+  max-width: min(520px, calc(100vw - 16px));
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.06em;
+  text-align: center;
+  color: #f2fbff;
+  background: linear-gradient(180deg, rgba(255, 209, 102, 0.14), rgba(7, 19, 27, 0.94) 60%);
+  border: 1px solid rgba(255, 209, 102, 0.55);
+  border-top: 2px solid #ffd166;
+  border-radius: 6px;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.45), 0 0 18px rgba(255, 209, 102, 0.12);
+  backdrop-filter: blur(10px);
+  text-shadow: 0 1px 2px #000;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* When only the challenge banner is shown, it takes the top slot. */
+.duel-mode-tag[hidden] + .challenge-banner {
+  top: calc(6px + env(safe-area-inset-top));
+}
+
+/* Duel-mode HUD shifts (both tags hidden => rules above untouched). */
+body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])):not([data-mode='run']) .duel-hulls {
+  top: calc(var(--pc-top) + env(safe-area-inset-top));
+}
+
+body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])):not([data-mode='run']) #duel-toast {
+  top: calc(var(--pc-top) + 80px + env(safe-area-inset-top));
+}
+
+body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])):not([data-mode='run']) .captain-bark {
+  top: calc(var(--pc-top) + 78px + env(safe-area-inset-top));
+}
+
+body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])):not([data-mode='run']) .fuse-warning {
+  top: calc(var(--pc-top) + 138px + env(safe-area-inset-top));
+}
+
+/* Run-mode HUD shifts (same rail; keeps run-hud above the lowered hull header). */
+body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .run-hud {
+  top: calc(var(--pc-top) + env(safe-area-inset-top));
+}
+
+body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .duel-hulls {
+  top: calc(var(--pc-top) + 36px + env(safe-area-inset-top));
+}
+
+body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) #duel-toast {
+  top: calc(var(--pc-top) + 104px + env(safe-area-inset-top));
+}
+
+body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .captain-bark {
+  top: calc(var(--pc-top) + 146px + env(safe-area-inset-top));
+}
+
+body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .fuse-warning {
+  top: calc(var(--pc-top) + 208px + env(safe-area-inset-top));
+}
+
+@media (max-width: 720px) {
+  body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])):not([data-mode='run']) .duel-hulls {
+    top: calc(var(--pc-top) + env(safe-area-inset-top));
+  }
+
+  body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])):not([data-mode='run']) #duel-toast {
+    top: calc(var(--pc-top) + 64px + env(safe-area-inset-top));
+  }
+
+  body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])):not([data-mode='run']) .captain-bark {
+    top: calc(var(--pc-top) + 72px + env(safe-area-inset-top));
+  }
+
+  body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])):not([data-mode='run']) .fuse-warning {
+    top: calc(var(--pc-top) + 132px + env(safe-area-inset-top));
+  }
+
+  body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .duel-hulls {
+    top: calc(var(--pc-top) + 34px + env(safe-area-inset-top));
+  }
+
+  body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) #duel-toast {
+    top: calc(var(--pc-top) + 100px + env(safe-area-inset-top));
+  }
+
+  body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .captain-bark {
+    top: calc(var(--pc-top) + 142px + env(safe-area-inset-top));
+  }
+
+  body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .fuse-warning {
+    top: calc(var(--pc-top) + 216px + env(safe-area-inset-top));
+  }
+}
+
+@media (max-width: 600px) {
+  body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .duel-hulls {
+    top: calc(var(--pc-top) + 44px + env(safe-area-inset-top));
+  }
+}
+
+/* Result panel: daily / challenge lines + share buttons/status */
+.res-daily,
+.res-challenge {
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.06em;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
+.res-daily {
+  color: #ffe6a8;
+  background: rgba(255, 209, 102, 0.08);
+  border-color: rgba(255, 209, 102, 0.4);
+}
+
+.res-challenge {
+  color: #c9f6ff;
+  background: rgba(111, 227, 242, 0.08);
+  border-color: rgba(111, 227, 242, 0.38);
+}
+
+.res-challenge.win {
+  color: #c2ffd5;
+  background: rgba(125, 255, 168, 0.1);
+  border-color: rgba(125, 255, 168, 0.5);
+}
+
+.res-challenge.loss {
+  color: #ffc2bc;
+  background: rgba(255, 105, 95, 0.1);
+  border-color: rgba(255, 105, 95, 0.48);
+}
+
+#duel-result .panel {
+  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
+  margin: auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+#duel-result .actions {
+  gap: 10px;
+}
+
+#duel-result .actions .primary {
+  flex: 1 0 100%;
+}
+
+#duel-result .actions .secondary {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 46px;
+  padding: 12px 20px;
+  border-radius: 6px;
+  border: 1px solid rgba(190, 230, 240, 0.35);
+  background: rgba(190, 230, 240, 0.06);
+  color: #eaf7fb;
+  text-shadow: 0 1px 2px #000;
+}
+
+#duel-result .actions .secondary:hover:not(:disabled) {
+  border-color: rgba(111, 227, 242, 0.6);
+  background: rgba(111, 227, 242, 0.14);
+}
+
+#duel-result .actions .secondary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+#duel-result .actions .secondary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+#duel-result .actions .secondary:focus-visible {
+  outline: 2px solid #6fe3f2;
+  outline-offset: 2px;
+}
+
+#duel-result #share-status {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  #duel-result .actions {
+    gap: 8px;
+    margin-top: 18px;
+  }
+
+  #duel-result .actions .secondary {
+    flex: 1 1 100%;
+    min-height: 44px;
+    padding: 11px 14px;
+    font-size: 12px;
+    letter-spacing: 0.08em;
+  }
+
+  .res-daily,
+  .res-challenge {
+    font-size: 11px;
+    padding: 5px 8px;
+  }
+}
+
+/* Short landscape (e.g. 568x320): compact rail, single-line banner. */
+@media (max-height: 480px) and (orientation: landscape) {
+  body:has(.duel-mode-tag:not([hidden])) {
+    --pc-top: 25px;
+  }
+
+  body:has(.challenge-banner:not([hidden])) {
+    --pc-top: 27px;
+  }
+
+  body:has(.duel-mode-tag:not([hidden])):has(.challenge-banner:not([hidden])) {
+    --pc-top: 48px;
+  }
+
+  .duel-mode-tag {
+    top: calc(2px + env(safe-area-inset-top));
+    padding: 2px 10px;
+    font-size: 9px;
+    line-height: 11px;
+    letter-spacing: 0.1em;
+  }
+
+  .challenge-banner {
+    top: calc(23px + env(safe-area-inset-top));
+    max-width: calc(100vw - 16px);
+    padding: 2px 8px;
+    font-size: 10px;
+    line-height: 1.3;
+    display: block;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    -webkit-line-clamp: unset;
+  }
+
+  .duel-mode-tag[hidden] + .challenge-banner {
+    top: calc(2px + env(safe-area-inset-top));
+  }
+
+  body:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .tempest-banner {
+    top: 40%;
+  }
+}
+
+/* Short phone landscape (e.g. 568x320): fit the HUD row in one line so the
+   Package C rail + HUD stack stays clear of the bottom broadside controls. */
+@media (max-width: 720px) and (max-height: 480px) and (orientation: landscape) {
+  .duel-bottom {
+    left: 8px;
+    right: 8px;
+    bottom: 6px;
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .duel-bottom .broadside {
+    grid-area: auto;
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    padding: 5px 4px;
+  }
+
+  .duel-bottom .ship-info {
+    grid-area: auto;
+    flex: 1.2 1 0;
+    width: auto;
+    min-width: 0;
+    padding: 5px 8px;
+  }
+
+  /* Keep the run fuse warning clear of the compact bottom row. */
+  body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([hidden])) .fuse-warning {
+    top: auto;
+    bottom: 80px;
+  }
+}
+
+/* Short viewports: keep the result panel scrollable and compact. */
+@media (max-height: 480px) {
+  #duel-result {
+    padding: 8px;
+  }
+
+  #duel-result .panel {
+    max-height: calc(100vh - 16px);
+    max-height: calc(100dvh - 16px);
+    padding: 12px 14px 10px;
+  }
+
+  #duel-result .panel-icon {
+    display: none;
+  }
+
+  #duel-result .sub {
+    margin: 0 0 2px;
+  }
+
+  #duel-result h2 {
+    font-size: clamp(17px, 4.2vw, 22px);
+  }
+
+  #duel-result .res-captain {
+    margin-top: 4px;
+    font-size: 11px;
+    line-height: 1.3;
+  }
+
+  #duel-result .res-daily,
+  #duel-result .res-challenge {
+    margin-top: 3px;
+    padding: 2px 6px;
+    font-size: 10px;
+    line-height: 1.3;
+  }
+
+  #duel-result .stats {
+    grid-template-columns: repeat(4, 1fr);
+    margin-top: 8px;
+  }
+
+  #duel-result .stats > div {
+    padding: 4px;
+  }
+
+  #duel-result .stats .value {
+    font-size: 14px;
+  }
+
+  #duel-result .actions {
+    margin-top: 8px;
+    gap: 6px;
+  }
+
+  #duel-result .actions .primary,
+  #duel-result .actions .secondary {
+    flex: 1 1 0;
+    min-height: 34px;
+    padding: 7px 10px;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+  }
+
+  #duel-result .status {
+    margin-top: 4px;
+    min-height: 12px;
+    font-size: 10px;
+    line-height: 1.3;
+  }
+}
+
+/* Short landscape: keep Daily + Ghost result lines and all action buttons inside the fold. */
+@media (max-height: 480px) and (orientation: landscape) {
+  #duel-result .panel {
+    padding: 8px 12px;
+  }
+
+  #duel-result .panel > .status:last-child {
+    display: none;
+  }
+
+  #duel-result .stats {
+    margin-top: 6px;
+  }
+
+  #duel-result .stats > div {
+    padding: 2px 4px;
+  }
+
+  #duel-result .stats .value {
+    font-size: 13px;
+  }
+
+  #duel-result .res-daily,
+  #duel-result .res-challenge {
+    margin-top: 2px;
+    padding: 2px 6px;
+  }
+
+  #duel-result .actions {
+    margin-top: 6px;
+  }
+
+  #duel-result .actions .primary,
+  #duel-result .actions .secondary {
+    min-height: 32px;
+    padding: 5px 10px;
+  }
+
+  #duel-result #share-status {
+    min-height: 0;
+    margin-top: 2px;
+  }
+}
