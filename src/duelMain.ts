@@ -138,6 +138,7 @@ const ids = {
   challengeBanner: 'challenge-banner',
   resDaily: 'res-daily',
   resChallenge: 'res-challenge',
+  runOffer: 'run-offer',
   shareBtn: 'share-btn',
   postcardBtn: 'postcard-btn',
   shareStatus: 'share-status',
@@ -1155,6 +1156,7 @@ function showResult(): void {
     el('resChallenge').hidden = true;
     el('shareBtn').hidden = true;
     el('postcardBtn').hidden = false;
+    el('runOffer').hidden = true;
     el('shareStatus').textContent = '';
     el('result').hidden = false;
     updateRunHud();
@@ -1183,6 +1185,7 @@ function showResult(): void {
     el('challengeBanner').hidden = true;
     el('shareBtn').hidden = true;
     el('postcardBtn').hidden = true;
+    el('runOffer').hidden = false;
     el('shareStatus').textContent = '';
     updateModeTag();
     el('result').hidden = false;
@@ -1247,6 +1250,7 @@ function showResult(): void {
   el('challengeBanner').hidden = true;
   el('shareBtn').hidden = false;
   el('postcardBtn').hidden = false;
+  el('runOffer').hidden = false;
   el('shareStatus').textContent = '';
   prepareShareLink();
   updateModeTag();

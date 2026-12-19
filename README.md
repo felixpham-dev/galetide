@@ -43,7 +43,7 @@ How it works:
 
 ### Storm Run (`/run`)
 
-`/run` (multi-page `run.html`): a 3-fight ladder with the same sailing and broadside controls (always Standard mode, with the same camera keys, LEFT/RIGHT GUNS labels and Pause quality/motion/shake/sound settings), arena hazards (reefs + lightning, with a fresh seeded reef layout each stage), against three AI archetypes:
+Reachable from the `/duel` result screen via **WANT TO TRY ANOTHER MODE? · STORM RUN · 3 FIGHTS**. `/run` (multi-page `run.html`): a 3-fight ladder with the same sailing and broadside controls (always Standard mode, with the same camera keys, LEFT/RIGHT GUNS labels and Pause quality/motion/shake/sound settings), arena hazards (reefs + lightning, with a fresh seeded reef layout each stage), against three AI archetypes:
 
 1. **Cinder** (`Redhowl`) — a 28-hull powder ship with no guns that closes to within 30 m and lights a 2.5 s fuse (35 m blast, 35 damage), slowing while it burns; sink her first or clear the blast radius.
 2. **Long Tom** — a long-range mortar ketch whose guns cannot reach inside 100 m; close in and fight her up close.
