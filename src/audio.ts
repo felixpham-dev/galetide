@@ -206,30 +206,6 @@ export class GameAudio {
     }
   }
 
-  surge(): void {
-    const ctx = this.ctx;
-    const master = this.master;
-    if (!ctx || !master) return;
-    const t = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(160, t);
-    osc.frequency.exponentialRampToValueAtTime(620, t + 0.45);
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 1200;
-    gain.gain.setValueAtTime(0.0005, t);
-    gain.gain.exponentialRampToValueAtTime(0.18, t + 0.06);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
-    osc.connect(filter);
-    filter.connect(gain);
-    gain.connect(master);
-    osc.start(t);
-    osc.stop(t + 0.65);
-    this.burst(0.5, 'highpass', 900, 0.14, 0.8);
-  }
-
   private burst(
     duration: number,
     filterType: BiquadFilterType,
@@ -312,46 +288,6 @@ export class GameAudio {
         const blip = t + 0.06 + i * 0.05 + Math.random() * 0.03;
         this.toneAt(blip, 'sine', 300 + Math.random() * 300, 450 + Math.random() * 300, 0.07, 0.035 * atten);
       }
-    }
-  }
-
-  wipeout(): void {
-    this.burst(0.9, 'lowpass', 220, 0.4, 0.7);
-    if (!this.ctx || !this.master) return;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    const t = this.ctx.currentTime;
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(120, t);
-    osc.frequency.exponentialRampToValueAtTime(38, t + 0.5);
-    gain.gain.setValueAtTime(0.35, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
-    osc.connect(gain);
-    gain.connect(this.master);
-    osc.start(t);
-    osc.stop(t + 0.65);
-  }
-
-  gate(): void {
-    const ctx = this.ctx;
-    const master = this.master;
-    if (!ctx || !master) return;
-    const t = ctx.currentTime;
-    for (const [freq, delay] of [
-      [880, 0],
-      [1320, 0.07],
-    ] as const) {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = freq;
-      gain.gain.setValueAtTime(0, t + delay);
-      gain.gain.linearRampToValueAtTime(0.12, t + delay + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.32);
-      osc.connect(gain);
-      gain.connect(master);
-      osc.start(t + delay);
-      osc.stop(t + delay + 0.35);
     }
   }
 

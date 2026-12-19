@@ -62,7 +62,7 @@ Losing ends the run. **R** retries the current fight while sailing/counting down
 ```bash
 npm install
 npm run dev       # local dev server
-npm run check     # assert-based sim self-check (waves, boat, course, ghost, surf, duel)
+npm run check     # assert-based sim self-check (waves, duel, ladder, hazards, ghost, daily, settings)
 npm run build     # tsc --noEmit && vite build → dist/ (index.html redirect + duel.html + run.html)
 ```
 
