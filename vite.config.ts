@@ -9,6 +9,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: `${root}index.html`,
+        mobile: `${root}mobile.html`,
         duel: `${root}duel.html`,
         run: `${root}run.html`,
       },

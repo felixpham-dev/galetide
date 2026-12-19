@@ -6,7 +6,7 @@ Sail a tall ship in a storm and out-gun your rival. No assets, no backend, no ac
 
 ## Play — Broadside Duel (default `/` → `/duel`)
 
-The root URL opens Broadside Duel; Storm Run lives at `/run`.
+The root URL opens Broadside Duel; Storm Run lives at `/run`. The game is desktop-only: phones and tablets are redirected to `/mobile` (a notice page, no game code loaded) before the game bundle is fetched. For testing on a phone-sized viewport, append `?desktop=1` to bypass the gate.
 
 - **Hold Space / mouse / touch** — tuck into the face: builds speed and pocket multiplier, stores pop charge
 - **Release** — pop off the surf: use charge to launch over white water and through high rings
