@@ -9,6 +9,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: `${root}index.html`,
+        onewave: `${root}onewave.html`,
         race: `${root}race.html`,
         duel: `${root}duel.html`,
         run: `${root}run.html`,
