@@ -1409,12 +1409,20 @@ function updateHud(): void {
   const charge = el('fireCharge');
   if (fireHeld && phase === 'racing' && !paused) {
     const elapsed = (performance.now() - fireHoldStart) / (DOUBLE_HOLD_TIME * 1000);
-    const readyDouble = elapsed >= 1;
+    const charged = elapsed >= 1;
+    const anyLoaded = portReady || starReady;
     charge.hidden = false;
     el('fireChargeFill').style.width = `${Math.min(1, elapsed) * 100}%`;
-    el('fireChargeLabel').textContent = readyDouble ? 'DOUBLE READY — RELEASE' : 'HOLD FOR DOUBLE';
-    charge.classList.toggle('ready', readyDouble);
-    if (readyDouble && !fireChargeReadySent) {
+    let chargeLabel = anyLoaded ? 'HOLD FOR DOUBLE' : 'RELOADING — HOLD';
+    if (charged) {
+      if (ready) chargeLabel = 'DOUBLE READY — RELEASE';
+      else if (!anyLoaded) chargeLabel = 'RELOADING — RELEASE';
+      else if (!inArc) chargeLabel = 'TURN TO AIM — RELEASE';
+      else chargeLabel = dist < BROADSIDE_MIN_RANGE ? 'TOO CLOSE — RELEASE' : 'TOO FAR — RELEASE';
+    }
+    el('fireChargeLabel').textContent = chargeLabel;
+    charge.classList.toggle('ready', charged && ready);
+    if (charged && ready && !fireChargeReadySent) {
       fireChargeReadySent = true;
       audio.chargeReady();
     }
@@ -1536,8 +1544,29 @@ function releaseFire(durationMs: number, source: 'key' | 'pointer', pointerId?: 
   fireHeld = false;
   fireChargeReadySent = false;
   if (phase === 'racing' && !paused) {
+    const doubleShot = durationMs >= DOUBLE_HOLD_TIME * 1000;
     fireQueued = true;
-    fireQueuedDouble = durationMs >= DOUBLE_HOLD_TIME * 1000;
+    fireQueuedDouble = doubleShot;
+    if (doubleShot) {
+      const p = duel.player;
+      const e = duel.enemy;
+      const canFire =
+        (p.reloadPort <= 0 && playerBroadsideBears(duel, e.x, e.z, 1)) ||
+        (p.reloadStar <= 0 && playerBroadsideBears(duel, e.x, e.z, -1));
+      if (!canFire) {
+        const dist = Math.hypot(e.x - p.x, e.z - p.z);
+        showToast(
+          p.reloadPort > 0 && p.reloadStar > 0
+            ? 'RELOADING'
+            : dist < BROADSIDE_MIN_RANGE
+              ? 'TOO CLOSE'
+              : dist > BROADSIDE_MAX_RANGE
+                ? 'TOO FAR'
+                : 'TURN TO AIM',
+          'miss',
+        );
+      }
+    }
   }
 }
 

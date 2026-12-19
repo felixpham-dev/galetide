@@ -27,7 +27,7 @@ How it works:
 
 - **W / S** or **↑/↓** — throttle target 0–100% · **A / D** or **←/→** — steer (left = LEFT GUNS / port, right = RIGHT GUNS / starboard)
 - **Tap Space / click** — fire the loaded broadside that bears (target 60–120° off the bow, 25–150 m)
-- **Hold Space / click ≥ 0.45 s, then release** — double-shot: 8 shells × 5 damage, wider spread, 7.5 s reload
+- **Hold Space / click ≥ 0.45 s, then release** — double-shot: 8 shells × 5 damage, wider spread, 7.5 s reload. The hold bar only shows `DOUBLE READY — RELEASE` when a loaded side actually bears and is in range; otherwise it tells you `RELOADING`, `TURN TO AIM`, `TOO CLOSE` or `TOO FAR` and a failed release toasts the reason
 - **Q / E** — look around · **C** — cycle camera (Chase / Wide / Tactical) · **V** — recenter · **Z / X** — zoom
 - **R** — instant restart · **Esc** — pause (Pause + Help/Settings card; shorter/skipped transition pacing)
 - **Casual assist** — auto-sail cruise (W boost · S brake · release = cruise), faster handling and a wider left/right gun arc. Switch to Standard manual throttle/rudder with `CASUAL ASSIST` in Pause.
