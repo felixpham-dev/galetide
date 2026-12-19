@@ -6,7 +6,7 @@ Sail a tall ship in a storm and out-gun your rival. No assets, no backend, no ac
 
 ## Play — Broadside Duel (default `/` → `/duel`)
 
-The root URL opens Broadside Duel. Legacy **One Wave** moved to `/onewave` (off the default route).
+The root URL opens Broadside Duel; Storm Run lives at `/run`.
 
 - **Hold Space / mouse / touch** — tuck into the face: builds speed and pocket multiplier, stores pop charge
 - **Release** — pop off the surf: use charge to launch over white water and through high rings
@@ -57,30 +57,13 @@ Between fights, repair **+25 hull** (capped at 100) or choose one refit (refits 
 
 Losing ends the run. **R** retries the current fight while sailing/counting down, is ignored once sinking or at the refit screen, and starts a new run from the result screen. Local best (most fights cleared out of 3) and win streak (consecutive completed runs) are saved in `localStorage`. Stage transitions use the shorter/skipped pacing pass, and `/run` never offers Casual assist or practice skip.
 
-### Legacy modes
-
-The earlier 12-gate **Storm Race** is still available at [`race.html`](https://galetide.pages.dev/race.html). It has 12 gates (standard / narrow / amber crest gates), rock hazards with beacons, boost, extreme SURGE, combo, rival ghost and split deltas — see git history through commit `6d005d9` for its controls. Legacy **One Wave** is kept off the default route at `/onewave`; its controls are below.
-
-- **Hold Space / mouse / touch** — tuck into the face: builds speed and pocket multiplier, stores pop charge
-- **Release** — pop off the surf: use charge to launch over white water and through high rings
-- **R** — instant restart · **Space / Enter** — start / ride again
-
-How it works:
-
-- Every day has its own **daily swell** (`?seed=YYYY-MM-DD`); the same seed always reproduces the same ocean.
-- **Tuck on the downslope** to accelerate and charge; tucking uphill bogs you down and bleeds speed.
-- **Pocket** rides build a multiplier up to **x5.0** — it decays while you are in the air or coasting.
-- **Buoys** (cyan, on the water) and **high rings** (amber, in the air) add score and push the closeout wall back. High rings only collect if you pop high enough.
-- The **closeout wall** behind you keeps accelerating. When the gap hits zero you are swallowed; a hard landing is a wipeout. Either way, results come with **Save Postcard** (PNG) and **Copy Link** (`?seed=...#s=score`).
-- Best score is saved locally per swell.
-
 ## Develop
 
 ```bash
 npm install
 npm run dev       # local dev server
 npm run check     # assert-based sim self-check (waves, boat, course, ghost, surf, duel)
-npm run build     # tsc --noEmit && vite build → dist/ (index.html redirect + onewave.html + race.html + duel.html + run.html)
+npm run build     # tsc --noEmit && vite build → dist/ (index.html redirect + duel.html + run.html)
 ```
 
 ## Deploy (Cloudflare Pages, free tier)
@@ -93,11 +76,10 @@ npx wrangler@4 pages deploy dist --project-name galetide --branch main
 ## Stack
 
 - Vite + TypeScript (strict) + three.js 0.187, classic `WebGLRenderer` + WebGL2 GLSL
-- 6-wave Gerstner sum shared between vertex shader and CPU physics sampler; `makeOneWaveSet` adds a dominant swell rolling in from ahead for One Wave; `makeDuelWaveSet` uses longer swell for 35 m tall ships
-- Fixed 60 Hz sim: `src/sim/surf.ts` (One Wave), `src/sim/duel.ts` (Broadside Duel: kinematic sailing, broadside arc/lead/shells, damage/sink, AI FSM) and `src/sim/boat.ts`/`course.ts`/`hazards.ts`/`par.ts` (legacy Storm Race)
+- 6-wave Gerstner sum shared between vertex shader and CPU physics sampler; `makeDuelWaveSet` uses longer swell for 35 m tall ships
+- Fixed 60 Hz sim: `src/sim/duel.ts` (Broadside Duel: kinematic sailing, broadside arc/lead/shells, damage/sink, AI FSM) and `src/sim/ladder.ts` (Storm Run stages/refits)
 - Procedural tall ships (`src/render/ship.ts`, `textures.ts`), pooled instanced-billboard FX (`src/render/fx.ts`), gameplay-neutral bloom (`src/render/postfx.ts`), sky/storm, ocean foam/SSS, storm wall, rain/lightning, WebAudio synth (no asset files)
 - `?low=1` forces the low-quality path (no bloom, reduced particles); `?debug=1` exposes `window.__galetideDebug` snapshot/perf hooks
-- Quantized transform-sample ghosts (10 Hz, int16, deflate-raw) in `localStorage` and URL `#g=` (legacy race)
 
 ## License
 
