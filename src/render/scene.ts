@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { sampleWave, type WaveSet } from '../sim/waves.ts';
 import { ARENA_RADIUS, bearingTo, type BroadsideSide, type DuelState, type EnemyKind, type ShipState } from '../sim/duel.ts';
-import { qualityDpr } from '../sim/duelSettings.ts';
+import { qualityDpr, type DuelQualityTier } from '../sim/duelSettings.ts';
 import { LIGHTNING_RADIUS, LIGHTNING_TELEGRAPH, type Reef } from '../sim/hazards.ts';
 import { mulberry32 } from '../sim/rng.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
@@ -12,7 +12,6 @@ import { createOcean, type OceanHandle } from './ocean.ts';
 import { createSky, type SkyHandle } from './sky.ts';
 
 export type DuelCameraMode = 'chase' | 'wide' | 'tactical';
-export type DuelQualityTier = 'high' | 'medium' | 'low';
 
 const PALETTE_CALM = {
   top: new THREE.Color(0x14212e),
@@ -403,7 +402,7 @@ export class GameView {
       this.reefSignature = '';
     }
     this.fx?.setQuality(low);
-    const wantPost = this.duelQualityTier === 'high' && this.postfxEnabled;
+    const wantPost = this.duelQualityTier === 'high';
     if (wantPost && !this.postfx && this.duelShips) {
       try {
         this.postfx = new PostFX(this.renderer, this.scene, this.camera);
@@ -427,7 +426,7 @@ export class GameView {
     return {
       tier: this.duelQualityTier,
       pixelRatio: this.renderer.getPixelRatio(),
-      postfx: this.duelQualityTier === 'high' && this.postfx !== null && this.postfxEnabled,
+      postfx: this.duelQualityTier === 'high' && this.postfx !== null,
     };
   }
 
@@ -1626,15 +1625,7 @@ export class GameView {
     }
 
     const post = this.postfx;
-    if (post && this.postfxEnabled && this.duelQualityTier === 'high') post.render();
+    if (post && this.duelQualityTier === 'high') post.render();
     else this.renderer.render(this.scene, this.camera);
-  }
-
-  private postfxEnabled = true;
-
-  setPostFX(on: boolean): void {
-    this.postfxEnabled = on;
-    if (on && !this.postfx && this.duelShips) this.applyDuelQuality();
-    else this.postfx?.setEnabled(on && this.duelQualityTier === 'high');
   }
 }
