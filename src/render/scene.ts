@@ -11,7 +11,9 @@ import {
   type StormField,
 } from '../sim/stormField.ts';
 import { buildLightningPlan } from '../sim/lightningPlan.ts';
+import { WAKE_SPEED_MIN, WAKE_STERN_OFFSET, crestFactor, waveChop } from '../sim/wake.ts';
 import { LightningRibbon } from './lightning.ts';
+import { WakeRibbon } from './wake.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
 import { PostFX } from './postfx.ts';
@@ -292,6 +294,8 @@ export class GameView {
   private rainDrops: Float32Array | null = null;
   private skyLightning: LightningRibbon | null = null;
   private strikeLightning: LightningRibbon | null = null;
+  private wakePlayer: WakeRibbon | null = null;
+  private wakeEnemy: WakeRibbon | null = null;
   private duelCamSide = 1;
   private duelLow = false;
   private reefGroup: THREE.Group;
@@ -429,6 +433,8 @@ export class GameView {
     this.fx?.setTier(this.duelQualityTier);
     this.skyLightning?.setTier(this.duelQualityTier);
     this.strikeLightning?.setTier(this.duelQualityTier);
+    this.wakePlayer?.setTier(this.duelQualityTier);
+    this.wakeEnemy?.setTier(this.duelQualityTier);
     const wantPost = this.duelQualityTier === 'high';
     if (wantPost && !this.postfx && this.duelShips) {
       try {
@@ -480,6 +486,7 @@ export class GameView {
     particles: { alpha: number; add: number; pending: number };
     wind: { dirX: number; dirZ: number; gust: number; speed: number; windX: number; windZ: number };
     lightning: { skyActive: boolean; skyTimer: number; strikeT: number };
+    wake: { player: number; enemy: number };
   } {
     const f = this.lastStormField;
     return {
@@ -501,6 +508,10 @@ export class GameView {
         skyActive: this.skyLightning ? this.skyLightning.isActive() : false,
         skyTimer: this.skyLightning ? this.skyLightning.remaining() : 0,
         strikeT: this.strikeLightning ? this.strikeLightning.remaining() : 0,
+      },
+      wake: {
+        player: this.wakePlayer ? this.wakePlayer.sampleCount() : 0,
+        enemy: this.wakeEnemy ? this.wakeEnemy.sampleCount() : 0,
       },
     };
   }
@@ -949,6 +960,8 @@ export class GameView {
     this.strikeRing.frustumCulled = false;
     this.strikeGroup.add(this.strikeRing);
     this.scene.add(this.strikeGroup);
+    this.wakePlayer = new WakeRibbon(this.scene, this.duelQualityTier, this.rand());
+    this.wakeEnemy = new WakeRibbon(this.scene, this.duelQualityTier, this.rand());
   }
 
   /** Called when the storm is about to flash so the sky ribbon appears. */
@@ -1010,6 +1023,8 @@ export class GameView {
     this.duelShips?.enemy.setFuseGlow(0);
     this.skyLightning?.reset();
     this.strikeLightning?.reset();
+    this.wakePlayer?.reset();
+    this.wakeEnemy?.reset();
     if (this.strikeGroup) {
       this.strikeGroup.visible = false;
       this.strikeColumnMat.opacity = 0;
@@ -1513,6 +1528,10 @@ export class GameView {
       }
     }
 
+    const chop = waveChop(this.waves);
+    this.wakePlayer?.update(dt, time, ampScale, this.waves, chop, p);
+    this.wakeEnemy?.update(dt, time, ampScale, this.waves, chop, e);
+
     // FX: damage smoke/fire, wakes, sinking debris.
     if (this.fx) {
       const fxs = this.fx;
@@ -1572,20 +1591,24 @@ export class GameView {
         } else {
           this.fireAccumDuel[si] = 0;
         }
-        // Foam wake + bow spray.
-        if (s.speed > 1.5) {
-          this.wakeAccumDuel[si] += (3 + s.speed * 1.7) * dt;
+        // Foam breakup puffs + bow spray; the WakeRibbon carries the main wake.
+        if (s.speed > WAKE_SPEED_MIN) {
+          const sternX = s.x + sx * WAKE_STERN_OFFSET;
+          const sternZ = s.z + sz * WAKE_STERN_OFFSET;
+          const sternSample = sampleWave(this.waves, sternX, sternZ, time, ampScale);
+          const crestStern = crestFactor(sternSample, chop);
+          this.wakeAccumDuel[si] += (0.7 + s.speed * 0.38) * (0.75 + 0.5 * crestStern) * dt;
           while (this.wakeAccumDuel[si] >= 1) {
             this.wakeAccumDuel[si] -= 1;
             const lat = (this.rand() - 0.5) * 2 * (2.0 + s.speed * 0.12);
             const sternFwd = -14 - this.rand() * 3;
             fxs.foam(
               s.x + sx * sternFwd + wx * lat,
-              s.y,
+              sternSample.y + 0.15,
               s.z + sz * sternFwd + wz * lat,
-              0.75 + s.speed * 0.13,
-              1.5 + this.rand() * 0.8,
-              0.34,
+              0.7 + s.speed * 0.1,
+              1.2 + this.rand() * 0.7,
+              0.22 + 0.08 * crestStern,
               -sx * 0.4,
               -sz * 0.4,
             );
@@ -1594,13 +1617,15 @@ export class GameView {
           this.wakeAccumDuel[si] = 0;
         }
         if (s.speed > 4) {
-          this.sprayAccumDuel[si] += (s.speed / 11) * 2.4 * dt;
+          const bowX = s.x + sx * 15.5;
+          const bowZ = s.z + sz * 15.5;
+          const bowSample = sampleWave(this.waves, bowX, bowZ, time, ampScale);
+          const crestBow = crestFactor(bowSample, chop);
+          this.sprayAccumDuel[si] += (s.speed / 11) * 2.4 * (0.65 + 0.7 * crestBow) * dt;
           while (this.sprayAccumDuel[si] >= 1) {
             this.sprayAccumDuel[si] -= 1;
-            const bowX = s.x + sx * 15.5;
-            const bowZ = s.z + sz * 15.5;
-            const bowY = sampleWave(this.waves, bowX, bowZ, time, ampScale).y + 0.4;
-            fxs.spray(bowX, bowY, bowZ, sx, sz, s.speed / 11);
+            const strength = Math.min(1.1, (s.speed / 11) * (0.8 + 0.35 * crestBow));
+            fxs.spray(bowX, bowSample.y + 0.4, bowZ, sx, sz, strength);
           }
         } else {
           this.sprayAccumDuel[si] = 0;
