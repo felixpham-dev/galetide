@@ -18,6 +18,20 @@ import {
   type LightningMode,
 } from '../src/sim/lightningPlan.ts';
 import {
+  WAKE_LOD,
+  WAKE_SPEED_MIN,
+  WAKE_SPEED_FULL,
+  WAKE_STERN_OFFSET,
+  WAKE_LIFT,
+  wakeStrength,
+  wakeAliveFactor,
+  wakeHalfWidth,
+  wakeAlpha,
+  waveChop,
+  crestFactor,
+  WakeHistory,
+} from '../src/sim/wake.ts';
+import {
   makeDuel,
   stepDuel,
   solveBallistic,
@@ -391,6 +405,134 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     start: [0, 0, 0], end: [0, 100, 0], spread: 20,
   });
   ok(badTier.tier === 'low' && badTier.strands.length === 2, 'invalid tier falls back to low');
+}
+
+// --- wake ---
+{
+  assert.deepEqual(WAKE_LOD.high, { maxSamples: 48, sampleInterval: 0.06, maxAge: 2.8, noiseOctaves: 2 });
+  assert.deepEqual(WAKE_LOD.medium, { maxSamples: 32, sampleInterval: 0.07, maxAge: 2.1, noiseOctaves: 1 });
+  assert.deepEqual(WAKE_LOD.low, { maxSamples: 18, sampleInterval: 0.08, maxAge: 1.35, noiseOctaves: 0 });
+  ok(WAKE_SPEED_MIN === 1.5 && WAKE_SPEED_FULL === 11 && WAKE_STERN_OFFSET === -15.5 && WAKE_LIFT === 0.14, 'wake constants');
+  ok(wakeStrength(WAKE_SPEED_MIN) === 0 && wakeStrength(0) === 0 && wakeStrength(-5) === 0 && wakeStrength(NaN) === 0 && wakeStrength(Infinity) === 0, 'wake strength lower/edge');
+  ok(wakeStrength(WAKE_SPEED_FULL) === 1 && wakeStrength(20) === 1, 'wake strength full');
+  const s1 = wakeStrength(1.6);
+  const s2 = wakeStrength(4);
+  const s3 = wakeStrength(7);
+  const s4 = wakeStrength(10);
+  ok(s1 > 0 && s1 < s2 && s2 < s3 && s3 < s4 && s4 < 1, 'wake strength monotonic');
+  ok(wakeStrength(6.25) > 0.4 && wakeStrength(6.25) < 0.6, 'wake strength midpoint');
+
+  approx(wakeHalfWidth(0, 2.8, 1), 1.8, 1e-6, 'wake half width at stern');
+  approx(wakeHalfWidth(2.8, 2.8, 1), 7.6, 1e-6, 'wake half width at max age');
+  ok(wakeHalfWidth(1.4, 2.8, 1) > wakeHalfWidth(0.7, 2.8, 1), 'wake half width grows with age');
+  ok(wakeHalfWidth(1.4, 2.8, 1) > wakeHalfWidth(1.4, 2.8, 0), 'wake half width grows with strength');
+  approx(wakeHalfWidth(NaN, 2.8, 1), 1.8, 1e-6, 'wake half width NaN age uses t=0');
+  approx(wakeHalfWidth(-1, 2.8, 1), 1.8, 1e-6, 'wake half width negative age uses t=0');
+  approx(wakeHalfWidth(1, 0, 1), 1.8, 1e-6, 'wake half width bad maxAge uses t=0');
+  approx(wakeHalfWidth(1, 2.8, NaN), wakeHalfWidth(1, 2.8, 0), 1e-6, 'wake half width NaN strength uses s=0');
+
+  approx(wakeAlpha(0, 2.8, 1), 0.70, 1e-6, 'wake alpha at stern');
+  ok(wakeAlpha(2.8, 2.8, 1) === 0 && wakeAlpha(3, 2.8, 1) === 0, 'wake alpha expires at max age');
+  ok(wakeAlpha(0.7, 2.8, 1) > wakeAlpha(1.4, 2.8, 1) && wakeAlpha(1.4, 2.8, 1) > wakeAlpha(2.1, 2.8, 1), 'wake alpha decays with age');
+  ok(wakeAlpha(1.4, 2.8, 1) > wakeAlpha(1.4, 2.8, 0.2), 'wake alpha grows with strength');
+  ok(wakeAlpha(1.4, 2.8, 1) >= 0 && wakeAlpha(1.4, 2.8, 1) <= 1, 'wake alpha bounded');
+  ok(wakeAlpha(NaN, 2.8, 1) === 0 && wakeAlpha(1, 0, 1) === 0 && wakeAlpha(1, NaN, 1) === 0, 'wake alpha bad input zero');
+  approx(wakeAlpha(1, 2.8, NaN), wakeAlpha(1, 2.8, 0), 1e-6, 'wake alpha NaN strength uses s=0');
+  approx(wakeAlpha(-1, 2.8, 1), wakeAlpha(0, 2.8, 1), 1e-6, 'wake alpha negative age clamps to zero');
+  ok(wakeAliveFactor(false, 0) === 1 && wakeAliveFactor(false, 10) === 1, 'wake alive factor alive');
+  ok(wakeAliveFactor(true, 0) === 1 && wakeAliveFactor(true, -1) === 1 && wakeAliveFactor(true, NaN) === 1, 'wake alive factor dead start safe');
+  approx(wakeAliveFactor(true, 0.25), 0.5, 1e-6, 'wake alive factor midpoint');
+  ok(wakeAliveFactor(true, 0.5) === 0 && wakeAliveFactor(true, 0.8) === 0, 'wake alive factor clears at half second');
+
+  const wakeWaves = makeDuelWaveSet(123);
+  let expectedChop = 0;
+  for (let i = 0; i < WAVE_COUNT; i++) {
+    expectedChop += wakeWaves.q[i] * ((Math.PI * 2) / wakeWaves.wl[i]) * wakeWaves.amp[i];
+  }
+  const chop = waveChop(wakeWaves);
+  approx(chop, Math.max(0.05, expectedChop), 1e-6, 'wave chop matches ocean formula');
+  ok(Number.isFinite(chop) && chop >= 0.05, 'wave chop finite');
+  const badWaveSet: WaveSet = {
+    dx: wakeWaves.dx.slice(), dz: wakeWaves.dz.slice(), amp: wakeWaves.amp.slice(),
+    wl: wakeWaves.wl.slice(), q: wakeWaves.q.slice(), phase: wakeWaves.phase.slice(),
+  };
+  badWaveSet.wl[0] = 0;
+  badWaveSet.amp[1] = NaN;
+  let badExpected = 0;
+  for (let i = 2; i < WAVE_COUNT; i++) {
+    badExpected += wakeWaves.q[i] * ((Math.PI * 2) / wakeWaves.wl[i]) * wakeWaves.amp[i];
+  }
+  const badChop = waveChop(badWaveSet);
+  approx(badChop, Math.max(0.05, badExpected), 1e-6, 'wave chop skips invalid waves and sums valid');
+  ok(Number.isFinite(badChop) && badChop >= 0.05, 'wave chop bad waves safe');
+
+  const testChop = 0.25;
+  ok(crestFactor({ jacobian: 1 }, testChop) === 0, 'crest flat zero');
+  approx(crestFactor({ jacobian: 1 - 0.32 * testChop }, testChop), 0, 1e-6, 'crest smoothstep low edge');
+  approx(crestFactor({ jacobian: 1 - 0.92 * testChop }, testChop), 1, 1e-6, 'crest smoothstep high edge');
+  const cMid = crestFactor({ jacobian: 1 - 0.62 * testChop }, testChop);
+  approx(cMid, 0.5, 1e-4, 'crest smoothstep midpoint');
+  ok(crestFactor({ jacobian: 0.95 }, testChop) < crestFactor({ jacobian: 0.85 }, testChop), 'crest increases with compression');
+  ok(crestFactor({ jacobian: 0 }, testChop) === 1 && crestFactor({ jacobian: -0.5 }, testChop) === 1, 'crest folds clamp one');
+  ok(crestFactor({ jacobian: NaN }, testChop) === 0 && crestFactor({ jacobian: 0.8 }, NaN) === 0, 'crest NaN input zero');
+  ok(crestFactor({ jacobian: 1 }, 0) === 0 && crestFactor({ jacobian: 1 }, -1) === 0, 'crest non-positive chop flat zero');
+  ok(crestFactor({ jacobian: 0 }, 0) === 1 && crestFactor({ jacobian: 0 }, -1) === 1, 'crest non-positive chop folds one');
+
+  const defaultHist = new WakeHistory();
+  ok(defaultHist.tier === 'low' && defaultHist.maxSamples === 18, 'wake history default tier low');
+  const h0 = new WakeHistory('high');
+  ok(h0.tier === 'high' && h0.maxSamples === 48 && h0.maxAge === 2.8 && h0.interval === 0.06 && h0.points.length === 0, 'wake history init');
+  ok(h0.push(1, 2, 0.1, 0.5) === true, 'wake history push');
+  ok(h0.push(3, 4, 0.2, 2) === true && h0.push(5, 6, 0.3, -1) === true, 'wake history push clamps strength');
+  ok(h0.points.length === 3 && h0.points[0].x === 1 && h0.points[0].z === 2 && h0.points[0].t === 0.1 && h0.points[0].strength === 0.5, 'wake history oldest first');
+  ok(h0.points[1].strength === 1 && h0.points[2].strength === 0, 'wake history strength clamp');
+  ok(h0.push(NaN, 0, 1, 1) === false && h0.push(0, Infinity, 1, 1) === false && h0.push(0, 0, NaN, 1) === false && h0.push(0, 0, Infinity, 1) === false, 'wake history rejects invalid coords/time');
+  ok(h0.points.length === 3, 'wake history invalid push leaves length');
+  ok(h0.push(7, 8, 0.4, NaN) === true && h0.points[h0.points.length - 1].strength === 0, 'wake history NaN strength becomes zero');
+
+  const capHist = new WakeHistory('high');
+  for (let i = 0; i < 55; i++) capHist.push(i, -i, i * 0.06, 1);
+  ok(capHist.points.length === 48, 'wake history cap enforced');
+  ok(capHist.points[0].x === 7 && capHist.points[47].x === 54, 'wake history evicts oldest');
+  ok(
+    capHist.points.every((p, i) => p.x === i + 7 && (i === 47 || p.t <= capHist.points[i + 1].t)),
+    'wake history chronological',
+  );
+
+  const pruneHist = new WakeHistory('high');
+  pruneHist.push(0, 0, 0, 1);
+  pruneHist.push(1, 0, 1, 1);
+  pruneHist.push(2, 0, 2, 1);
+  ok(pruneHist.prune(2.8) === 0 && pruneHist.points.length === 3, 'wake prune keeps exact max age boundary');
+  ok(pruneHist.prune(2.81) === 1 && pruneHist.points.length === 2 && pruneHist.points[0].t === 1, 'wake prune removes expired oldest');
+  ok(pruneHist.prune(NaN) === 0 && pruneHist.points.length === 2, 'wake prune NaN time safe');
+  ok(pruneHist.prune(2.81) === 0, 'wake prune idempotent');
+  pruneHist.reset();
+  ok(pruneHist.points.length === 0, 'wake history reset');
+
+  const tierHist = new WakeHistory('high');
+  for (let i = 0; i < 20; i++) tierHist.push(i, 0, i * 0.06, 1);
+  tierHist.setTier('low');
+  ok(tierHist.tier === 'low' && tierHist.maxSamples === 18 && tierHist.maxAge === 1.35 && tierHist.interval === 0.08, 'wake history setTier low');
+  ok(tierHist.points.length === 18 && tierHist.points[0].x === 2 && tierHist.points[17].x === 19, 'wake history setTier trims oldest');
+  tierHist.setTier('nope' as unknown as 'high');
+  ok(tierHist.tier === 'low', 'wake history invalid tier fallback low');
+  const badTierHist = new WakeHistory('nope' as unknown as 'high');
+  ok(badTierHist.tier === 'low' && badTierHist.maxSamples === 18, 'wake history bad constructor tier low');
+
+  const detA = new WakeHistory('medium');
+  const detB = new WakeHistory('medium');
+  for (let i = 0; i < 25; i++) {
+    const x = Math.sin(i * 0.7) * 10;
+    const z = Math.cos(i * 0.3) * 8;
+    detA.push(x, z, i * 0.07, (i % 5) / 4);
+    detB.push(x, z, i * 0.07, (i % 5) / 4);
+  }
+  assert.deepEqual(detA.points, detB.points);
+  detA.prune(1.2);
+  detB.prune(1.2);
+  assert.deepEqual(detA.points, detB.points);
+  ok(detA.points.every((p) => Number.isFinite(p.x) && Number.isFinite(p.z) && Number.isFinite(p.t) && p.strength >= 0 && p.strength <= 1), 'wake history samples finite');
 }
 
 // --- ghost ---
