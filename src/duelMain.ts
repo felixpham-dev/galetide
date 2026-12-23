@@ -1816,6 +1816,7 @@ async function init(): Promise<void> {
           shakeScale: shakeScale(shakePref),
           soundVolume,
         },
+        cues: view.getDuelFxTelemetry().cues,
         dailyState: { ...dailyState, currentStreak: currentDailyStreak(dailyState, todaySeed) },
         dailyCasualState: {
           ...dailyCasualState,
