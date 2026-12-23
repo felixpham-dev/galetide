@@ -8,6 +8,11 @@ import {
   type WaveSet,
 } from '../src/sim/waves.ts';
 import {
+  sampleStormField,
+  STORM_RAIN_WIND_BASE,
+  STORM_FX_WIND_BASE,
+} from '../src/sim/stormField.ts';
+import {
   makeDuel,
   stepDuel,
   solveBallistic,
@@ -131,6 +136,7 @@ import {
   bootQuality,
   qualityDpr,
   qualityPostfx,
+  qualityFxScale,
   makeQualityMonitor,
   observeQualityFrame,
   commitPendingQuality,
@@ -192,6 +198,84 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   const sNear = sampleWave(set, 12.6, -40.2, 3.7, 1.0);
   ok(Math.abs(sNear.y - s1.y) < 1.5, 'wave surface continuous');
   ok(G > 9 && G < 10, 'gravity sane');
+}
+
+// --- storm field ---
+{
+  const waves = makeDuelWaveSet(20261215);
+  const a = sampleStormField(waves, 12.3, 0.85, false);
+  const b = sampleStormField(waves, 12.3, 0.85, false);
+  assert.deepEqual(a, b);
+  ok(Number.isFinite(a.dirX) && Number.isFinite(a.dirZ), 'storm dir finite');
+  approx(Math.hypot(a.dirX, a.dirZ), 1, 1e-6, 'storm dir unit length');
+  ok(a.gust >= 0.8 - 1e-9 && a.gust <= 1.2 + 1e-9, `storm gust bounded (${a.gust})`);
+  ok(a.speed > 0, 'storm speed positive');
+  approx(a.speed, (0.75 + 0.35 * 0.85) * a.gust, 1e-6, 'storm speed formula');
+  approx(a.windX, a.dirX * a.speed, 1e-6, 'storm windX = dirX * speed');
+  approx(a.windZ, a.dirZ * a.speed, 1e-6, 'storm windZ = dirZ * speed');
+  ok(a.tempestMul === 1, 'storm tempestMul defaults to 1');
+
+  let sx = 0;
+  let sz = 0;
+  for (let i = 0; i < waves.dx.length; i++) {
+    sx += waves.amp[i] * waves.dx[i];
+    sz += waves.amp[i] * waves.dz[i];
+  }
+  const sl = Math.hypot(sx, sz);
+  approx(a.dirX, sx / sl, 1e-6, 'storm dirX weighted by amplitude');
+  approx(a.dirZ, sz / sl, 1e-6, 'storm dirZ weighted by amplitude');
+
+  const temp = sampleStormField(waves, 12.3, 0.85, true);
+  ok(temp.tempestMul === 1.3, 'tempest multiplier is 1.3');
+  approx(temp.speed, a.speed * 1.3, 1e-6, 'tempest scales speed by 1.3');
+  approx(temp.gust, a.gust, 1e-9, 'tempest leaves gust unchanged');
+
+  const calm = sampleStormField(waves, 12.3, 0.2, false);
+  ok(a.speed > calm.speed, 'storm increases speed');
+  const later = sampleStormField(waves, 13.9, 0.85, false);
+  ok(Math.abs(later.gust - a.gust) > 1e-4, 'gust evolves with time');
+  assert.deepEqual(sampleStormField(waves, 5, 2, false), sampleStormField(waves, 5, 1, false));
+  assert.deepEqual(sampleStormField(waves, 5, -1, false), sampleStormField(waves, 5, 0, false));
+
+  for (const seed of [0, 1, 20261215, 0xffffffff]) {
+    const w = makeDuelWaveSet(seed);
+    for (const time of [-1e5, 0, 100, 1e5, 1e308, -1e308, NaN, Infinity]) {
+      for (const storm of [-1, 0, 0.85, 2, NaN]) {
+        for (const tempest of [false, true]) {
+          const f = sampleStormField(w, time, storm, tempest);
+          ok(
+            Number.isFinite(f.dirX) && Number.isFinite(f.dirZ) &&
+              Number.isFinite(f.gust) && Number.isFinite(f.speed) &&
+              Number.isFinite(f.windX) && Number.isFinite(f.windZ) &&
+              Number.isFinite(f.tempestMul) && f.speed > 0 &&
+              f.gust >= 0.8 - 1e-9 && f.gust <= 1.2 + 1e-9 &&
+              Math.abs(Math.hypot(f.dirX, f.dirZ) - 1) <= 1e-6,
+            'storm field finite and bounded across inputs',
+          );
+        }
+      }
+    }
+  }
+
+  const mk = (pairs: [number, number, number][]): WaveSet => {
+    const n = pairs.length;
+    const w: WaveSet = {
+      dx: new Float32Array(n), dz: new Float32Array(n),
+      amp: new Float32Array(n), wl: new Float32Array(n),
+      q: new Float32Array(n), phase: new Float32Array(n),
+    };
+    pairs.forEach(([dx, dz, amp], i) => {
+      w.dx[i] = dx; w.dz[i] = dz; w.amp[i] = amp; w.wl[i] = 10; w.q[i] = 0.6;
+    });
+    return w;
+  };
+  const same = sampleStormField(mk([[1, 0, 2], [1, 0, 1]]), 1, 0.5, false);
+  approx(same.dirX, 1, 1e-6, 'same-direction waves point +x');
+  approx(same.dirZ, 0, 1e-6, 'same-direction waves have zero z');
+  const opposite = sampleStormField(mk([[1, 0, 1], [-1, 0, 1]]), 1, 0.5, false);
+  approx(opposite.dirX, 0, 1e-6, 'zero-sum waves fallback x');
+  approx(opposite.dirZ, 1, 1e-6, 'zero-sum waves fallback z');
+  ok(STORM_RAIN_WIND_BASE === 6.5 && STORM_FX_WIND_BASE === 2.5, 'storm base wind scales fixed');
 }
 
 // --- ghost ---
@@ -2875,6 +2959,10 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(
     qualityPostfx('high') === true && qualityPostfx('medium') === false && qualityPostfx('low') === false,
     'quality postfx only on high tier',
+  );
+  ok(
+    qualityFxScale('high') === 1 && qualityFxScale('medium') === 1 && qualityFxScale('low') === 0.5,
+    'quality FX scale halves only on low tier',
   );
 
   const median = makeQualityMonitor('auto', 'high');

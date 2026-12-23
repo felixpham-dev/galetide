@@ -23,6 +23,7 @@ export interface ShipEnv {
   fogColor: THREE.Color;
   fogDensity: number;
   flashColor: THREE.Color;
+  windSpeed: number;
 }
 
 export interface TallShipVisual {
@@ -817,11 +818,12 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
 
   const update = (env: ShipEnv, speed: number, hullRatio: number): void => {
     const damage = Math.max(0, Math.min(1, 1 - hullRatio / 0.7));
+    const sailWind = Math.max(0.25, Math.min(0.95, 0.30 + 0.40 * env.windSpeed));
     for (const mat of [sailMat, jibMat]) {
       const u = mat.uniforms;
       (u.uTime as { value: number }).value = env.time;
       (u.uFlash as { value: number }).value = env.flash;
-      (u.uWind as { value: number }).value = 0.72 + 0.14 * Math.sin(env.time * 0.8 + (isPlayer ? 0 : 1.7));
+      (u.uWind as { value: number }).value = sailWind;
       (u.uSpeed as { value: number }).value = speed;
       (u.uDamage as { value: number }).value = damage;
       (u.uKeyDir.value as THREE.Vector3).copy(env.keyDir);
@@ -835,6 +837,8 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
     }
     (flagUniforms.uTime as { value: number }).value = env.time;
     (flagUniforms.uFlash as { value: number }).value = env.flash;
+    (flagUniforms.uAmp as { value: number }).value =
+      0.55 * Math.max(0.4, Math.min(1.2, 0.65 + 0.35 * env.windSpeed));
     (flagUniforms.uFogColor.value as THREE.Color).copy(env.fogColor);
     (flagUniforms.uFogDensity as { value: number }).value = env.fogDensity;
     const haloPulse = 0.58 + 0.1 * Math.sin(env.time * 11.3 + (isPlayer ? 0 : 2.1)) + 0.06 * Math.sin(env.time * 23.0);
