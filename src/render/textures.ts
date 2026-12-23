@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PLUME_NOISE_SIZE, fillPlumeNoise } from '../sim/volumePlume.ts';
 
 // Procedural canvas textures shared by ships and FX — no external image assets.
 const cache = new Map<string, THREE.Texture>();
@@ -194,6 +195,31 @@ export function getFxAtlas(): THREE.CanvasTexture {
   tex.generateMipmaps = false;
   tex.minFilter = THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
+  cache.set(key, tex);
+  return tex;
+}
+
+/** 32^3 RGBA noise tile (128 KiB) for the High-tier volume plume. */
+export function getPlumeNoise3D(): THREE.Data3DTexture {
+  const key = 'plume-noise-3d';
+  const hit = cache.get(key);
+  if (hit) return hit as THREE.Data3DTexture;
+  const size = PLUME_NOISE_SIZE;
+  const data = new Uint8Array(size * size * size * 4);
+  fillPlumeNoise(data, size);
+  const tex = new THREE.Data3DTexture(data, size, size, size);
+  tex.name = 'PlumeNoise.3d';
+  tex.format = THREE.RGBAFormat;
+  tex.type = THREE.UnsignedByteType;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapR = THREE.RepeatWrapping;
+  tex.generateMipmaps = false;
+  tex.unpackAlignment = 1;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
   cache.set(key, tex);
   return tex;
 }

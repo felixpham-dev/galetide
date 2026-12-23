@@ -64,6 +64,21 @@ import {
   reducedImpact,
 } from '../src/sim/waterImpact.ts';
 import {
+  PLUME_STEPS,
+  PLUME_HULL_MAX,
+  PLUME_RADIUS,
+  PLUME_HEIGHT,
+  PLUME_DECK_OFFSET,
+  PLUME_SOFT_DISTANCE,
+  PLUME_NOISE_SIZE,
+  PLUME_FADE_IN,
+  PLUME_FADE_OUT,
+  plumeGate,
+  plumeTargetIntensity,
+  stepPlumeEnvelope,
+  fillPlumeNoise,
+} from '../src/sim/volumePlume.ts';
+import {
   makeDuel,
   stepDuel,
   solveBallistic,
@@ -895,6 +910,111 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   }
   assert.deepEqual(pool.map((s) => s.order), [3, 4]);
   ok(pool.every((s) => s.active), 'same-frame spam keeps pool full with latest two');
+}
+
+// --- volume plume ---
+{
+  ok(PLUME_STEPS >= 8 && PLUME_STEPS <= 10 && PLUME_STEPS === 8, 'volume plume steps in 8..10');
+  ok(PLUME_HULL_MAX === 38, 'volume plume hull threshold 38');
+  for (const [name, v] of [
+    ['radius', PLUME_RADIUS],
+    ['height', PLUME_HEIGHT],
+    ['deckOffset', PLUME_DECK_OFFSET],
+    ['softDistance', PLUME_SOFT_DISTANCE],
+    ['fadeIn', PLUME_FADE_IN],
+    ['fadeOut', PLUME_FADE_OUT],
+  ] as const) {
+    ok(Number.isFinite(v) && v > 0, `volume plume ${name} positive finite`);
+  }
+  ok(PLUME_NOISE_SIZE === 32, 'volume plume noise size 32');
+
+  ok(plumeGate('high', true, true, false) === true, 'plume gate high enabled');
+  ok(plumeGate('high', NaN, true, false) === false, 'plume gate rejects NaN soft');
+  ok(plumeGate('high', true, NaN, false) === false, 'plume gate rejects NaN available');
+  for (const [tier, soft, avail, failed, label] of [
+    ['medium', true, true, false, 'medium tier'],
+    ['low', true, true, false, 'low tier'],
+    ['ultra', true, true, false, 'unknown tier'],
+    [null, true, true, false, 'null tier'],
+    ['high', false, true, false, 'soft disabled'],
+    ['high', null, true, false, 'soft null'],
+    ['high', true, false, false, 'unavailable'],
+    ['high', true, true, true, 'failed'],
+    ['high', true, null, false, 'null available'],
+  ] as const) {
+    ok(plumeGate(tier, soft, avail, failed) === false, `plume gate rejects ${label}`);
+  }
+
+  ok(plumeTargetIntensity(38, false, false) === 0, 'plume intensity zero at threshold');
+  ok(plumeTargetIntensity(50, false, false) === 0, 'plume intensity zero above threshold');
+  ok(plumeTargetIntensity(20, true, false) === 0, 'plume intensity zero dead');
+  ok(plumeTargetIntensity(NaN, false, false) === 0, 'plume intensity zero NaN hull');
+  ok(plumeTargetIntensity(Infinity, false, false) === 0, 'plume intensity zero infinite hull');
+  ok(plumeTargetIntensity(-Infinity, false, false) === 0, 'plume intensity zero negative infinite hull');
+  approx(plumeTargetIntensity(20, false, false), 1, 1e-9, 'plume intensity full at low hull');
+  approx(plumeTargetIntensity(0, false, false), 1, 1e-9, 'plume intensity clamps full below ramp');
+  const justBurning = plumeTargetIntensity(37.9, false, false);
+  ok(justBurning > 0.45 && justBurning < 0.6, 'plume intensity ramps near threshold');
+  ok(plumeTargetIntensity(30, false, false) > plumeTargetIntensity(36, false, false), 'plume intensity rises as hull drops');
+  const red20 = plumeTargetIntensity(20, false, true);
+  ok(red20 > 0.4 && red20 < 0.7 && red20 < plumeTargetIntensity(20, false, false), 'plume reduced scales intensity down');
+  ok(plumeTargetIntensity(20, false, 0) === plumeTargetIntensity(20, false, false), 'plume falsy reduced ignored');
+
+  approx(stepPlumeEnvelope(0.2, 0.8, 0), 0.2, 1e-9, 'plume envelope dt 0 holds');
+  approx(stepPlumeEnvelope(0.2, 0.8, NaN), 0.2, 1e-9, 'plume envelope NaN dt holds');
+  approx(stepPlumeEnvelope(0.2, 0.8, -5), 0.2, 1e-9, 'plume envelope negative dt holds');
+  const up1 = stepPlumeEnvelope(0, 1, 0.016);
+  ok(up1 > 0 && up1 < 1 && up1 <= 0.016 / PLUME_FADE_IN + 1e-9, 'plume envelope fades in at rate');
+  let env = 0;
+  for (let i = 0; i < 100; i++) env = stepPlumeEnvelope(env, 1, 0.016);
+  approx(env, 1, 1e-9, 'plume envelope reaches target without overshoot');
+  let down = 1;
+  for (let i = 0; i < 100; i++) down = stepPlumeEnvelope(down, 0, 0.016);
+  approx(down, 0, 1e-9, 'plume envelope fades out no undershoot');
+  ok(stepPlumeEnvelope(1, 0, 0.016) < 1 && stepPlumeEnvelope(1, 0, 0.016) >= 0, 'plume envelope fades out immediately');
+  ok(stepPlumeEnvelope(5, 2, 0.016) >= 0 && stepPlumeEnvelope(5, 2, 0.016) <= 1, 'plume envelope clamps inputs');
+  ok(stepPlumeEnvelope(NaN, 0.5, 0.016) >= 0 && stepPlumeEnvelope(NaN, 0.5, 0.016) <= 1, 'plume envelope NaN current safe');
+  ok(stepPlumeEnvelope(0.5, NaN, 0.016) >= 0 && stepPlumeEnvelope(0.5, NaN, 0.016) <= 1, 'plume envelope NaN target safe');
+  const envSnap = stepPlumeEnvelope(0.25, 0.75, 1e9);
+  approx(envSnap, 0.75, 1e-9, 'plume envelope large dt clamps to target');
+  const envInfCur = stepPlumeEnvelope(Infinity, 0.5, 0.016);
+  ok(Number.isFinite(envInfCur) && envInfCur >= 0 && envInfCur <= 1, 'plume envelope Infinity current safe');
+  const envInfTarget = stepPlumeEnvelope(0.2, Infinity, 0.016);
+  ok(Number.isFinite(envInfTarget) && envInfTarget >= 0 && envInfTarget <= 1, 'plume envelope Infinity target safe');
+  const envInfDt = stepPlumeEnvelope(0.2, 0.8, Infinity);
+  ok(Number.isFinite(envInfDt) && envInfDt >= 0 && envInfDt <= 1, 'plume envelope Infinity dt safe');
+
+  const noiseSize = 4;
+  const n1 = new Uint8Array(noiseSize ** 3 * 4);
+  const n2 = new Uint8Array(noiseSize ** 3 * 4);
+  fillPlumeNoise(n1, noiseSize);
+  fillPlumeNoise(n2, noiseSize);
+  assert.deepEqual(n1, n2);
+  let min = 255, max = 0, sum = 0;
+  for (const b of n1) { if (b < min) min = b; if (b > max) max = b; sum += b; }
+  ok(min < max, 'plume noise varies');
+  const mean = sum / n1.length;
+  ok(mean > 80 && mean < 175, 'plume noise mean near midpoint');
+  const short = new Uint8Array(10).fill(7);
+  fillPlumeNoise(short, noiseSize);
+  ok(short.every((b) => b === 7), 'plume noise short buffer untouched');
+  const full = new Uint8Array(32 ** 3 * 4);
+  fillPlumeNoise(full);
+  let fmin = 255, fmax = 0;
+  for (const b of full) { if (b < fmin) fmin = b; if (b > fmax) fmax = b; }
+  ok(full.length === 131072 && fmin < fmax, 'plume noise 32^3 RGBA 128KiB');
+  const chMin = [255, 255, 255, 255], chMax = [0, 0, 0, 0], chSum = [0, 0, 0, 0];
+  for (let i = 0; i < full.length; i += 4) {
+    for (let ch = 0; ch < 4; ch++) {
+      const b = full[i + ch];
+      if (b < chMin[ch]) chMin[ch] = b;
+      if (b > chMax[ch]) chMax[ch] = b;
+      chSum[ch] += b;
+    }
+  }
+  const chCount = 32 ** 3;
+  ok(chMin.every((m, ch) => m < chMax[ch]), 'plume noise every channel varies');
+  ok(chSum.every((s) => s / chCount > 80 && s / chCount < 175), 'plume noise every channel mean near midpoint');
 }
 
 // --- ghost ---

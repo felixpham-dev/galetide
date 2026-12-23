@@ -15,6 +15,7 @@ import { WAKE_SPEED_MIN, WAKE_STERN_OFFSET, crestFactor, waveChop } from '../sim
 import { LightningRibbon } from './lightning.ts';
 import { WakeRibbon } from './wake.ts';
 import { WaterImpactSystem } from './waterImpact.ts';
+import { VolumePlumeSystem, type PlumeShipState } from './volumePlume.ts';
 import { addCue, clampCuesReduced, createVfxCues, resetCues, stepCues, type VfxCueKind, type VfxCues } from './vfxCues.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
@@ -301,6 +302,8 @@ export class GameView {
   private wakePlayer: WakeRibbon | null = null;
   private wakeEnemy: WakeRibbon | null = null;
   private waterImpact: WaterImpactSystem | null = null;
+  private volumePlume: VolumePlumeSystem | null = null;
+  private plumeShips: [PlumeShipState, PlumeShipState] | null = null;
   private duelCamSide = 1;
   private duelLow = false;
   private reefGroup: THREE.Group;
@@ -446,6 +449,7 @@ export class GameView {
     this.wakePlayer?.setTier(this.duelQualityTier);
     this.wakeEnemy?.setTier(this.duelQualityTier);
     this.waterImpact?.setTier(this.duelQualityTier);
+    this.volumePlume?.setTier(this.duelQualityTier);
     const wantPost = this.duelQualityTier === 'high';
     if (!wantPost) resetCues(this.cues);
     if (wantPost && !this.postfx && this.duelShips) {
@@ -459,6 +463,11 @@ export class GameView {
       this.postfx.setEnabled(wantPost);
       this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
     }
+    this.syncPlumeSoft();
+  }
+
+  private syncPlumeSoft(): void {
+    this.volumePlume?.setSoftDepth(this.postfx ? this.postfx.getSoftDepth() : null);
   }
 
   setDuelQuality(tier: DuelQualityTier): void {
@@ -509,6 +518,14 @@ export class GameView {
       segments: number;
       crownRows: number;
     };
+    volumePlume: {
+      available: boolean;
+      failed: boolean;
+      enabled: boolean;
+      active: number;
+      steps: number;
+      pool: number;
+    };
   } {
     const f = this.lastStormField;
     return {
@@ -546,6 +563,9 @@ export class GameView {
       waterImpact: this.waterImpact
         ? this.waterImpact.getInfo()
         : { crownPool: 0, ringPool: 0, activeCrowns: 0, activeRings: 0, segments: 0, crownRows: 0 },
+      volumePlume: this.volumePlume
+        ? this.volumePlume.getInfo()
+        : { available: false, failed: false, enabled: false, active: 0, steps: 0, pool: 0 },
     };
   }
 
@@ -616,6 +636,7 @@ export class GameView {
     if (this.postfx) {
       this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
     }
+    this.syncPlumeSoft();
   }
 
   private renderFrame(): void {
@@ -792,6 +813,12 @@ export class GameView {
 
     this.fx = new FxSystem(this.scene, { tier: this.duelQualityTier }, this.visualSeed);
     this.waterImpact = new WaterImpactSystem(this.scene, this.duelQualityTier);
+    this.volumePlume = new VolumePlumeSystem(this.scene);
+    const prevShaderError = this.renderer.debug.onShaderError;
+    this.renderer.debug.onShaderError = (gl, program, vs, fs) => {
+      this.volumePlume?.markFailed();
+      if (prevShaderError) prevShaderError(gl, program, vs, fs);
+    };
 
     const player = createTallShip('player');
     const enemy = createTallShip('enemy');
@@ -1076,6 +1103,7 @@ export class GameView {
     this.wakePlayer?.reset();
     this.wakeEnemy?.reset();
     this.waterImpact?.reset();
+    this.volumePlume?.reset();
     if (this.strikeGroup) {
       this.strikeGroup.visible = false;
       this.strikeColumnMat.opacity = 0;
@@ -1602,6 +1630,28 @@ export class GameView {
     this.wakePlayer?.update(dt, time, ampScale, this.waves, chop, p);
     this.wakeEnemy?.update(dt, time, ampScale, this.waves, chop, e);
 
+    this.syncPlumeSoft();
+    let plumeShips = this.plumeShips;
+    if (!plumeShips) {
+      plumeShips = [p, e];
+      this.plumeShips = plumeShips;
+    } else {
+      plumeShips[0] = p;
+      plumeShips[1] = e;
+    }
+    this.volumePlume?.update(
+      dt,
+      time,
+      plumeShips,
+      this.lastStormField.windX,
+      this.lastStormField.windZ,
+      this.duelReduceMotion,
+      vfxFlash,
+      this.fog.color,
+      tempest ? 0.0018 * 1.3 : 0.0018,
+      this.sunDir,
+    );
+
     // FX: damage smoke/fire, wakes, sinking debris.
     if (this.fx) {
       const fxs = this.fx;
@@ -1633,19 +1683,24 @@ export class GameView {
           continue;
         }
         const hull = s.hull;
+        const covered = this.volumePlume?.covers(si === 0 ? 0 : 1) === true;
         if (hull < 60) {
           const rate = hull < 25 ? 11 : hull < 45 ? 6 : 2.5;
           this.smokeAccumDuel[si] += rate * dt;
           while (this.smokeAccumDuel[si] >= 1) {
             this.smokeAccumDuel[si] -= 1;
             const fwd = -3 + this.rand() * 8;
-            fxs.smokePuff(
-              s.x + sx * fwd + (this.rand() - 0.5) * 3,
-              s.y + 4.2,
-              s.z + sz * fwd + (this.rand() - 0.5) * 3,
-              hull < 25 ? 0.16 : 0.25,
-              hull < 25 ? 1.25 : 0.95,
-            );
+            const jx = (this.rand() - 0.5) * 3;
+            const jz = (this.rand() - 0.5) * 3;
+            if (!covered) {
+              fxs.smokePuff(
+                s.x + sx * fwd + jx,
+                s.y + 4.2,
+                s.z + sz * fwd + jz,
+                hull < 25 ? 0.16 : 0.25,
+                hull < 25 ? 1.25 : 0.95,
+              );
+            }
           }
         } else {
           this.smokeAccumDuel[si] = 0;
@@ -1655,8 +1710,14 @@ export class GameView {
           while (this.fireAccumDuel[si] >= 1) {
             this.fireAccumDuel[si] -= 1;
             const fwd = -2 + this.rand() * 6;
-            fxs.flame(s.x + sx * fwd + (this.rand() - 0.5) * 2.2, s.y + 3.6 + this.rand() * 1.4, s.z + sz * fwd + (this.rand() - 0.5) * 2.2, 1.1);
-            if (this.rand() < 0.35) fxs.smokePuff(s.x + sx * fwd, s.y + 5.5, s.z + sz * fwd, 0.12, 1.3);
+            const jx = this.rand() - 0.5;
+            const jy = this.rand();
+            const jz = this.rand() - 0.5;
+            const extra = this.rand() < 0.35;
+            if (!covered) {
+              fxs.flame(s.x + sx * fwd + jx * 2.2, s.y + 3.6 + jy * 1.4, s.z + sz * fwd + jz * 2.2, 1.1);
+              if (extra) fxs.smokePuff(s.x + sx * fwd, s.y + 5.5, s.z + sz * fwd, 0.12, 1.3);
+            }
           }
         } else {
           this.fireAccumDuel[si] = 0;
