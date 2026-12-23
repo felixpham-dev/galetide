@@ -211,12 +211,15 @@ export class PostFX {
   }
 
   setSize(w: number, h: number, dpr: number): void {
-    if (w === this.lastW && h === this.lastH && dpr === this.lastDpr) return;
+    const sizeChanged = w !== this.lastW || h !== this.lastH;
+    const dprChanged = dpr !== this.lastDpr;
+    if (!sizeChanged && !dprChanged) return;
     this.lastW = w;
     this.lastH = h;
     this.lastDpr = dpr;
-    this.composer.setPixelRatio(dpr);
-    this.composer.setSize(w, h);
+    // shortcut: EffectComposer.setPixelRatio resizes too, so both changing at once still resizes twice; no combined API, revisit if resize hitch shows up.
+    if (dprChanged) this.composer.setPixelRatio(dpr);
+    if (sizeChanged) this.composer.setSize(w, h);
     this.syncSoft();
   }
 

@@ -172,9 +172,10 @@ function createBatch(scene: THREE.Scene, atlas: THREE.Texture, additive: boolean
         rgb = mix(rgb, uFogColor, fog * 0.55);
         float soft = 1.0;
         if (uSoftEnabled > 0.5 && vSoftDist > 0.0) {
-          float raw = texture2D(uDepth, gl_FragCoord.xy / uResolution).r;
+          // mirrors softDepth.ts linearizeDepth; keep in sync
+          float raw = clamp(texture2D(uDepth, gl_FragCoord.xy / uResolution).r, 0.0, 1.0);
           float denom = (uCameraFar + uCameraNear) - (raw * 2.0 - 1.0) * (uCameraFar - uCameraNear);
-          float sceneDist = (2.0 * uCameraNear * uCameraFar) / max(0.0001, denom);
+          float sceneDist = denom > 1e-6 ? (2.0 * uCameraNear * uCameraFar) / denom : uCameraFar;
           float gap = sceneDist - vDist;
           if (gap <= 0.0) discard;
           float x = clamp(gap / vSoftDist, 0.0, 1.0);

@@ -341,6 +341,21 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   const opposite = sampleStormField(mk([[1, 0, 1], [-1, 0, 1]]), 1, 0.5, false);
   approx(opposite.dirX, 0, 1e-6, 'zero-sum waves fallback x');
   approx(opposite.dirZ, 1, 1e-6, 'zero-sum waves fallback z');
+  const phaseRef = sampleStormField(mk([[1, 0, 2], [1, 0, 1]]), 12.3, 0.85, false);
+  for (const badPhase of [NaN, Infinity, -Infinity]) {
+    const bad = mk([[1, 0, 2], [1, 0, 1]]);
+    bad.phase[0] = badPhase;
+    const f = sampleStormField(bad, 12.3, 0.85, false);
+    ok(
+      f.dirX === phaseRef.dirX && f.dirZ === phaseRef.dirZ && f.gust === phaseRef.gust &&
+        f.speed === phaseRef.speed && f.tempestMul === phaseRef.tempestMul &&
+        f.windX === phaseRef.windX && f.windZ === phaseRef.windZ &&
+        f.gust >= 0.8 && f.gust <= 1.2 && f.speed > 0 &&
+        Number.isFinite(f.gust) && Number.isFinite(f.speed) &&
+        Number.isFinite(f.windX) && Number.isFinite(f.windZ),
+      `storm bad phase ${String(badPhase)} matches zero and stays finite`,
+    );
+  }
   ok(STORM_RAIN_WIND_BASE === 6.5 && STORM_FX_WIND_BASE === 2.5, 'storm base wind scales fixed');
 }
 
