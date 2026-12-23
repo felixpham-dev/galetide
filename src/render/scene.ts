@@ -14,6 +14,7 @@ import { buildLightningPlan } from '../sim/lightningPlan.ts';
 import { WAKE_SPEED_MIN, WAKE_STERN_OFFSET, crestFactor, waveChop } from '../sim/wake.ts';
 import { LightningRibbon } from './lightning.ts';
 import { WakeRibbon } from './wake.ts';
+import { addCue, clampCuesReduced, createVfxCues, resetCues, stepCues, type VfxCueKind, type VfxCues } from './vfxCues.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
 import { PostFX } from './postfx.ts';
@@ -271,6 +272,8 @@ export class GameView {
   private tmpVec2 = new THREE.Vector3();
   private fx: FxSystem | null = null;
   private postfx: PostFX | null = null;
+  private cues: VfxCues = createVfxCues();
+  private baseExposure = 1.08;
   private visualSeed = 1;
   private rand: () => number = mulberry32(1);
   private lastStormField: StormField;
@@ -421,6 +424,11 @@ export class GameView {
     return qualityDpr(tier, typeof window !== 'undefined' ? window.devicePixelRatio : 1);
   }
 
+  private emitCue(kind: VfxCueKind, amount: number): void {
+    if (this.duelQualityTier !== 'high') return;
+    addCue(this.cues, kind, amount, this.duelReduceMotion);
+  }
+
   private applyDuelQuality(): void {
     const dpr = this.duelTierDpr(this.duelQualityTier);
     this.renderer.setPixelRatio(dpr);
@@ -436,6 +444,7 @@ export class GameView {
     this.wakePlayer?.setTier(this.duelQualityTier);
     this.wakeEnemy?.setTier(this.duelQualityTier);
     const wantPost = this.duelQualityTier === 'high';
+    if (!wantPost) resetCues(this.cues);
     if (wantPost && !this.postfx && this.duelShips) {
       try {
         this.postfx = new PostFX(this.renderer, this.scene, this.camera);
@@ -487,6 +496,7 @@ export class GameView {
     wind: { dirX: number; dirZ: number; gust: number; speed: number; windX: number; windZ: number };
     lightning: { skyActive: boolean; skyTimer: number; strikeT: number };
     wake: { player: number; enemy: number };
+    cues: { bloomSpike: number; exposureBoost: number; whiteout: number };
   } {
     const f = this.lastStormField;
     return {
@@ -512,6 +522,11 @@ export class GameView {
       wake: {
         player: this.wakePlayer ? this.wakePlayer.sampleCount() : 0,
         enemy: this.wakeEnemy ? this.wakeEnemy.sampleCount() : 0,
+      },
+      cues: {
+        bloomSpike: this.cues.bloomSpike,
+        exposureBoost: this.cues.exposureBoost,
+        whiteout: this.cues.whiteout,
       },
     };
   }
@@ -559,6 +574,7 @@ export class GameView {
     this.duelReduceMotion = !!reduceMotion;
     this.duelShakeScale = next;
     if (this.duelReduceMotion) {
+      clampCuesReduced(this.cues);
       this.shake = 0;
       this.fovKick = 0;
       this.fovKickSm = 0;
@@ -584,8 +600,20 @@ export class GameView {
     }
   }
 
+  private renderFrame(): void {
+    const high = this.duelQualityTier === 'high';
+    this.renderer.toneMappingExposure = this.baseExposure * (high ? 1 + this.cues.exposureBoost : 1);
+    const post = this.postfx;
+    if (post && high) {
+      post.setCues(this.cues);
+      post.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
   snapshot(): HTMLCanvasElement {
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     return this.renderer.domElement;
   }
 
@@ -621,7 +649,7 @@ export class GameView {
     }
     this.fog.near = tempest ? 20 : 26;
     this.fog.far = tempest ? 240 : 330;
-    this.renderer.toneMappingExposure = (1.04 + 0.16 * stormMix) * (tempest ? 0.88 : 1);
+    this.baseExposure = (1.04 + 0.16 * stormMix) * (tempest ? 0.88 : 1);
     this.fog.color.copy(tmpColorC);
     this.ocean.uniforms.uSkyTop.value.copy(tmpColorA);
     this.ocean.uniforms.uSkyHorizon.value.copy(tmpColorB);
@@ -992,6 +1020,8 @@ export class GameView {
     if (this.flashLight) {
       this.flashLight.position.set(fx * 140 + rx * (this.rand() - 0.5) * 120, 160, fz * 140 + rz * (this.rand() - 0.5) * 120);
     }
+    this.emitCue('bloomSpike', 0.16);
+    this.emitCue('exposureBoost', 0.04);
   }
 
   resetDuelFx(): void {
@@ -1012,6 +1042,7 @@ export class GameView {
     }
     this.enemyFuseAccum = 0;
     this.blastFlash = 0;
+    resetCues(this.cues);
     this.fovKick = 0;
     this.fovKickSm = 0;
     this.duelShakeTime = 0;
@@ -1067,6 +1098,8 @@ export class GameView {
     const idx = ship.side === 'player' ? 0 : 1;
     this.muzzleLightT[idx] = 0.1;
     this.muzzleLightPower[idx] = double ? 1.7 : 1;
+    this.emitCue('bloomSpike', double ? 0.24 : 0.12);
+    this.emitCue('exposureBoost', double ? 0.08 : 0.04);
     this.fxEventSeq++;
   }
 
@@ -1084,6 +1117,8 @@ export class GameView {
       nz /= len;
     }
     this.fx.woodHit(x, y, z, nx, nz, rake);
+    this.emitCue('bloomSpike', rake ? 0.1 : 0.06);
+    this.emitCue('exposureBoost', rake ? 0.03 : 0.02);
     if (ship.side === 'player') {
       this.hitKick(rake ? 1.6 : 0.9);
       this.addShake(rake ? 0.22 : 0.1);
@@ -1096,10 +1131,15 @@ export class GameView {
     this.addShake(0.9);
     this.hitKick(1.5);
     this.blastFlash = Math.min(1, this.blastFlash + 0.85);
+    this.emitCue('bloomSpike', 0.45);
+    this.emitCue('exposureBoost', 0.18);
+    this.emitCue('whiteout', 0.05);
   }
 
   splashFx(x: number, y: number, z: number, scale = 1): void {
     this.fx?.waterSplash(x, y, z, scale);
+    this.emitCue('bloomSpike', 0.04);
+    this.emitCue('exposureBoost', 0.01);
     this.fxEventSeq++;
   }
 
@@ -1110,6 +1150,9 @@ export class GameView {
     this.addShake(0.6);
     this.hitKick(0.9);
     this.strikeFlash = 1;
+    this.emitCue('bloomSpike', 0.5);
+    this.emitCue('exposureBoost', 0.2);
+    this.emitCue('whiteout', 0.06);
     if (this.flashLight) this.flashLight.position.set(x + 34, 128, z + 44);
     if (this.strikeGroup) {
       this.hideZone();
@@ -1140,6 +1183,8 @@ export class GameView {
   /** Cannonball chipping a reef: small rock burst, faint shake. */
   reefShellFx(x: number, y: number, z: number): void {
     this.fx?.reefHit(x, y, z, 0.65);
+    this.emitCue('bloomSpike', 0.03);
+    this.emitCue('exposureBoost', 0.01);
     this.fxEventSeq++;
     this.addShake(0.06);
   }
@@ -1147,6 +1192,8 @@ export class GameView {
   /** Ship grounding on a reef: heavier rock burst, dampened recoil, kick and shake. */
   reefShipFx(ship: ShipState, x: number, y: number, z: number): void {
     this.fx?.reefHit(x, y, z, 1.5);
+    this.emitCue('bloomSpike', 0.12);
+    this.emitCue('exposureBoost', 0.04);
     this.fxEventSeq++;
     this.duelRecoil(ship, 0.6);
     this.hitKick(0.8);
@@ -1277,6 +1324,7 @@ export class GameView {
     this.strikeFlash = Math.max(0, this.strikeFlash - dt * 4.5);
     const vfxFlash = Math.min(2.2, flash + blastFlash + this.strikeFlash) * (this.duelReduceMotion ? 0.35 : 1);
     const reduced = this.duelReduceMotion;
+    stepCues(this.cues, dt);
     this.skyLightning?.update(dt, time, reduced);
     this.strikeLightning?.update(dt, time, reduced);
     const lowQ = this.duelQualityTier === 'low';
@@ -1700,8 +1748,6 @@ export class GameView {
       fxs.update(dt, time, (x, z) => sampleWave(this.waves, x, z, time, ampScale).y);
     }
 
-    const post = this.postfx;
-    if (post && this.duelQualityTier === 'high') post.render();
-    else this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
   }
 }

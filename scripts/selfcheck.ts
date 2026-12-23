@@ -32,6 +32,18 @@ import {
   WakeHistory,
 } from '../src/sim/wake.ts';
 import {
+  VFX_CUE_CAPS,
+  VFX_CUE_REDUCED_CAPS,
+  VFX_CUE_REDUCED_SCALE,
+  VFX_CUE_DECAY_TAU,
+  createVfxCues,
+  addCue,
+  clampCuesReduced,
+  stepCues,
+  resetCues,
+  type VfxCueKind,
+} from '../src/render/vfxCues.ts';
+import {
   makeDuel,
   stepDuel,
   solveBallistic,
@@ -533,6 +545,135 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   detB.prune(1.2);
   assert.deepEqual(detA.points, detB.points);
   ok(detA.points.every((p) => Number.isFinite(p.x) && Number.isFinite(p.z) && Number.isFinite(p.t) && p.strength >= 0 && p.strength <= 1), 'wake history samples finite');
+}
+
+// --- vfx cues ---
+{
+  assert.deepEqual(VFX_CUE_CAPS, { bloomSpike: 0.6, exposureBoost: 0.25, whiteout: 0.16 });
+  assert.deepEqual(VFX_CUE_REDUCED_CAPS, { bloomSpike: 0.21, exposureBoost: 0.0875, whiteout: 0.04 });
+  assert.deepEqual(VFX_CUE_DECAY_TAU, { bloomSpike: 0.16, exposureBoost: 0.2, whiteout: 0.075 });
+  ok(VFX_CUE_REDUCED_SCALE === 0.35, 'vfx reduced scale');
+
+  const c = createVfxCues();
+  ok(c.bloomSpike === 0 && c.exposureBoost === 0 && c.whiteout === 0, 'vfx cues start zero');
+  ok(c !== createVfxCues(), 'vfx cues fresh object');
+
+  addCue(c, 'bloomSpike', 0.2);
+  approx(c.bloomSpike, 0.2, 1e-9, 'vfx add bloom');
+  addCue(c, 'bloomSpike', 0.1);
+  approx(c.bloomSpike, 0.3, 1e-9, 'vfx add bloom accumulates');
+  addCue(c, 'bloomSpike', 10);
+  approx(c.bloomSpike, VFX_CUE_CAPS.bloomSpike, 1e-9, 'vfx bloom cap');
+  addCue(c, 'exposureBoost', 10);
+  approx(c.exposureBoost, VFX_CUE_CAPS.exposureBoost, 1e-9, 'vfx exposure cap');
+  addCue(c, 'whiteout', 10);
+  approx(c.whiteout, VFX_CUE_CAPS.whiteout, 1e-9, 'vfx whiteout cap');
+  ok(c.exposureBoost > 0 && c.whiteout > 0, 'vfx independent keys');
+
+  const badCues = createVfxCues();
+  addCue(badCues, 'bloomSpike', 0);
+  addCue(badCues, 'bloomSpike', -1);
+  addCue(badCues, 'bloomSpike', NaN);
+  addCue(badCues, 'bloomSpike', Infinity);
+  addCue(badCues, 'bloomSpike', -Infinity);
+  approx(badCues.bloomSpike, 0, 0, 'vfx invalid amount ignored');
+  addCue(badCues, 'nope' as unknown as VfxCueKind, 1);
+  ok(badCues.bloomSpike === 0 && badCues.exposureBoost === 0 && badCues.whiteout === 0, 'vfx unknown kind ignored');
+  (badCues as any).bloomSpike = -5;
+  addCue(badCues, 'bloomSpike', 0.1);
+  approx(badCues.bloomSpike, 0.1, 1e-9, 'vfx negative current repaired');
+  (badCues as any).bloomSpike = NaN;
+  addCue(badCues, 'bloomSpike', 0.1);
+  approx(badCues.bloomSpike, 0.1, 1e-9, 'vfx NaN current repaired');
+  const kept = createVfxCues();
+  kept.bloomSpike = 0.3;
+  kept.exposureBoost = 0.1;
+  kept.whiteout = 0.05;
+  for (const bad of [0, -1, NaN, Infinity, -Infinity]) addCue(kept, 'bloomSpike', bad);
+  ok(kept.bloomSpike === 0.3 && kept.exposureBoost === 0.1 && kept.whiteout === 0.05, 'vfx invalid amount keeps existing cue');
+
+  const rc = createVfxCues();
+  addCue(rc, 'bloomSpike', 0.4, true);
+  approx(rc.bloomSpike, 0.4 * VFX_CUE_REDUCED_SCALE, 1e-9, 'vfx reduced scales impulse');
+  addCue(rc, 'exposureBoost', 10, true);
+  approx(rc.exposureBoost, VFX_CUE_REDUCED_CAPS.exposureBoost, 1e-9, 'vfx reduced exposure cap');
+  addCue(rc, 'whiteout', 10, true);
+  approx(rc.whiteout, VFX_CUE_REDUCED_CAPS.whiteout, 1e-9, 'vfx reduced whiteout cap');
+  addCue(rc, 'bloomSpike', 10, true);
+  approx(rc.bloomSpike, VFX_CUE_REDUCED_CAPS.bloomSpike, 1e-9, 'vfx reduced bloom cap');
+  const rc2 = createVfxCues();
+  addCue(rc2, 'bloomSpike', 0.6);
+  addCue(rc2, 'bloomSpike', 0.1, true);
+  approx(rc2.bloomSpike, VFX_CUE_REDUCED_CAPS.bloomSpike, 1e-9, 'vfx reduced clamps existing high cue');
+  addCue(rc2, 'bloomSpike', 0.4);
+  approx(rc2.bloomSpike, VFX_CUE_CAPS.bloomSpike, 1e-9, 'vfx normal cap after reduced');
+  for (const kind of ['bloomSpike', 'exposureBoost', 'whiteout'] as VfxCueKind[]) rc2[kind] = VFX_CUE_CAPS[kind];
+  addCue(rc2, 'bloomSpike', 0.01, true);
+  addCue(rc2, 'exposureBoost', 0.01, true);
+  addCue(rc2, 'whiteout', 0.01, true);
+  for (const kind of ['bloomSpike', 'exposureBoost', 'whiteout'] as VfxCueKind[]) {
+    approx(rc2[kind], VFX_CUE_REDUCED_CAPS[kind], 1e-9, `vfx reduced clamps existing ${kind}`);
+  }
+
+  const clamp = createVfxCues();
+  clamp.bloomSpike = VFX_CUE_CAPS.bloomSpike;
+  clamp.exposureBoost = VFX_CUE_CAPS.exposureBoost;
+  clamp.whiteout = VFX_CUE_CAPS.whiteout;
+  clampCuesReduced(clamp);
+  for (const kind of ['bloomSpike', 'exposureBoost', 'whiteout'] as VfxCueKind[]) {
+    approx(clamp[kind], VFX_CUE_REDUCED_CAPS[kind], 1e-9, `vfx toggle reduced clamps ${kind}`);
+  }
+  const clampLow = createVfxCues();
+  clampLow.bloomSpike = 0.05;
+  clampLow.exposureBoost = 0.02;
+  clampLow.whiteout = 0.01;
+  clampCuesReduced(clampLow);
+  ok(clampLow.bloomSpike === 0.05 && clampLow.exposureBoost === 0.02 && clampLow.whiteout === 0.01, 'vfx clamp reduced keeps low cue');
+  const clampBad = { bloomSpike: NaN, exposureBoost: -1, whiteout: Infinity };
+  clampCuesReduced(clampBad);
+  ok(clampBad.bloomSpike === 0 && clampBad.exposureBoost === 0 && clampBad.whiteout === 0, 'vfx clamp reduced guards invalid');
+
+  const step = createVfxCues();
+  const baseStep = createVfxCues();
+  for (const kind of ['bloomSpike', 'exposureBoost', 'whiteout'] as VfxCueKind[]) {
+    step[kind] = 0.5;
+    baseStep[kind] = 0.5;
+  }
+  const snap = { ...step };
+  stepCues(step, 0);
+  assert.deepEqual(step, snap);
+  stepCues(step, -1);
+  assert.deepEqual(step, snap);
+  stepCues(step, NaN);
+  assert.deepEqual(step, snap);
+  stepCues(step, Infinity);
+  assert.deepEqual(step, snap);
+  ok(step.bloomSpike === 0.5 && step.exposureBoost === 0.5 && step.whiteout === 0.5, 'vfx step dt<=0 holds');
+
+  stepCues(step, 0.1);
+  for (const kind of ['bloomSpike', 'exposureBoost', 'whiteout'] as VfxCueKind[]) {
+    approx(step[kind], 0.5 * Math.exp(-0.1 / VFX_CUE_DECAY_TAU[kind]), 1e-9, `vfx decay ${kind}`);
+  }
+  const afterMid = { ...step };
+  stepCues(step, 0.05);
+  ok(step.bloomSpike < afterMid.bloomSpike && step.exposureBoost < afterMid.exposureBoost && step.whiteout < afterMid.whiteout, 'vfx decay monotonic');
+  stepCues(step, 1e9);
+  ok(step.bloomSpike === 0 && step.exposureBoost === 0 && step.whiteout === 0, 'vfx large dt zero');
+
+  const small = createVfxCues();
+  small.bloomSpike = 0.0005;
+  small.exposureBoost = 0.0005;
+  small.whiteout = 0.0005;
+  stepCues(small, 0.016);
+  ok(small.bloomSpike === 0 && small.exposureBoost === 0 && small.whiteout === 0, 'vfx epsilon snaps to zero');
+  const nasty = createVfxCues();
+  (nasty as any).bloomSpike = NaN;
+  (nasty as any).exposureBoost = -2;
+  (nasty as any).whiteout = 0.5;
+  stepCues(nasty, 0.1);
+  ok(nasty.bloomSpike === 0 && nasty.exposureBoost === 0 && nasty.whiteout > 0 && nasty.whiteout <= 0.5, 'vfx step guards NaN/negative');
+  resetCues(nasty);
+  ok(nasty.bloomSpike === 0 && nasty.exposureBoost === 0 && nasty.whiteout === 0, 'vfx reset zeros');
 }
 
 // --- ghost ---
