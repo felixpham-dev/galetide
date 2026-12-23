@@ -1,5 +1,5 @@
 import './styles.css';
-import { GameView } from './render/scene.ts';
+import { GameView, type DuelFxEventParams } from './render/scene.ts';
 import { GameAudio } from './audio.ts';
 import { makeDuelWaveSet } from './sim/waves.ts';
 import {
@@ -202,7 +202,7 @@ let practiceMode =
 let attemptCasual = !isRun && casualMode;
 
 const waves = makeDuelWaveSet(seed);
-const view = new GameView(el('canvas') as unknown as HTMLCanvasElement, waves);
+const view = new GameView(el('canvas') as unknown as HTMLCanvasElement, waves, seed);
 view.enableDuel({ low: currentQualityTier === 'low', postfx: qualityPostfx(currentQualityTier) });
 view.setDuelQuality(currentQualityTier);
 const audio = new GameAudio();
@@ -896,6 +896,7 @@ function startStage(initial = false): void {
   coachActive = false;
   qualityWarmupUntil = performance.now() + 1500;
   document.body.classList.toggle('casual-mode', !isRun && attemptCasual);
+  view.setVisualSeed(isRun ? stageSeed(seed, runStage) : seed);
   view.setDuelGhost(null);
   view.resetCameraDuel(duel);
   view.setDuelCamera(camMode, camLook, camZoom);
@@ -1873,6 +1874,26 @@ async function init(): Promise<void> {
         triangles: view.renderer.info.render.triangles,
         points: view.renderer.info.render.points,
       }),
+      fx: () => view.getDuelFxTelemetry(),
+      fxEvent: (name: string, p: DuelFxEventParams = {}) => {
+        const next: DuelFxEventParams = { ...p };
+        if (name === 'broadside') {
+          next.x ??= duel.player.x;
+          next.y ??= duel.player.y;
+          next.z ??= duel.player.z;
+          next.yaw ??= duel.player.yaw;
+          next.side ??= 1;
+        } else if (name === 'explosion') {
+          next.x ??= duel.enemy.x;
+          next.y ??= duel.enemy.y;
+          next.z ??= duel.enemy.z;
+        } else if (name === 'strike' || name === 'splash') {
+          next.x ??= duel.player.x;
+          next.y ??= duel.player.y;
+          next.z ??= duel.player.z;
+        }
+        return view.triggerDuelFxEvent(name, next);
+      },
       setHull: (ph: number, eh: number) => {
         duel.player.hull = ph;
         duel.enemy.hull = eh;

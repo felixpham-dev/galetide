@@ -4,6 +4,12 @@ import { ARENA_RADIUS, bearingTo, type BroadsideSide, type DuelState, type Enemy
 import { qualityDpr, type DuelQualityTier } from '../sim/duelSettings.ts';
 import { LIGHTNING_RADIUS, LIGHTNING_TELEGRAPH, type Reef } from '../sim/hazards.ts';
 import { mulberry32 } from '../sim/rng.ts';
+import {
+  sampleStormField,
+  STORM_FX_WIND_BASE,
+  STORM_RAIN_WIND_BASE,
+  type StormField,
+} from '../sim/stormField.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
 import { PostFX } from './postfx.ts';
@@ -12,6 +18,19 @@ import { createOcean, type OceanHandle } from './ocean.ts';
 import { createSky, type SkyHandle } from './sky.ts';
 
 export type DuelCameraMode = 'chase' | 'wide' | 'tactical';
+
+export type DuelFxEventName = 'broadside' | 'explosion' | 'splash' | 'strike' | 'skybolt';
+
+export interface DuelFxEventParams {
+  x?: number;
+  y?: number;
+  z?: number;
+  scale?: number;
+  yaw?: number;
+  side?: 1 | -1;
+}
+
+const SCENE_RNG_SALT = 0x27d4eb2d;
 
 const PALETTE_CALM = {
   top: new THREE.Color(0x14212e),
@@ -249,6 +268,12 @@ export class GameView {
   private tmpVec2 = new THREE.Vector3();
   private fx: FxSystem | null = null;
   private postfx: PostFX | null = null;
+  private visualSeed = 1;
+  private rand: () => number = mulberry32(1);
+  private lastStormField: StormField;
+  private lastDuelTime = 0;
+  private lastAmpScale = 0.9;
+  private fxEventSeq = 0;
   private rimLight!: THREE.DirectionalLight;
   private flashLight!: THREE.DirectionalLight;
   private pointLights: THREE.PointLight[] = [];
@@ -309,6 +334,7 @@ export class GameView {
     fogColor: new THREE.Color(0x263b4b),
     fogDensity: 0.0018,
     flashColor: new THREE.Color(0xdceaff),
+    windSpeed: 1,
   };
 
   private camPos = new THREE.Vector3();
@@ -328,8 +354,11 @@ export class GameView {
   private duelReduceMotion = false;
   private duelShakeScale = 1;
 
-  constructor(canvas: HTMLCanvasElement, waves: WaveSet) {
+  constructor(canvas: HTMLCanvasElement, waves: WaveSet, visualSeed = 1) {
     this.waves = waves;
+    this.visualSeed = Number.isFinite(visualSeed) ? visualSeed >>> 0 : 1;
+    this.rand = mulberry32((this.visualSeed ^ SCENE_RNG_SALT) >>> 0);
+    this.lastStormField = sampleStormField(this.waves, 0, 0.15, false);
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
@@ -401,7 +430,7 @@ export class GameView {
       this.duelLow = low;
       this.reefSignature = '';
     }
-    this.fx?.setQuality(low);
+    this.fx?.setTier(this.duelQualityTier);
     const wantPost = this.duelQualityTier === 'high';
     if (wantPost && !this.postfx && this.duelShips) {
       try {
@@ -428,6 +457,82 @@ export class GameView {
       pixelRatio: this.renderer.getPixelRatio(),
       postfx: this.duelQualityTier === 'high' && this.postfx !== null,
     };
+  }
+
+  setVisualSeed(seed: number): void {
+    this.visualSeed = Number.isFinite(seed) ? seed >>> 0 : 1;
+    this.rand = mulberry32((this.visualSeed ^ SCENE_RNG_SALT) >>> 0);
+    this.fx?.setSeed(this.visualSeed);
+    const drops = this.rainDrops;
+    if (drops) {
+      for (let i = 0; i < drops.length; i += 3) {
+        drops[i] = (this.rand() - 0.5) * 90;
+        drops[i + 1] = (this.rand() - 0.5) * 40;
+        drops[i + 2] = -55 + (this.rand() - 0.5) * 90;
+      }
+    }
+  }
+
+  getDuelFxTelemetry(): {
+    enabled: boolean;
+    tier: DuelQualityTier;
+    low: boolean;
+    seed: number;
+    eventSeq: number;
+    particles: { alpha: number; add: number; pending: number };
+    wind: { dirX: number; dirZ: number; gust: number; speed: number; windX: number; windZ: number };
+    lightning: { skyActive: boolean; skyTimer: number; strikeT: number };
+  } {
+    const f = this.lastStormField;
+    return {
+      enabled: this.fx !== null,
+      tier: this.duelQualityTier,
+      low: this.duelLow,
+      seed: this.visualSeed,
+      eventSeq: this.fxEventSeq,
+      particles: this.fx ? this.fx.getFxCounts() : { alpha: 0, add: 0, pending: 0 },
+      wind: {
+        dirX: f.dirX,
+        dirZ: f.dirZ,
+        gust: f.gust,
+        speed: f.speed,
+        windX: f.windX,
+        windZ: f.windZ,
+      },
+      lightning: {
+        skyActive: this.bolt ? this.bolt.visible : false,
+        skyTimer: this.boltTimer,
+        strikeT: this.strikeT,
+      },
+    };
+  }
+
+  triggerDuelFxEvent(name: string, params: DuelFxEventParams = {}): { accepted: boolean; eventSeq: number } {
+    const reject = (): { accepted: boolean; eventSeq: number } => ({
+      accepted: false,
+      eventSeq: this.fxEventSeq,
+    });
+    if (name !== 'broadside' && name !== 'explosion' && name !== 'splash' && name !== 'strike' && name !== 'skybolt') {
+      return reject();
+    }
+    for (const value of [params.x, params.y, params.z, params.scale, params.yaw]) {
+      if (value !== undefined && !Number.isFinite(value)) return reject();
+    }
+    if (params.side !== undefined && params.side !== 1 && params.side !== -1) return reject();
+    const x = params.x ?? 0;
+    const z = params.z ?? 0;
+    const y = params.y ?? sampleWave(this.waves, x, z, this.lastDuelTime, this.lastAmpScale).y;
+    const scale = Math.max(0.25, Math.min(3, params.scale ?? 1));
+    const yaw = params.yaw ?? 0;
+    const side: 1 | -1 = params.side === -1 ? -1 : 1;
+    const before = this.fxEventSeq;
+    if (name === 'broadside') this.broadsideFx({ x, y, z, yaw, side: 'player' }, side, false);
+    else if (name === 'explosion') this.explosionFx(x, y, z, 35 * scale);
+    else if (name === 'splash') this.splashFx(x, y, z, scale);
+    else if (name === 'strike') this.lightningStrikeFx(x, y, z, LIGHTNING_RADIUS);
+    else this.triggerLightning();
+    if (this.fxEventSeq === before) this.fxEventSeq++;
+    return { accepted: true, eventSeq: this.fxEventSeq };
   }
 
   setDuelCamera(mode: DuelCameraMode, lookYaw: number, zoom: number): void {
@@ -490,7 +595,8 @@ export class GameView {
     cz: number,
     tempest = false,
   ): void {
-    const stormDuel = tempest ? storm * 1.3 : storm;
+    const field = this.lastStormField;
+    const stormDuel = storm * field.tempestMul;
     const stormMix = Math.min(1, stormDuel);
     mixColor(tmpColorA, PALETTE_CALM.top, PALETTE_DUEL.top, stormMix);
     mixColor(tmpColorB, PALETTE_CALM.horizon, PALETTE_DUEL.horizon, stormMix);
@@ -516,6 +622,7 @@ export class GameView {
     this.ocean.uniforms.uTime.value = time;
     this.ocean.uniforms.uStorm.value = ampScale;
     this.ocean.uniforms.uCenter.value.set(cx, cz);
+    this.ocean.uniforms.uWind.value.set(field.dirX, field.dirZ);
     this.ocean.uniforms.uFlash.value = flash;
     this.ocean.uniforms.uFlashDir.value.copy(DUEL_MOON_DIR);
     this.ocean.uniforms.uSSSColor.value.setHex(0x1b6f73);
@@ -557,8 +664,8 @@ export class GameView {
     rlMat.opacity = 0.14 + stormDuel * 0.2 + flash * 0.35;
     rlMat.color.setRGB(0.62 + flash * 0.35, 0.74 + flash * 0.3, 0.82 + flash * 0.25);
     const fall = 30 + stormDuel * 8;
-    const windX = 5.5 * (tempest ? 1.3 : 1);
-    const windZ = -4.0 * (tempest ? 1.3 : 1);
+    const windX = field.windX * STORM_RAIN_WIND_BASE;
+    const windZ = field.windZ * STORM_RAIN_WIND_BASE;
     const camX = this.camera.position.x;
     const camY = this.camera.position.y;
     const camZ = this.camera.position.z;
@@ -572,9 +679,9 @@ export class GameView {
         Math.abs(drops[i] - camX) > 52 ||
         Math.abs(drops[i + 2] - camZ) > 52
       ) {
-        drops[i] = camX + (Math.random() - 0.5) * 90;
-        drops[i + 1] = camY + 8 + Math.random() * 28;
-        drops[i + 2] = camZ + (Math.random() - 0.5) * 90;
+        drops[i] = camX + (this.rand() - 0.5) * 90;
+        drops[i + 1] = camY + 8 + this.rand() * 28;
+        drops[i + 2] = camZ + (this.rand() - 0.5) * 90;
       }
       const o = (i / 3) * 6;
       linePos[o] = drops[i];
@@ -628,8 +735,7 @@ export class GameView {
       this.pointLights.push(light);
     }
 
-    this.fx = new FxSystem(this.scene, { low: !!opts.low });
-    this.fx.setWind(this.waves.dx[0] * 2.6, this.waves.dz[0] * 2.6);
+    this.fx = new FxSystem(this.scene, { tier: this.duelQualityTier }, this.visualSeed);
 
     const player = createTallShip('player');
     const enemy = createTallShip('enemy');
@@ -713,9 +819,9 @@ export class GameView {
     this.rainLinePositions = new Float32Array(rainCount * 6);
     for (let i = 0; i < rainCount; i++) {
       const o = i * 3;
-      this.rainDrops[o] = (Math.random() - 0.5) * 90;
-      this.rainDrops[o + 1] = (Math.random() - 0.5) * 40;
-      this.rainDrops[o + 2] = -55 + (Math.random() - 0.5) * 90;
+      this.rainDrops[o] = (this.rand() - 0.5) * 90;
+      this.rainDrops[o + 1] = (this.rand() - 0.5) * 40;
+      this.rainDrops[o + 2] = -55 + (this.rand() - 0.5) * 90;
     }
     const rainLineGeo = new THREE.BufferGeometry();
     rainLineGeo.setAttribute('position', new THREE.BufferAttribute(this.rainLinePositions, 3));
@@ -882,7 +988,7 @@ export class GameView {
     dir.y = 0;
     if (dir.lengthSq() < 1) dir.set(0, 0, 1);
     dir.normalize();
-    const yaw = Math.atan2(dir.x, dir.z) + (Math.random() - 0.5) * 1.1;
+    const yaw = Math.atan2(dir.x, dir.z) + (this.rand() - 0.5) * 1.1;
     const fx = Math.sin(yaw);
     const fz = Math.cos(yaw);
     const rx = Math.cos(yaw);
@@ -898,9 +1004,9 @@ export class GameView {
       for (let i = 0; i < 14; i++) {
         const t = (i + 1) / 14;
         const y = 46 + t * 440;
-        const off = (Math.random() - 0.5) * (s === 0 ? 74 : 108) + s * 2.4;
-        const nx = baseX + rx * off + fx * (Math.random() - 0.5) * 22;
-        const nz = baseZ + rz * off + fz * (Math.random() - 0.5) * 22;
+        const off = (this.rand() - 0.5) * (s === 0 ? 74 : 108) + s * 2.4;
+        const nx = baseX + rx * off + fx * (this.rand() - 0.5) * 22;
+        const nz = baseZ + rz * off + fz * (this.rand() - 0.5) * 22;
         pos.push(px, py, pz, nx, y, nz);
         px = nx;
         py = y;
@@ -911,7 +1017,7 @@ export class GameView {
     this.bolt.visible = true;
     this.boltMat.opacity = 1;
     if (this.flashLight) {
-      this.flashLight.position.set(fx * 140 + rx * (Math.random() - 0.5) * 120, 160, fz * 140 + rz * (Math.random() - 0.5) * 120);
+      this.flashLight.position.set(fx * 140 + rx * (this.rand() - 0.5) * 120, 160, fz * 140 + rz * (this.rand() - 0.5) * 120);
     }
   }
 
@@ -939,6 +1045,10 @@ export class GameView {
     this.duelShakeTime = 0;
     this.strikeT = 0;
     this.strikeFlash = 0;
+    this.fxEventSeq = 0;
+    this.lastDuelTime = 0;
+    this.lastAmpScale = 0.9;
+    this.lastStormField = sampleStormField(this.waves, 0, 0.15, false);
     this.duelShips?.enemy.setFuseGlow(0);
     if (this.bolt) this.bolt.visible = false;
     if (this.strikeGroup) {
@@ -978,16 +1088,18 @@ export class GameView {
     this.fovKick = Math.max(0, Math.min(1.0, this.fovKick + degrees));
   }
 
-  broadsideFx(ship: ShipState, side: 1 | -1, double = false): void {
+  broadsideFx(ship: Pick<ShipState, 'x' | 'y' | 'z' | 'yaw' | 'side'>, side: 1 | -1, double = false): void {
     if (!this.fx) return;
     this.fx.broadside(ship.x, ship.y, ship.z, ship.yaw, side, ship.side, double);
     const idx = ship.side === 'player' ? 0 : 1;
     this.muzzleLightT[idx] = 0.1;
     this.muzzleLightPower[idx] = double ? 1.7 : 1;
+    this.fxEventSeq++;
   }
 
   woodHitFx(ship: ShipState, x: number, y: number, z: number, rake = false): void {
     if (!this.fx) return;
+    this.fxEventSeq++;
     let nx = x - ship.x;
     let nz = z - ship.z;
     const len = Math.hypot(nx, nz);
@@ -1007,6 +1119,7 @@ export class GameView {
 
   explosionFx(x: number, y: number, z: number, radius = 35): void {
     this.fx?.explosion(x, y, z, radius);
+    this.fxEventSeq++;
     this.addShake(0.9);
     this.hitKick(1.5);
     this.blastFlash = Math.min(1, this.blastFlash + 0.85);
@@ -1014,11 +1127,13 @@ export class GameView {
 
   splashFx(x: number, y: number, z: number, scale = 1): void {
     this.fx?.waterSplash(x, y, z, scale);
+    this.fxEventSeq++;
   }
 
   /** Reef strike: bolt from the cloud deck to the zone, flash, shake and FOV kick. */
   lightningStrikeFx(x: number, y: number, z: number, radius = LIGHTNING_RADIUS): void {
     this.fx?.lightningStrike(x, y, z, radius);
+    this.fxEventSeq++;
     this.addShake(0.6);
     this.hitKick(0.9);
     this.strikeFlash = 1;
@@ -1027,7 +1142,7 @@ export class GameView {
     if (!this.strikeGroup) return;
     this.hideZone();
     this.strikeRingBase = radius;
-    this.strikeSeed = Math.random() * Math.PI * 2;
+    this.strikeSeed = this.rand() * Math.PI * 2;
     const strands = this.duelLow ? 2 : 3;
     const segs = this.duelLow ? 8 : 12;
     const pos = this.strikeBoltPositions;
@@ -1035,10 +1150,10 @@ export class GameView {
     let o = 0;
     for (let s = 0; s < strands; s++) {
       const spread = s === 0 ? 0 : 0.6 * radius;
-      const topX = x + (Math.random() - 0.5) * spread;
-      const topZ = z + (Math.random() - 0.5) * spread;
-      const bottomX = x + (Math.random() - 0.5) * (s === 0 ? 0 : radius * 0.3);
-      const bottomZ = z + (Math.random() - 0.5) * (s === 0 ? 0 : radius * 0.3);
+      const topX = x + (this.rand() - 0.5) * spread;
+      const topZ = z + (this.rand() - 0.5) * spread;
+      const bottomX = x + (this.rand() - 0.5) * (s === 0 ? 0 : radius * 0.3);
+      const bottomZ = z + (this.rand() - 0.5) * (s === 0 ? 0 : radius * 0.3);
       const amp = s === 0 ? 3.8 : 2.4;
       let px = topX;
       let py = topY;
@@ -1046,9 +1161,9 @@ export class GameView {
       for (let i = 1; i <= segs; i++) {
         const t = i / segs;
         const bend = amp * Math.sin(t * Math.PI);
-        const nx = topX + (bottomX - topX) * t + (Math.random() - 0.5) * bend * 2;
-        const nz = topZ + (bottomZ - topZ) * t + (Math.random() - 0.5) * bend * 2;
-        const ny = topY + (y - topY) * t + (i < segs ? (Math.random() - 0.5) * 3 : 0);
+        const nx = topX + (bottomX - topX) * t + (this.rand() - 0.5) * bend * 2;
+        const nz = topZ + (bottomZ - topZ) * t + (this.rand() - 0.5) * bend * 2;
+        const ny = topY + (y - topY) * t + (i < segs ? (this.rand() - 0.5) * 3 : 0);
         pos[o++] = px;
         pos[o++] = py;
         pos[o++] = pz;
@@ -1076,12 +1191,14 @@ export class GameView {
   /** Cannonball chipping a reef: small rock burst, faint shake. */
   reefShellFx(x: number, y: number, z: number): void {
     this.fx?.reefHit(x, y, z, 0.65);
+    this.fxEventSeq++;
     this.addShake(0.06);
   }
 
   /** Ship grounding on a reef: heavier rock burst, dampened recoil, kick and shake. */
   reefShipFx(ship: ShipState, x: number, y: number, z: number): void {
     this.fx?.reefHit(x, y, z, 1.5);
+    this.fxEventSeq++;
     this.duelRecoil(ship, 0.6);
     this.hitKick(0.8);
     this.addShake(ship.side === 'player' ? 0.35 : 0.18);
@@ -1161,6 +1278,7 @@ export class GameView {
     const ang = bearingTo(p, duel.enemy.x, duel.enemy.z);
     this.duelCamSide = ang >= 0 ? 1 : -1;
     this.resetDuelFx();
+    this.lastAmpScale = duel.ampScale;
     this.syncReefs(duel.reefs);
   }
 
@@ -1196,6 +1314,13 @@ export class GameView {
   ): void {
     const p = duel.player;
     const e = duel.enemy;
+    this.lastDuelTime = time;
+    this.lastAmpScale = ampScale;
+    this.lastStormField = sampleStormField(this.waves, time, storm, tempest);
+    this.fx?.setWind(
+      this.lastStormField.windX * STORM_FX_WIND_BASE,
+      this.lastStormField.windZ * STORM_FX_WIND_BASE,
+    );
     const fuseLit = duel.enemyFuse >= 0 && !e.dead;
     const fuseUrgency = fuseLit ? Math.min(1, 1 / (0.35 + duel.enemyFuse)) : 0;
     const blastFlash = this.blastFlash;
@@ -1358,6 +1483,7 @@ export class GameView {
       env.fogColor.copy(this.fog.color);
       env.fogDensity = tempest ? 0.0018 * 1.3 : 0.0018;
       env.flashColor.copy(DUEL_FLASH_COLOR);
+      env.windSpeed = this.lastStormField.speed;
       const place = (vis: TallShipVisual, s: ShipState): void => {
         const sink = s.sinkT;
         const rec = this.recoil[s.side === 'player' ? 0 : 1];
@@ -1485,9 +1611,9 @@ export class GameView {
             this.wakeAccumDuel[si] += 16 * dt;
             while (this.wakeAccumDuel[si] >= 1) {
               this.wakeAccumDuel[si] -= 1;
-              const a = Math.random() * Math.PI * 2;
-              const r = 7 + Math.random() * 10;
-              fxs.foam(s.x + Math.cos(a) * r, s.y, s.z + Math.sin(a) * r, 1.5 + Math.random() * 0.8, 1.6 + Math.random(), 0.5);
+              const a = this.rand() * Math.PI * 2;
+              const r = 7 + this.rand() * 10;
+              fxs.foam(s.x + Math.cos(a) * r, s.y, s.z + Math.sin(a) * r, 1.5 + this.rand() * 0.8, 1.6 + this.rand(), 0.5);
             }
           }
           continue;
@@ -1498,11 +1624,11 @@ export class GameView {
           this.smokeAccumDuel[si] += rate * dt;
           while (this.smokeAccumDuel[si] >= 1) {
             this.smokeAccumDuel[si] -= 1;
-            const fwd = -3 + Math.random() * 8;
+            const fwd = -3 + this.rand() * 8;
             fxs.smokePuff(
-              s.x + sx * fwd + (Math.random() - 0.5) * 3,
+              s.x + sx * fwd + (this.rand() - 0.5) * 3,
               s.y + 4.2,
-              s.z + sz * fwd + (Math.random() - 0.5) * 3,
+              s.z + sz * fwd + (this.rand() - 0.5) * 3,
               hull < 25 ? 0.16 : 0.25,
               hull < 25 ? 1.25 : 0.95,
             );
@@ -1514,9 +1640,9 @@ export class GameView {
           this.fireAccumDuel[si] += 14 * dt;
           while (this.fireAccumDuel[si] >= 1) {
             this.fireAccumDuel[si] -= 1;
-            const fwd = -2 + Math.random() * 6;
-            fxs.flame(s.x + sx * fwd + (Math.random() - 0.5) * 2.2, s.y + 3.6 + Math.random() * 1.4, s.z + sz * fwd + (Math.random() - 0.5) * 2.2, 1.1);
-            if (Math.random() < 0.35) fxs.smokePuff(s.x + sx * fwd, s.y + 5.5, s.z + sz * fwd, 0.12, 1.3);
+            const fwd = -2 + this.rand() * 6;
+            fxs.flame(s.x + sx * fwd + (this.rand() - 0.5) * 2.2, s.y + 3.6 + this.rand() * 1.4, s.z + sz * fwd + (this.rand() - 0.5) * 2.2, 1.1);
+            if (this.rand() < 0.35) fxs.smokePuff(s.x + sx * fwd, s.y + 5.5, s.z + sz * fwd, 0.12, 1.3);
           }
         } else {
           this.fireAccumDuel[si] = 0;
@@ -1526,14 +1652,14 @@ export class GameView {
           this.wakeAccumDuel[si] += (3 + s.speed * 1.7) * dt;
           while (this.wakeAccumDuel[si] >= 1) {
             this.wakeAccumDuel[si] -= 1;
-            const lat = (Math.random() - 0.5) * 2 * (2.0 + s.speed * 0.12);
-            const sternFwd = -14 - Math.random() * 3;
+            const lat = (this.rand() - 0.5) * 2 * (2.0 + s.speed * 0.12);
+            const sternFwd = -14 - this.rand() * 3;
             fxs.foam(
               s.x + sx * sternFwd + wx * lat,
               s.y,
               s.z + sz * sternFwd + wz * lat,
               0.75 + s.speed * 0.13,
-              1.5 + Math.random() * 0.8,
+              1.5 + this.rand() * 0.8,
               0.34,
               -sx * 0.4,
               -sz * 0.4,
@@ -1565,12 +1691,12 @@ export class GameView {
         const wz = -Math.sin(e.yaw);
         while (this.enemyFuseAccum >= 1) {
           this.enemyFuseAccum -= 1;
-          const fwd = -3 + Math.random() * 6;
-          const lat = (Math.random() - 0.5) * 3.2;
+          const fwd = -3 + this.rand() * 6;
+          const lat = (this.rand() - 0.5) * 3.2;
           const bx = e.x + sx * fwd + wx * lat;
           const bz = e.z + sz * fwd + wz * lat;
-          fxs.flame(bx, e.y + 3.4 + Math.random() * 1.4, bz, 0.65 + 0.65 * fuseUrgency);
-          if (Math.random() < 0.4) fxs.smokePuff(bx, e.y + 4.9, bz, 0.12, 0.85 + 0.4 * fuseUrgency);
+          fxs.flame(bx, e.y + 3.4 + this.rand() * 1.4, bz, 0.65 + 0.65 * fuseUrgency);
+          if (this.rand() < 0.4) fxs.smokePuff(bx, e.y + 4.9, bz, 0.12, 0.85 + 0.4 * fuseUrgency);
         }
       } else {
         this.enemyFuseAccum = 0;
@@ -1615,7 +1741,7 @@ export class GameView {
           mesh.position.set(shl.x, shl.y, shl.z);
           dir.set(shl.vx, shl.vy, shl.vz).normalize();
           mesh.quaternion.setFromUnitVectors(up, dir);
-          if (Math.random() < 0.55) fxs.shellTrail(shl.x, shl.y, shl.z);
+          if (this.rand() < 0.55) fxs.shellTrail(shl.x, shl.y, shl.z);
         } else {
           mesh.visible = false;
         }

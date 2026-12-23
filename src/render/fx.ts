@@ -1,8 +1,12 @@
 import * as THREE from 'three';
 import { getFxAtlas } from './textures.ts';
+import { mulberry32 } from '../sim/rng.ts';
+import { qualityFxScale, type DuelQualityTier } from '../sim/duelSettings.ts';
 
 // Pooled instanced-billboard FX: two draw calls (alpha + additive) backed by a canvas atlas.
 // Particles are simulated in fixed SoA-ish object pools and written into dynamic instance attributes.
+
+const FX_RNG_SALT = 0x85ebca6b;
 
 const TILE_GLOW = 0;
 const TILE_STAR = 1;
@@ -168,7 +172,7 @@ function createBatch(scene: THREE.Scene, atlas: THREE.Texture, additive: boolean
 }
 
 export interface FxQuality {
-  low: boolean;
+  tier: DuelQualityTier;
 }
 
 export class FxSystem {
@@ -179,21 +183,37 @@ export class FxSystem {
   private alphaCount = 0;
   private addCount = 0;
   private pending: PendingMuzzle[] = [];
-  private low: boolean;
+  private tier: DuelQualityTier;
+  private rand: () => number = mulberry32(1);
   private windX = 0;
   private windZ = 0;
 
-  constructor(scene: THREE.Scene, quality: FxQuality = { low: false }) {
+  constructor(scene: THREE.Scene, quality: FxQuality = { tier: 'high' }, seed = 1) {
     const atlas = getFxAtlas();
-    this.low = quality.low;
+    this.tier = quality.tier;
+    this.setSeed(seed);
     this.alphaBatch = createBatch(scene, atlas, false, 512);
     this.addBatch = createBatch(scene, atlas, true, 256);
     for (let i = 0; i < 512; i++) this.alphaPool.push(makeParticle());
     for (let i = 0; i < 256; i++) this.addPool.push(makeParticle());
   }
 
-  setQuality(low: boolean): void {
-    this.low = low;
+  setTier(tier: DuelQualityTier): void {
+    if (tier !== 'high' && tier !== 'medium' && tier !== 'low') tier = 'high';
+    this.tier = tier;
+  }
+
+  getTier(): DuelQualityTier {
+    return this.tier;
+  }
+
+  setSeed(seed: number): void {
+    const s = Number.isFinite(seed) ? seed >>> 0 : 1;
+    this.rand = mulberry32((s ^ FX_RNG_SALT) >>> 0);
+  }
+
+  getFxCounts(): { alpha: number; add: number; pending: number } {
+    return { alpha: this.alphaCount, add: this.addCount, pending: this.pending.length };
   }
 
   setWind(x: number, z: number): void {
@@ -212,7 +232,8 @@ export class FxSystem {
   }
 
   private countN(n: number): number {
-    return this.low ? Math.max(1, Math.round(n * 0.5)) : n;
+    const scale = qualityFxScale(this.tier);
+    return scale >= 1 ? n : Math.max(1, Math.round(n * scale));
   }
 
   private spawnAdd(
@@ -221,7 +242,7 @@ export class FxSystem {
     life: number, tile: number,
     s0x: number, s0y: number, s1x: number, s1y: number,
     r: number, g: number, b: number, a: number,
-    grav = 0, drag = 0, wind = 0, rot = Math.random() * Math.PI * 2, rotV = 0,
+    grav = 0, drag = 0, wind = 0, rot = this.rand() * Math.PI * 2, rotV = 0,
   ): void {
     if (this.addCount >= this.addPool.length) return;
     const p = this.addPool[this.addCount++];
@@ -240,7 +261,7 @@ export class FxSystem {
     life: number, tile: number,
     s0x: number, s0y: number, s1x: number, s1y: number,
     r: number, g: number, b: number, a: number,
-    grav = 0, drag = 0, wind = 0, rot = Math.random() * Math.PI * 2, rotV = 0,
+    grav = 0, drag = 0, wind = 0, rot = this.rand() * Math.PI * 2, rotV = 0,
     water = false, fadeIn = 0.08,
   ): void {
     if (this.alphaCount >= this.alphaPool.length) return;
@@ -288,7 +309,7 @@ export class FxSystem {
       heavy ? 1.9 : 1.6, heavy ? 1.9 : 1.6,
       (heavy ? 5.0 : 4.4) * pwr, (heavy ? 5.0 : 4.4) * pwr,
       heavy ? 4.0 : 3.2, heavy ? 2.3 : 1.8, heavy ? 0.85 : 0.7, 0.9,
-      0, 0, 0, Math.random() * 6.28, 2,
+      0, 0, 0, this.rand() * 6.28, 2,
     );
     this.spawnAdd(
       x + lx * (heavy ? 1.1 : 0.8), y, z + lz * (heavy ? 1.1 : 0.8),
@@ -297,7 +318,7 @@ export class FxSystem {
       (heavy ? 2.2 : 1.8) * pwr, (heavy ? 2.2 : 1.8) * pwr,
       (heavy ? 7.4 : 6.0) * pwr, (heavy ? 7.4 : 6.0) * pwr,
       heavy ? 4.4 : 3.8, heavy ? 2.9 : 2.5, heavy ? 1.35 : 1.1, 0.95,
-      0, 0, 0, Math.random() * 6.28, 3,
+      0, 0, 0, this.rand() * 6.28, 3,
     );
     if (heavy) {
       // Second wider star layer for the double shot.
@@ -307,20 +328,20 @@ export class FxSystem {
         0.11, TILE_STAR,
         1.5 * pwr, 1.5 * pwr, 9.0 * pwr, 9.0 * pwr,
         4.0, 2.6, 1.2, 0.75,
-        0, 0, 0, Math.random() * 6.28, 4,
+        0, 0, 0, this.rand() * 6.28, 4,
       );
     }
     // Embers.
     const embers = this.countN(heavy ? 9 : 5);
     for (let i = 0; i < embers; i++) {
-      const spread = (Math.random() - 0.5) * (heavy ? 28 : 22);
+      const spread = (this.rand() - 0.5) * (heavy ? 28 : 22);
       const tx = -lz;
       const tz = lx;
-      const sp = (heavy ? 12 : 10) + Math.random() * (heavy ? 18 : 14);
+      const sp = (heavy ? 12 : 10) + this.rand() * (heavy ? 18 : 14);
       this.spawnAdd(
         x + lx * 1.0, y, z + lz * 1.0,
-        lx * sp + tx * spread * 0.35, 2 + Math.random() * (heavy ? 8 : 6), lz * sp + tz * spread * 0.35,
-        (heavy ? 0.55 : 0.45) + Math.random() * (heavy ? 0.75 : 0.6), TILE_SPARK,
+        lx * sp + tx * spread * 0.35, 2 + this.rand() * (heavy ? 8 : 6), lz * sp + tz * spread * 0.35,
+        (heavy ? 0.55 : 0.45) + this.rand() * (heavy ? 0.75 : 0.6), TILE_SPARK,
         0.28, 0.8, 0.1, 0.32,
         heavy ? 3.6 : 3.2, 1.6, 0.45, 0.9,
         8, 1.2, 0,
@@ -331,23 +352,23 @@ export class FxSystem {
     for (let i = 0; i < puffs; i++) {
       const tx = -lz;
       const tz = lx;
-      const lat = (Math.random() - 0.5) * (heavy ? 3.4 : 2.4);
-      const out = (heavy ? 11 : 9) + Math.random() * (heavy ? 8 : 6);
+      const lat = (this.rand() - 0.5) * (heavy ? 3.4 : 2.4);
+      const out = (heavy ? 11 : 9) + this.rand() * (heavy ? 8 : 6);
       const push = heavy ? 1.4 : 1.2;
       this.spawnAlpha(
-        x + lx * (push + Math.random() * 1.4) + tx * lat,
-        y + (Math.random() - 0.3) * 0.8,
-        z + lz * (push + Math.random() * 1.4) + tz * lat,
-        lx * out + tx * (Math.random() - 0.5) * 4,
-        1.0 + Math.random() * 1.6,
-        lz * out + tz * (Math.random() - 0.5) * 4,
-        2.1 + Math.random() * 1.2, TILE_SMOKE,
+        x + lx * (push + this.rand() * 1.4) + tx * lat,
+        y + (this.rand() - 0.3) * 0.8,
+        z + lz * (push + this.rand() * 1.4) + tz * lat,
+        lx * out + tx * (this.rand() - 0.5) * 4,
+        1.0 + this.rand() * 1.6,
+        lz * out + tz * (this.rand() - 0.5) * 4,
+        2.1 + this.rand() * 1.2, TILE_SMOKE,
         heavy ? 1.6 : 1.4, heavy ? 1.6 : 1.4,
-        (heavy ? 6.0 : 5.2) + Math.random() * (heavy ? 2.6 : 2.0),
-        (heavy ? 6.0 : 5.2) + Math.random() * (heavy ? 2.6 : 2.0),
+        (heavy ? 6.0 : 5.2) + this.rand() * (heavy ? 2.6 : 2.0),
+        (heavy ? 6.0 : 5.2) + this.rand() * (heavy ? 2.6 : 2.0),
         0.30, 0.34, 0.38, (heavy ? 0.42 : 0.36) * pwr,
         0, 1.8, 0.55,
-        Math.random() * 6.28, (Math.random() - 0.5) * 0.5,
+        this.rand() * 6.28, (this.rand() - 0.5) * 0.5,
         false, 0.12,
       );
     }
@@ -360,18 +381,18 @@ export class FxSystem {
       rake ? 1.3 : 0.7, rake ? 1.3 : 0.7,
       rake ? 5.2 : 3.0, rake ? 5.2 : 3.0,
       rake ? 4.4 : 3.2, rake ? 3.0 : 2.0, rake ? 1.1 : 0.9, 0.95,
-      0, 0, 0, Math.random() * 6.28, 2,
+      0, 0, 0, this.rand() * 6.28, 2,
     );
     const sparks = this.countN(rake ? 14 : 7);
     for (let i = 0; i < sparks; i++) {
       const tx = -nz;
       const tz = nx;
-      const sp = (rake ? 8 : 6) + Math.random() * (rake ? 16 : 12);
-      const side = (Math.random() - 0.5) * (rake ? 14 : 10);
+      const sp = (rake ? 8 : 6) + this.rand() * (rake ? 16 : 12);
+      const side = (this.rand() - 0.5) * (rake ? 14 : 10);
       this.spawnAdd(
         x, y, z,
-        nx * sp + tx * side, 2 + Math.random() * (rake ? 10 : 8), nz * sp + tz * side,
-        (rake ? 0.45 : 0.35) + Math.random() * (rake ? 0.55 : 0.45), TILE_SPARK,
+        nx * sp + tx * side, 2 + this.rand() * (rake ? 10 : 8), nz * sp + tz * side,
+        (rake ? 0.45 : 0.35) + this.rand() * (rake ? 0.55 : 0.45), TILE_SPARK,
         rake ? 0.34 : 0.26, rake ? 0.9 : 0.75, rake ? 0.12 : 0.08, rake ? 0.26 : 0.22,
         rake ? 4.6 : 3.4, rake ? 2.9 : 1.9, rake ? 1.0 : 0.55, 0.95,
         13, 0.8, 0,
@@ -379,18 +400,18 @@ export class FxSystem {
     }
     const chips = this.countN(rake ? 10 : 5);
     for (let i = 0; i < chips; i++) {
-      const sp = (rake ? 5 : 3) + Math.random() * (rake ? 11 : 8);
+      const sp = (rake ? 5 : 3) + this.rand() * (rake ? 11 : 8);
       const tx = -nz;
       const tz = nx;
-      const side = (Math.random() - 0.5) * (rake ? 11 : 8);
+      const side = (this.rand() - 0.5) * (rake ? 11 : 8);
       this.spawnAlpha(
         x, y, z,
-        nx * sp + tx * side, 3 + Math.random() * (rake ? 9 : 7), nz * sp + tz * side,
-        (rake ? 0.9 : 0.8) + Math.random() * (rake ? 0.8 : 0.7), TILE_SPLINTER,
+        nx * sp + tx * side, 3 + this.rand() * (rake ? 9 : 7), nz * sp + tz * side,
+        (rake ? 0.9 : 0.8) + this.rand() * (rake ? 0.8 : 0.7), TILE_SPLINTER,
         rake ? 0.85 : 0.75, rake ? 0.24 : 0.2, rake ? 0.6 : 0.5, rake ? 0.18 : 0.14,
         0.46, 0.31, 0.19, 0.95,
         15, 0.4, 0,
-        Math.random() * 6.28, (Math.random() - 0.5) * (rake ? 17 : 14),
+        this.rand() * 6.28, (this.rand() - 0.5) * (rake ? 17 : 14),
         false, 0.02,
       );
     }
@@ -400,12 +421,12 @@ export class FxSystem {
       const spread = rake ? 1.8 : 1.2;
       this.spawnAlpha(
         x + nx * 0.4, y + 0.2, z + nz * 0.4,
-        nx * (1 + Math.random() * 2) * push, 0.5 + Math.random() * spread, nz * (1 + Math.random() * 2) * push,
-        0.8 + Math.random() * 0.5, TILE_SMOKE,
+        nx * (1 + this.rand() * 2) * push, 0.5 + this.rand() * spread, nz * (1 + this.rand() * 2) * push,
+        0.8 + this.rand() * 0.5, TILE_SMOKE,
         rake ? 1.0 : 0.8, rake ? 1.0 : 0.8, rake ? 3.4 : 2.6, rake ? 3.4 : 2.6,
         rake ? 0.5 : 0.42, rake ? 0.42 : 0.37, rake ? 0.32 : 0.32, 0.32,
         0, 1.5, 0.4,
-        Math.random() * 6.28, 0,
+        this.rand() * 6.28, 0,
         false, 0.1,
       );
     }
@@ -417,48 +438,48 @@ export class FxSystem {
     // Gray/tan stone chips.
     const chips = this.countN(Math.round(11 * s));
     for (let i = 0; i < chips; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = (2.5 + Math.random() * 6.5) * (0.7 + 0.3 * s);
-      const sz = (0.65 + Math.random() * 0.55) * s;
-      const tan = Math.random() < 0.55;
+      const a = this.rand() * Math.PI * 2;
+      const sp = (2.5 + this.rand() * 6.5) * (0.7 + 0.3 * s);
+      const sz = (0.65 + this.rand() * 0.55) * s;
+      const tan = this.rand() < 0.55;
       this.spawnAlpha(
-        x + (Math.random() - 0.5) * 0.9 * s, y + (Math.random() - 0.5) * 0.6 * s, z + (Math.random() - 0.5) * 0.9 * s,
-        Math.cos(a) * sp, 3 + Math.random() * (4 + 3 * s), Math.sin(a) * sp,
-        1.1 + Math.random() * 1.1, TILE_SPLINTER,
+        x + (this.rand() - 0.5) * 0.9 * s, y + (this.rand() - 0.5) * 0.6 * s, z + (this.rand() - 0.5) * 0.9 * s,
+        Math.cos(a) * sp, 3 + this.rand() * (4 + 3 * s), Math.sin(a) * sp,
+        1.1 + this.rand() * 1.1, TILE_SPLINTER,
         0.7 * sz, 0.2 * sz, 0.95 * sz, 0.24 * sz,
         tan ? 0.58 : 0.46, tan ? 0.47 : 0.48, tan ? 0.34 : 0.52, 0.95,
         15, 0.3, 0.1,
-        Math.random() * 6.28, (Math.random() - 0.5) * 10,
+        this.rand() * 6.28, (this.rand() - 0.5) * 10,
         false, 0.02,
       );
     }
     // Sandy dust with darker smoke mixed in.
     const dust = this.countN(Math.round(5 * s));
     for (let i = 0; i < dust; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const rr = Math.random() * 1.2 * s;
-      const sz = (0.85 + Math.random() * 0.45) * s;
+      const a = this.rand() * Math.PI * 2;
+      const rr = this.rand() * 1.2 * s;
+      const sz = (0.85 + this.rand() * 0.45) * s;
       const dark = i % 3 === 2;
       this.spawnAlpha(
-        x + Math.cos(a) * rr, y + 0.2 + Math.random() * 0.9 * s, z + Math.sin(a) * rr,
-        Math.cos(a) * (0.8 + Math.random() * 2.2 * s), 0.9 + Math.random() * 1.8, Math.sin(a) * (0.8 + Math.random() * 2.2 * s),
-        1.1 + Math.random() * 1.0, TILE_SMOKE,
+        x + Math.cos(a) * rr, y + 0.2 + this.rand() * 0.9 * s, z + Math.sin(a) * rr,
+        Math.cos(a) * (0.8 + this.rand() * 2.2 * s), 0.9 + this.rand() * 1.8, Math.sin(a) * (0.8 + this.rand() * 2.2 * s),
+        1.1 + this.rand() * 1.0, TILE_SMOKE,
         sz, sz, sz * 4.0, sz * 4.0,
         dark ? 0.24 : 0.55, dark ? 0.24 : 0.49, dark ? 0.23 : 0.4, dark ? 0.34 : 0.32,
         0, 1.2, 0.5,
-        Math.random() * 6.28, (Math.random() - 0.5) * 0.4,
+        this.rand() * 6.28, (this.rand() - 0.5) * 0.4,
         false, 0.12,
       );
     }
     // A few warm sparks/glints off the stone.
     const sparks = this.countN(Math.round(4 * s));
     for (let i = 0; i < sparks; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = (7 + Math.random() * 10) * (0.75 + 0.25 * s);
+      const a = this.rand() * Math.PI * 2;
+      const sp = (7 + this.rand() * 10) * (0.75 + 0.25 * s);
       this.spawnAdd(
         x, y + 0.25, z,
-        Math.cos(a) * sp, 2 + Math.random() * 7, Math.sin(a) * sp,
-        0.3 + Math.random() * 0.35, TILE_SPARK,
+        Math.cos(a) * sp, 2 + this.rand() * 7, Math.sin(a) * sp,
+        0.3 + this.rand() * 0.35, TILE_SPARK,
         0.24 * s, 0.7 * s, 0.08 * s, 0.22 * s,
         3.0, 2.4, 1.4, 0.9,
         11, 0.5, 0,
@@ -494,57 +515,57 @@ export class FxSystem {
       0.22 + 0.08 * s, TILE_GLOW,
       2.2 * s, 2.2 * s, 14 * s, 14 * s,
       3.6, 2.3, 0.9, 0.95,
-      0, 0, 0, Math.random() * 6.28, 2,
+      0, 0, 0, this.rand() * 6.28, 2,
     );
     this.spawnAdd(
       x, y + 2 * s, z, 0, 0.3, 0,
       0.16 + 0.06 * s, TILE_STAR,
       1.6 * s, 1.6 * s, 11 * s, 11 * s,
       4.2, 2.7, 1.0, 0.9,
-      0, 0, 0, Math.random() * 6.28, 3,
+      0, 0, 0, this.rand() * 6.28, 3,
     );
     // Staggered fireball flames around the blast point.
     const flames = this.countN(Math.round(10 + 4 * s));
     for (let i = 0; i < flames; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const rr = Math.random() * radius * 0.28;
-      const fs = 0.7 + Math.random() * 0.6;
+      const a = this.rand() * Math.PI * 2;
+      const rr = this.rand() * radius * 0.28;
+      const fs = 0.7 + this.rand() * 0.6;
       this.spawnAdd(
-        x + Math.cos(a) * rr, y + 1 + Math.random() * radius * 0.18, z + Math.sin(a) * rr,
-        Math.cos(a) * (2 + Math.random() * 3 * s), 3 + Math.random() * 5 * s, Math.sin(a) * (2 + Math.random() * 3 * s),
-        0.45 + Math.random() * 0.45, TILE_FLAME,
+        x + Math.cos(a) * rr, y + 1 + this.rand() * radius * 0.18, z + Math.sin(a) * rr,
+        Math.cos(a) * (2 + this.rand() * 3 * s), 3 + this.rand() * 5 * s, Math.sin(a) * (2 + this.rand() * 3 * s),
+        0.45 + this.rand() * 0.45, TILE_FLAME,
         1.4 * s * fs, 1.4 * s * fs, 3.2 * s * fs, 5.0 * s * fs,
-        3.4, 1.4 + Math.random() * 0.3, 0.3, 0.9,
+        3.4, 1.4 + this.rand() * 0.3, 0.3, 0.9,
         0, 0.7, 0.3,
-        Math.random() * 6.28, (Math.random() - 0.5) * 1.5,
+        this.rand() * 6.28, (this.rand() - 0.5) * 1.5,
       );
     }
     // Heavy dark smoke puffs.
     const puffs = this.countN(Math.round(7 + 3 * s));
     for (let i = 0; i < puffs; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const rr = Math.random() * radius * 0.3;
-      const psz = 2.0 * s * (0.8 + Math.random() * 0.5);
+      const a = this.rand() * Math.PI * 2;
+      const rr = this.rand() * radius * 0.3;
+      const psz = 2.0 * s * (0.8 + this.rand() * 0.5);
       this.spawnAlpha(
-        x + Math.cos(a) * rr, y + 1.5 + Math.random() * 3 * s, z + Math.sin(a) * rr,
-        Math.cos(a) * (1 + Math.random() * 2 * s), 2 + Math.random() * 3 * s, Math.sin(a) * (1 + Math.random() * 2 * s),
-        2.0 + Math.random() * 1.2, TILE_SMOKE,
+        x + Math.cos(a) * rr, y + 1.5 + this.rand() * 3 * s, z + Math.sin(a) * rr,
+        Math.cos(a) * (1 + this.rand() * 2 * s), 2 + this.rand() * 3 * s, Math.sin(a) * (1 + this.rand() * 2 * s),
+        2.0 + this.rand() * 1.2, TILE_SMOKE,
         psz, psz, psz * 3.8, psz * 3.8,
         0.16, 0.14, 0.13, 0.42,
         0, 0.7, 0.6,
-        Math.random() * 6.28, (Math.random() - 0.5) * 0.4,
+        this.rand() * 6.28, (this.rand() - 0.5) * 0.4,
         false, 0.12,
       );
     }
     // Radial sparks.
     const sparks = this.countN(Math.round(10 + 6 * s));
     for (let i = 0; i < sparks; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = (8 + Math.random() * 14) * s;
+      const a = this.rand() * Math.PI * 2;
+      const sp = (8 + this.rand() * 14) * s;
       this.spawnAdd(
         x + Math.cos(a) * radius * 0.08, y + 0.5, z + Math.sin(a) * radius * 0.08,
-        Math.cos(a) * sp, (3 + Math.random() * 12) * s, Math.sin(a) * sp,
-        0.45 + Math.random() * 0.55, TILE_SPARK,
+        Math.cos(a) * sp, (3 + this.rand() * 12) * s, Math.sin(a) * sp,
+        0.45 + this.rand() * 0.55, TILE_SPARK,
         0.28 * s, 0.8 * s, 0.12 * s, 0.25 * s,
         3.6, 2.0, 0.6, 0.9,
         9, 0.6, 0,
@@ -572,16 +593,16 @@ export class FxSystem {
     );
     const mists = this.countN(2 + Math.round(s));
     for (let i = 0; i < mists; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const rr = radius * 0.22 * Math.random();
+      const a = this.rand() * Math.PI * 2;
+      const rr = radius * 0.22 * this.rand();
       this.spawnAlpha(
         x + Math.cos(a) * rr, y + 0.8, z + Math.sin(a) * rr,
-        (Math.random() - 0.5) * 2, 1.6 + Math.random() * 1.8, (Math.random() - 0.5) * 2,
-        1.6 + Math.random() * 0.8, TILE_SMOKE,
+        (this.rand() - 0.5) * 2, 1.6 + this.rand() * 1.8, (this.rand() - 0.5) * 2,
+        1.6 + this.rand() * 0.8, TILE_SMOKE,
         1.8 * ring, 1.8 * ring, 6.0 * ring, 6.0 * ring,
         0.60, 0.69, 0.75, 0.22,
         0, 1.0, 0.5,
-        Math.random() * 6.28, 0,
+        this.rand() * 6.28, 0,
         false, 0.1,
       );
     }
@@ -607,12 +628,12 @@ export class FxSystem {
     );
     const drops = this.countN(8);
     for (let i = 0; i < drops; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 2 + Math.random() * 6;
+      const a = this.rand() * Math.PI * 2;
+      const r = 2 + this.rand() * 6;
       this.spawnAdd(
         x, y + 0.4, z,
-        Math.cos(a) * r, 6 + Math.random() * 7 * s, Math.sin(a) * r,
-        0.5 + Math.random() * 0.45, TILE_SPARK,
+        Math.cos(a) * r, 6 + this.rand() * 7 * s, Math.sin(a) * r,
+        0.5 + this.rand() * 0.45, TILE_SPARK,
         0.28 * s, 0.85 * s, 0.1 * s, 0.3 * s,
         1.3, 1.7, 2.1, 0.9,
         14, 0.3, 0,
@@ -621,13 +642,13 @@ export class FxSystem {
     const mists = this.countN(2);
     for (let i = 0; i < mists; i++) {
       this.spawnAlpha(
-        x + (Math.random() - 0.5) * 2 * s, y + 0.8, z + (Math.random() - 0.5) * 2 * s,
-        (Math.random() - 0.5) * 2, 0.8 + Math.random(), (Math.random() - 0.5) * 2,
-        1.0 + Math.random() * 0.6, TILE_SMOKE,
+        x + (this.rand() - 0.5) * 2 * s, y + 0.8, z + (this.rand() - 0.5) * 2 * s,
+        (this.rand() - 0.5) * 2, 0.8 + this.rand(), (this.rand() - 0.5) * 2,
+        1.0 + this.rand() * 0.6, TILE_SMOKE,
         1.6 * s, 1.6 * s, 5.2 * s, 5.2 * s,
         0.60, 0.69, 0.75, 0.22,
         0, 1.0, 0.5,
-        Math.random() * 6.28, 0,
+        this.rand() * 6.28, 0,
         false, 0.1,
       );
     }
@@ -642,24 +663,24 @@ export class FxSystem {
       0.2 + 0.06 * s, TILE_GLOW,
       2.4 * s, 2.4 * s, 13 * s, 13 * s,
       2.4, 3.6, 4.8, 0.95,
-      0, 0, 0, Math.random() * 6.28, 2,
+      0, 0, 0, this.rand() * 6.28, 2,
     );
     this.spawnAdd(
       x, y + 1.1 * s, z, 0, 0.3, 0,
       0.17 + 0.05 * s, TILE_STAR,
       1.8 * s, 1.8 * s, 11 * s, 11 * s,
       3.2, 4.4, 5.5, 0.95,
-      0, 0, 0, Math.random() * 6.28, 3,
+      0, 0, 0, this.rand() * 6.28, 3,
     );
     // Fast radial white-cyan spark fan.
     const sparks = this.countN(Math.round(12 + 8 * s));
     for (let i = 0; i < sparks; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = (10 + Math.random() * 16) * s;
+      const a = this.rand() * Math.PI * 2;
+      const sp = (10 + this.rand() * 16) * s;
       this.spawnAdd(
-        x + Math.cos(a) * 0.4 * s, y + 0.4 + Math.random() * 0.6 * s, z + Math.sin(a) * 0.4 * s,
-        Math.cos(a) * sp, 2 + Math.random() * 9 * s, Math.sin(a) * sp,
-        0.35 + Math.random() * 0.4, TILE_SPARK,
+        x + Math.cos(a) * 0.4 * s, y + 0.4 + this.rand() * 0.6 * s, z + Math.sin(a) * 0.4 * s,
+        Math.cos(a) * sp, 2 + this.rand() * 9 * s, Math.sin(a) * sp,
+        0.35 + this.rand() * 0.4, TILE_SPARK,
         0.3 * s, 0.9 * s, 0.1 * s, 0.28 * s,
         2.5, 3.6, 4.4, 0.95,
         8, 0.6, 0,
@@ -693,34 +714,34 @@ export class FxSystem {
     // Pale steam/mist rising off the strike.
     const steam = this.countN(Math.round(5 + 3 * s));
     for (let i = 0; i < steam; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const rr = Math.random() * 2.4 * s;
-      const sz = (1.1 + Math.random() * 0.5) * s;
+      const a = this.rand() * Math.PI * 2;
+      const rr = this.rand() * 2.4 * s;
+      const sz = (1.1 + this.rand() * 0.5) * s;
       this.spawnAlpha(
-        x + Math.cos(a) * rr, y + 0.6 + Math.random() * 1.0 * s, z + Math.sin(a) * rr,
-        Math.cos(a) * (0.5 + Math.random()), 1.7 + Math.random() * 2.0, Math.sin(a) * (0.5 + Math.random()),
-        1.2 + Math.random() * 0.8, TILE_SMOKE,
+        x + Math.cos(a) * rr, y + 0.6 + this.rand() * 1.0 * s, z + Math.sin(a) * rr,
+        Math.cos(a) * (0.5 + this.rand()), 1.7 + this.rand() * 2.0, Math.sin(a) * (0.5 + this.rand()),
+        1.2 + this.rand() * 0.8, TILE_SMOKE,
         sz, sz, sz * 4.2, sz * 4.2,
         0.66, 0.78, 0.86, 0.3,
         0, 0.9, 0.5,
-        Math.random() * 6.28, (Math.random() - 0.5) * 0.35,
+        this.rand() * 6.28, (this.rand() - 0.5) * 0.35,
         false, 0.12,
       );
     }
     // A few dark smoke puffs mixed into the steam.
     const dark = this.countN(Math.round(2 + s));
     for (let i = 0; i < dark; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const rr = Math.random() * 2.0 * s;
-      const sz = (0.9 + Math.random() * 0.4) * s;
+      const a = this.rand() * Math.PI * 2;
+      const rr = this.rand() * 2.0 * s;
+      const sz = (0.9 + this.rand() * 0.4) * s;
       this.spawnAlpha(
-        x + Math.cos(a) * rr, y + 0.8 + Math.random() * 1.2 * s, z + Math.sin(a) * rr,
-        Math.cos(a) * (0.4 + Math.random() * 0.8), 1.4 + Math.random() * 1.6, Math.sin(a) * (0.4 + Math.random() * 0.8),
-        1.5 + Math.random() * 0.9, TILE_SMOKE,
+        x + Math.cos(a) * rr, y + 0.8 + this.rand() * 1.2 * s, z + Math.sin(a) * rr,
+        Math.cos(a) * (0.4 + this.rand() * 0.8), 1.4 + this.rand() * 1.6, Math.sin(a) * (0.4 + this.rand() * 0.8),
+        1.5 + this.rand() * 0.9, TILE_SMOKE,
         sz, sz, sz * 4.6, sz * 4.6,
         0.17, 0.19, 0.22, 0.34,
         0, 0.85, 0.55,
-        Math.random() * 6.28, (Math.random() - 0.5) * 0.3,
+        this.rand() * 6.28, (this.rand() - 0.5) * 0.3,
         false, 0.14,
       );
     }
@@ -734,7 +755,7 @@ export class FxSystem {
       0.7 * size, 0.7 * size, 2.0 * size, 2.0 * size,
       0.74, 0.83, 0.88, alpha,
       0, 0.2, 0.15,
-      Math.random() * 6.28, (Math.random() - 0.5) * 0.4,
+      this.rand() * 6.28, (this.rand() - 0.5) * 0.4,
       true, 0.1,
     );
   }
@@ -754,15 +775,15 @@ export class FxSystem {
   spray(x: number, y: number, z: number, dx: number, dz: number, strength: number): void {
     const n = this.countN(3);
     for (let i = 0; i < n; i++) {
-      const side = (Math.random() - 0.5) * 4;
+      const side = (this.rand() - 0.5) * 4;
       const tx = -dz;
       const tz = dx;
       this.spawnAdd(
         x, y, z,
-        dx * (2 + Math.random() * 3 * strength) + tx * side,
-        2.5 + Math.random() * 3.5 * strength,
-        dz * (2 + Math.random() * 3 * strength) + tz * side,
-        0.45 + Math.random() * 0.4, TILE_SPARK,
+        dx * (2 + this.rand() * 3 * strength) + tx * side,
+        2.5 + this.rand() * 3.5 * strength,
+        dz * (2 + this.rand() * 3 * strength) + tz * side,
+        0.45 + this.rand() * 0.4, TILE_SPARK,
         0.25, 0.6, 0.1, 0.25,
         1.0, 1.35, 1.65, 0.75,
         10, 0.5, 0,
@@ -772,42 +793,42 @@ export class FxSystem {
 
   smokePuff(x: number, y: number, z: number, dark: number, size = 1): void {
     this.spawnAlpha(
-      x + (Math.random() - 0.5) * 1.6, y, z + (Math.random() - 0.5) * 1.6,
-      (Math.random() - 0.5) * 1.2, 2.6 + Math.random() * 2.2, (Math.random() - 0.5) * 1.2,
-      2.2 + Math.random() * 1.4, TILE_SMOKE,
+      x + (this.rand() - 0.5) * 1.6, y, z + (this.rand() - 0.5) * 1.6,
+      (this.rand() - 0.5) * 1.2, 2.6 + this.rand() * 2.2, (this.rand() - 0.5) * 1.2,
+      2.2 + this.rand() * 1.4, TILE_SMOKE,
       1.0 * size, 1.0 * size, 4.6 * size, 4.6 * size,
       dark, dark * 1.08, dark * 1.16, 0.34,
       0, 0.7, 0.7,
-      Math.random() * 6.28, (Math.random() - 0.5) * 0.3,
+      this.rand() * 6.28, (this.rand() - 0.5) * 0.3,
       false, 0.15,
     );
   }
 
   flame(x: number, y: number, z: number, scale = 1): void {
     this.spawnAdd(
-      x + (Math.random() - 0.5) * 0.8 * scale, y, z + (Math.random() - 0.5) * 0.8 * scale,
-      (Math.random() - 0.5) * 1.2, 1.4 + Math.random() * 1.8, (Math.random() - 0.5) * 1.2,
-      0.35 + Math.random() * 0.3, TILE_FLAME,
+      x + (this.rand() - 0.5) * 0.8 * scale, y, z + (this.rand() - 0.5) * 0.8 * scale,
+      (this.rand() - 0.5) * 1.2, 1.4 + this.rand() * 1.8, (this.rand() - 0.5) * 1.2,
+      0.35 + this.rand() * 0.3, TILE_FLAME,
       0.9 * scale, 1.2 * scale, 1.3 * scale, 2.0 * scale,
       3.4, 1.45, 0.32, 0.85,
       0, 0.8, 0.3,
-      Math.random() * 0.6 - 0.3, (Math.random() - 0.5) * 1.5,
+      this.rand() * 0.6 - 0.3, (this.rand() - 0.5) * 1.5,
     );
   }
 
   plankBurst(x: number, y: number, z: number, count: number): void {
     const n = this.countN(count);
     for (let i = 0; i < n; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = 3 + Math.random() * 7;
+      const a = this.rand() * Math.PI * 2;
+      const sp = 3 + this.rand() * 7;
       this.spawnAlpha(
-        x + (Math.random() - 0.5) * 4, y + 0.3, z + (Math.random() - 0.5) * 4,
-        Math.cos(a) * sp, 4 + Math.random() * 7, Math.sin(a) * sp,
-        1.4 + Math.random() * 1.2, TILE_SPLINTER,
+        x + (this.rand() - 0.5) * 4, y + 0.3, z + (this.rand() - 0.5) * 4,
+        Math.cos(a) * sp, 4 + this.rand() * 7, Math.sin(a) * sp,
+        1.4 + this.rand() * 1.2, TILE_SPLINTER,
         1.0, 0.28, 0.7, 0.18,
         0.42, 0.29, 0.18, 0.95,
         13, 0.3, 0.2,
-        Math.random() * 6.28, (Math.random() - 0.5) * 9,
+        this.rand() * 6.28, (this.rand() - 0.5) * 9,
         false, 0.02,
       );
     }

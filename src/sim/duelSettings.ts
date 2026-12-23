@@ -102,6 +102,10 @@ export function qualityPostfx(tier: DuelQualityTier): boolean {
   return tier === 'high';
 }
 
+export function qualityFxScale(tier: DuelQualityTier): number {
+  return tier === 'low' ? 0.5 : 1;
+}
+
 export interface QualityMonitor {
   pref: DuelQualityPref;
   tier: DuelQualityTier;

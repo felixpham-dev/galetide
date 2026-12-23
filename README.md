@@ -79,7 +79,7 @@ npx wrangler@4 pages deploy dist --project-name galetide --branch main
 - 6-wave Gerstner sum shared between vertex shader and CPU physics sampler; `makeDuelWaveSet` uses longer swell for 35 m tall ships
 - Fixed 60 Hz sim: `src/sim/duel.ts` (Broadside Duel: kinematic sailing, broadside arc/lead/shells, damage/sink, AI FSM) and `src/sim/ladder.ts` (Storm Run stages/refits)
 - Procedural tall ships (`src/render/ship.ts`, `textures.ts`), pooled instanced-billboard FX (`src/render/fx.ts`), gameplay-neutral bloom (`src/render/postfx.ts`), sky/storm, ocean foam/SSS, storm wall, rain/lightning, WebAudio synth (no asset files)
-- `?low=1` forces the low-quality path (no bloom, reduced particles); `?debug=1` exposes `window.__galetideDebug` snapshot/perf hooks
+- `?low=1` forces the low-quality path (no bloom, reduced particles); `?debug=1` exposes `window.__galetideDebug` snapshot/perf/fx/fxEvent hooks
 
 ## License
 
