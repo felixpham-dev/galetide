@@ -52,6 +52,18 @@ import {
   softParticleFade,
 } from '../src/render/softDepth.ts';
 import {
+  IMPACT_LOD,
+  IMPACT_CROWN_POOL,
+  IMPACT_RING_POOL,
+  IMPACT_RING_RADIAL_ROWS,
+  impactLod,
+  impactParams,
+  pickRecycleSlot,
+  crownEnvelope,
+  ringEnvelope,
+  reducedImpact,
+} from '../src/sim/waterImpact.ts';
+import {
   makeDuel,
   stepDuel,
   solveBallistic,
@@ -757,6 +769,132 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(Number.isFinite(f) && f >= 0 && f <= 1 && f >= prevFade, `soft fade monotonic scene dist ${dist}`);
     prevFade = f;
   }
+}
+
+// --- water impact ---
+{
+  ok(IMPACT_CROWN_POOL === 2 && IMPACT_RING_POOL === 2, 'water impact pool sizes');
+  ok(IMPACT_RING_RADIAL_ROWS === 2, 'water impact ring radial rows');
+  for (const tier of ['high', 'medium', 'low'] as const) {
+    const lod = IMPACT_LOD[tier];
+    ok(Number.isInteger(lod.segments) && lod.segments >= 8, `water impact ${tier} segments`);
+    ok(Number.isInteger(lod.crownRows) && lod.crownRows >= 2, `water impact ${tier} crown rows`);
+  }
+  ok(IMPACT_LOD.high.segments > IMPACT_LOD.medium.segments && IMPACT_LOD.medium.segments > IMPACT_LOD.low.segments, 'water impact segments descend by tier');
+  ok(IMPACT_LOD.high.crownRows > IMPACT_LOD.medium.crownRows && IMPACT_LOD.medium.crownRows > IMPACT_LOD.low.crownRows, 'water impact rows descend by tier');
+  assert.deepEqual(impactLod('high'), IMPACT_LOD.high);
+  for (const bad of ['ultra', '', null, undefined, NaN, 3] as const) {
+    assert.deepEqual(impactLod(bad), IMPACT_LOD.low, `water impact invalid tier ${String(bad)}`);
+  }
+
+  const strike = impactParams('strike', 12);
+  approx(strike.baseRadius, 4.8, 1e-9, 'strike base radius');
+  approx(strike.height, 10.8, 1e-9, 'strike height');
+  approx(strike.ringEnd, 13.8, 1e-9, 'strike ring end');
+  approx(strike.ringStart, 2.5, 1e-9, 'strike ring start');
+  approx(strike.ringWidth, 1.6, 1e-9, 'strike ring width');
+  approx(strike.crownLife, 0.85, 1e-9, 'strike crown life');
+  approx(strike.ringLife, 1.1, 1e-9, 'strike ring life');
+  ok(strike.kind === 'strike' && strike.lobes === 7, 'strike kind and lobes');
+  const explosion = impactParams('explosion', 35);
+  approx(explosion.baseRadius, 9.1, 1e-9, 'explosion base radius');
+  approx(explosion.height, 14.7, 1e-9, 'explosion height');
+  approx(explosion.ringEnd, 33.25, 1e-9, 'explosion ring end');
+  approx(explosion.ringStart, 2.5, 1e-9, 'explosion ring start');
+  approx(explosion.ringWidth, 2.75, 1e-9, 'explosion ring width');
+  approx(explosion.crownLife, 1.05, 1e-9, 'explosion crown life');
+  approx(explosion.ringLife, 1.35, 1e-9, 'explosion ring life');
+  ok(explosion.kind === 'explosion' && explosion.lobes === 9, 'explosion kind and lobes');
+  assert.deepEqual(impactParams('strike', 12), strike);
+  assert.deepEqual(impactParams('explosion', 35), explosion);
+  for (const p of [strike, explosion]) {
+    ok(Number.isFinite(p.radius) && Number.isFinite(p.baseRadius) && Number.isFinite(p.height), `water impact ${p.kind} finite dimensions`);
+    ok(p.baseRadius > 0 && p.height > 0 && p.ringStart > 0 && p.ringEnd > p.ringStart && p.ringWidth > 0, `water impact ${p.kind} positive dimensions`);
+    ok(Number.isInteger(p.lobes) && p.lobes >= 3, `water impact ${p.kind} integer lobes`);
+    ok(p.crownAlpha > 0 && p.crownAlpha <= 1 && p.ringAlpha > 0 && p.ringAlpha <= 1, `water impact ${p.kind} alpha in range`);
+    ok(p.tint.length === 3 && p.tint.every((v) => Number.isFinite(v) && v > 0.5 && v < 2), `water impact ${p.kind} tint bounded`);
+    ok(p.crownLife > 0 && p.crownLife < 2 && p.ringLife > p.crownLife && p.ringLife < 2, `water impact ${p.kind} lives ordered`);
+  }
+
+  const weirdKind = impactParams('volcano', 12);
+  ok(weirdKind.kind === 'strike', 'water impact invalid kind falls back to strike');
+  for (const bad of [NaN, Infinity, -Infinity, undefined, null] as const) {
+    assert.deepEqual(impactParams('strike', bad), strike, `water impact strike radius fallback ${String(bad)}`);
+    assert.deepEqual(impactParams('explosion', bad), explosion, `water impact explosion radius fallback ${String(bad)}`);
+  }
+  const tiny = impactParams('strike', -50);
+  ok(tiny.radius === 4 && tiny.ringStart < tiny.ringEnd, 'water impact radius clamps low');
+  const huge = impactParams('explosion', 1e9);
+  ok(huge.radius === 120 && huge.baseRadius <= 18 && huge.height <= 30 && huge.ringEnd <= 45, 'water impact radius clamps high and params bounded');
+  const debugSmall = impactParams('explosion', 35 * 0.25);
+  const debugBig = impactParams('explosion', 35 * 3);
+  ok(debugSmall.ringEnd > debugSmall.ringStart && debugBig.ringEnd <= 45 && debugBig.baseRadius <= 18, 'water impact debug scales bounded');
+
+  const c0 = crownEnvelope(0);
+  approx(c0.rise, 0, 1e-9, 'crown envelope rise starts 0');
+  approx(c0.alpha, 0, 1e-9, 'crown envelope alpha starts 0');
+  approx(c0.radiusScale, 0.78, 1e-9, 'crown envelope radius starts 0.78');
+  const c1 = crownEnvelope(1);
+  approx(c1.rise, 0, 1e-9, 'crown envelope rise ends 0');
+  approx(c1.alpha, 0, 1e-9, 'crown envelope alpha ends 0');
+  approx(c1.radiusScale, 1.2, 1e-9, 'crown envelope radius ends 1.2');
+  const cmid = crownEnvelope(0.5);
+  approx(cmid.rise, 1, 1e-9, 'crown envelope rise peaks mid');
+  ok(cmid.alpha > 0 && cmid.alpha <= 1, 'crown envelope alpha positive mid');
+  let prevRS = 0;
+  for (let i = 0; i <= 20; i++) {
+    const e = crownEnvelope(i / 20);
+    ok(Number.isFinite(e.rise) && Number.isFinite(e.alpha) && Number.isFinite(e.radiusScale), `crown envelope finite ${i}`);
+    ok(e.rise >= 0 && e.rise <= 1 && e.alpha >= 0 && e.alpha <= 1, `crown envelope bounded ${i}`);
+    ok(e.radiusScale >= prevRS - 1e-9, `crown envelope radius monotonic ${i}`);
+    prevRS = e.radiusScale;
+  }
+  for (const bad of [NaN, -1, 2, Infinity, -Infinity] as const) {
+    const e = crownEnvelope(bad);
+    ok(Number.isFinite(e.rise) && Number.isFinite(e.alpha) && Number.isFinite(e.radiusScale), `crown envelope invalid ${String(bad)} finite`);
+    ok(e.alpha >= 0 && e.alpha <= 1 && e.rise >= 0 && e.rise <= 1, `crown envelope invalid ${String(bad)} bounded`);
+  }
+
+  const r0 = ringEnvelope(0);
+  approx(r0.expand, 0, 1e-9, 'ring envelope expand starts 0');
+  approx(r0.alpha, 0, 1e-9, 'ring envelope alpha starts 0');
+  const r1 = ringEnvelope(1);
+  approx(r1.expand, 1, 1e-9, 'ring envelope expand ends 1');
+  approx(r1.alpha, 0, 1e-9, 'ring envelope alpha ends 0');
+  ok(ringEnvelope(0.5).expand > 0.5, 'ring envelope ease-out expands fast');
+  let prevExpand = -1;
+  for (let i = 0; i <= 20; i++) {
+    const e = ringEnvelope(i / 20);
+    ok(Number.isFinite(e.expand) && Number.isFinite(e.alpha), `ring envelope finite ${i}`);
+    ok(e.expand >= 0 && e.expand <= 1 && e.alpha >= 0 && e.alpha <= 1, `ring envelope bounded ${i}`);
+    ok(e.expand >= prevExpand - 1e-9, `ring envelope expand monotonic ${i}`);
+    prevExpand = e.expand;
+  }
+  for (const bad of [NaN, -1, 2, Infinity, -Infinity] as const) {
+    const e = ringEnvelope(bad);
+    ok(Number.isFinite(e.expand) && Number.isFinite(e.alpha) && e.expand >= 0 && e.expand <= 1 && e.alpha >= 0 && e.alpha <= 1, `ring envelope invalid ${String(bad)} safe`);
+  }
+
+  const red = reducedImpact(true);
+  ok(red.height > 0 && red.height < 1 && red.alpha > 0 && red.alpha < 1, 'reduced impact scales down');
+  assert.deepEqual(reducedImpact(false), { height: 1, alpha: 1 });
+  assert.deepEqual(reducedImpact(0), { height: 1, alpha: 1 });
+  assert.deepEqual(reducedImpact(NaN), { height: 1, alpha: 1 });
+
+  ok(pickRecycleSlot([]) === -1, 'pick recycle slot empty returns -1');
+  ok(pickRecycleSlot([{ active: false, order: 1 }, { active: false, order: 2 }]) === 0, 'pick recycle slot prefers first inactive');
+  ok(pickRecycleSlot([{ active: true, order: 1 }, { active: false, order: 2 }, { active: false, order: 3 }]) === 1, 'pick recycle slot finds later inactive');
+  ok(pickRecycleSlot([{ active: true, order: 5 }, { active: true, order: 2 }, { active: true, order: 7 }]) === 1, 'pick recycle slot old order');
+  ok(pickRecycleSlot([{ active: true, order: 3 }, { active: true, order: 3 }]) === 0, 'pick recycle slot tied order deterministic');
+  // Same-frame bursts: a capacity-2 pool must end up holding the two newest spawns.
+  const pool = [{ active: false, order: 0 }, { active: false, order: 0 }];
+  for (let order = 1; order <= 4; order++) {
+    const idx = pickRecycleSlot(pool);
+    pool[idx].active = true;
+    pool[idx].order = order;
+  }
+  assert.deepEqual(pool.map((s) => s.order), [3, 4]);
+  ok(pool.every((s) => s.active), 'same-frame spam keeps pool full with latest two');
 }
 
 // --- ghost ---
