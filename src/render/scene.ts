@@ -14,6 +14,7 @@ import { buildLightningPlan } from '../sim/lightningPlan.ts';
 import { WAKE_SPEED_MIN, WAKE_STERN_OFFSET, crestFactor, waveChop } from '../sim/wake.ts';
 import { LightningRibbon } from './lightning.ts';
 import { WakeRibbon } from './wake.ts';
+import { WaterImpactSystem } from './waterImpact.ts';
 import { addCue, clampCuesReduced, createVfxCues, resetCues, stepCues, type VfxCueKind, type VfxCues } from './vfxCues.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
@@ -299,6 +300,7 @@ export class GameView {
   private strikeLightning: LightningRibbon | null = null;
   private wakePlayer: WakeRibbon | null = null;
   private wakeEnemy: WakeRibbon | null = null;
+  private waterImpact: WaterImpactSystem | null = null;
   private duelCamSide = 1;
   private duelLow = false;
   private reefGroup: THREE.Group;
@@ -443,6 +445,7 @@ export class GameView {
     this.strikeLightning?.setTier(this.duelQualityTier);
     this.wakePlayer?.setTier(this.duelQualityTier);
     this.wakeEnemy?.setTier(this.duelQualityTier);
+    this.waterImpact?.setTier(this.duelQualityTier);
     const wantPost = this.duelQualityTier === 'high';
     if (!wantPost) resetCues(this.cues);
     if (wantPost && !this.postfx && this.duelShips) {
@@ -498,6 +501,14 @@ export class GameView {
     wake: { player: number; enemy: number };
     cues: { bloomSpike: number; exposureBoost: number; whiteout: number };
     softDepth: { available: boolean; enabled: boolean; width: number; height: number };
+    waterImpact: {
+      crownPool: number;
+      ringPool: number;
+      activeCrowns: number;
+      activeRings: number;
+      segments: number;
+      crownRows: number;
+    };
   } {
     const f = this.lastStormField;
     return {
@@ -532,6 +543,9 @@ export class GameView {
       softDepth: this.postfx
         ? this.postfx.getSoftInfo()
         : { available: false, enabled: false, width: 0, height: 0 },
+      waterImpact: this.waterImpact
+        ? this.waterImpact.getInfo()
+        : { crownPool: 0, ringPool: 0, activeCrowns: 0, activeRings: 0, segments: 0, crownRows: 0 },
     };
   }
 
@@ -777,6 +791,7 @@ export class GameView {
     }
 
     this.fx = new FxSystem(this.scene, { tier: this.duelQualityTier }, this.visualSeed);
+    this.waterImpact = new WaterImpactSystem(this.scene, this.duelQualityTier);
 
     const player = createTallShip('player');
     const enemy = createTallShip('enemy');
@@ -1060,6 +1075,7 @@ export class GameView {
     this.strikeLightning?.reset();
     this.wakePlayer?.reset();
     this.wakeEnemy?.reset();
+    this.waterImpact?.reset();
     if (this.strikeGroup) {
       this.strikeGroup.visible = false;
       this.strikeColumnMat.opacity = 0;
@@ -1131,6 +1147,7 @@ export class GameView {
 
   explosionFx(x: number, y: number, z: number, radius = 35): void {
     this.fx?.explosion(x, y, z, radius);
+    this.waterImpact?.bigSplash('explosion', x, z, radius);
     this.fxEventSeq++;
     this.addShake(0.9);
     this.hitKick(1.5);
@@ -1150,6 +1167,7 @@ export class GameView {
   /** Reef strike: bolt from the cloud deck to the zone, flash, shake and FOV kick. */
   lightningStrikeFx(x: number, y: number, z: number, radius = LIGHTNING_RADIUS): void {
     this.fx?.lightningStrike(x, y, z, radius);
+    this.waterImpact?.bigSplash('strike', x, z, radius);
     this.fxEventSeq++;
     this.addShake(0.6);
     this.hitKick(0.9);
@@ -1751,6 +1769,16 @@ export class GameView {
 
       fxs.update(dt, time, (x, z) => sampleWave(this.waves, x, z, time, ampScale).y);
     }
+    this.waterImpact?.update(
+      dt,
+      time,
+      ampScale,
+      this.waves,
+      this.duelReduceMotion,
+      vfxFlash,
+      this.fog.color,
+      tempest ? 0.0018 * 1.3 : 0.0018,
+    );
 
     this.renderFrame();
   }
