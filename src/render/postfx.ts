@@ -148,6 +148,15 @@ export interface SoftInfo {
   height: number;
 }
 
+export interface SoftDepthState {
+  enabled: boolean;
+  depth: THREE.DepthTexture | null;
+  width: number;
+  height: number;
+  near: number;
+  far: number;
+}
+
 // Lightweight HDR bloom + output pass. Only emissive/HDR particles and glass bloom because the
 // threshold sits above 1.0 in linear space; storm ocean/sky stays below it.
 export class PostFX {
@@ -245,6 +254,19 @@ export class PostFX {
       enabled: this.softAvailable && this.enabled,
       width: this.softPass ? this.softPass.width : 0,
       height: this.softPass ? this.softPass.height : 0,
+    };
+  }
+
+  /** Depth state for manual-clipped FX such as the V7 volume plume; never serialized. */
+  getSoftDepth(): SoftDepthState {
+    const on = this.enabled && this.softAvailable && this.softPass !== null;
+    return {
+      enabled: on,
+      depth: on && this.softPass ? this.softPass.depthTexture : null,
+      width: on && this.softPass ? this.softPass.width : 0,
+      height: on && this.softPass ? this.softPass.height : 0,
+      near: this.camera.near,
+      far: this.camera.far,
     };
   }
 
