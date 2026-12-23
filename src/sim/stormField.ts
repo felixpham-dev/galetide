@@ -31,7 +31,8 @@ export function sampleStormField(
   const dirX = len > 1e-6 ? sx / len : 0;
   const dirZ = len > 1e-6 ? sz / len : 1;
 
-  const phase = waves.phase[0] ?? 0;
+  const rawPhase = waves.phase[0] ?? 0;
+  const phase = Number.isFinite(rawPhase) ? rawPhase : 0;
   const rawT = Number.isFinite(time) ? time : 0;
   const t = Math.max(-1e6, Math.min(1e6, rawT));
   const gust = 1 + 0.14 * Math.sin(t * 0.77 + phase) + 0.06 * Math.sin(t * 1.93 + phase * 1.7);
