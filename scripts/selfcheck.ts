@@ -44,6 +44,14 @@ import {
   type VfxCueKind,
 } from '../src/render/vfxCues.ts';
 import {
+  SOFT_FX_LAYER,
+  SOFT_DISTANCE_BY_TILE,
+  softDistanceForTile,
+  sanitizeSoftCamera,
+  linearizeDepth,
+  softParticleFade,
+} from '../src/render/softDepth.ts';
+import {
   makeDuel,
   stepDuel,
   solveBallistic,
@@ -674,6 +682,81 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(nasty.bloomSpike === 0 && nasty.exposureBoost === 0 && nasty.whiteout > 0 && nasty.whiteout <= 0.5, 'vfx step guards NaN/negative');
   resetCues(nasty);
   ok(nasty.bloomSpike === 0 && nasty.exposureBoost === 0 && nasty.whiteout === 0, 'vfx reset zeros');
+}
+
+// --- soft depth ---
+{
+  ok(SOFT_FX_LAYER === 1, 'soft fx layer is 1');
+  assert.deepEqual([...SOFT_DISTANCE_BY_TILE], [0.3, 0.25, 2.0, 1.8, 1.2, 0.2, 1.1, 0.2]);
+  ok(SOFT_DISTANCE_BY_TILE.every((v) => Number.isFinite(v) && v > 0), 'soft distances finite positive');
+  for (let i = 0; i < SOFT_DISTANCE_BY_TILE.length; i++) {
+    approx(softDistanceForTile(i), SOFT_DISTANCE_BY_TILE[i], 1e-9, `soft distance tile ${i}`);
+  }
+  approx(softDistanceForTile(2.4), 2.0, 1e-9, 'soft distance rounds near integer down');
+  approx(softDistanceForTile(2.6), 1.8, 1e-9, 'soft distance rounds near integer up');
+  for (const bad of [-1, 8, 99, NaN, Infinity, -Infinity]) {
+    ok(softDistanceForTile(bad) === 0, `soft distance invalid ${String(bad)} returns 0`);
+  }
+
+  assert.deepEqual(sanitizeSoftCamera(0.3, 5000), { near: 0.3, far: 5000 });
+  assert.deepEqual(sanitizeSoftCamera(1, 100), { near: 1, far: 100 });
+  for (const bad of [
+    [6000, NaN],
+    [0, 5000],
+    [-1, 100],
+    [5, 1],
+    [0.3, 0.3],
+    [NaN, 100],
+    [0.3, Infinity],
+  ] as const) {
+    assert.deepEqual(sanitizeSoftCamera(bad[0], bad[1]), { near: 0.3, far: 5000 }, `soft camera invalid ${String(bad)}`);
+  }
+
+  approx(linearizeDepth(0, 0.3, 5000), 0.3, 1e-9, 'linear depth near plane');
+  approx(linearizeDepth(1, 0.3, 5000), 5000, 1e-9, 'linear depth far plane');
+  approx(linearizeDepth(0.5, 1, 100), 200 / 101, 1e-9, 'linear depth midpoint formula');
+  let prevD = -1;
+  for (const raw of [0, 0.1, 0.3, 0.5, 0.75, 0.9, 1]) {
+    const d = linearizeDepth(raw, 0.3, 5000);
+    ok(Number.isFinite(d) && d >= 0.3 && d <= 5000 && d > prevD, `linear depth monotonic raw ${raw}`);
+    prevD = d;
+  }
+  approx(linearizeDepth(-1, 0.3, 5000), 0.3, 1e-9, 'linear depth clamps raw low');
+  approx(linearizeDepth(2, 0.3, 5000), 5000, 1e-9, 'linear depth clamps raw high');
+  for (const bad of [
+    [NaN, 0.3, 5000],
+    [0.5, 0, 5000],
+    [0.5, 0.3, 0.3],
+    [0.5, 5, 1],
+    [0.5, NaN, 5000],
+    [0.5, 0.3, Infinity],
+  ] as const) {
+    ok(Number.isNaN(linearizeDepth(bad[0], bad[1], bad[2])), `linear depth invalid ${String(bad)} is NaN`);
+  }
+
+  const rawAt = (dist: number, near: number, far: number): number =>
+    (((far + near - (2 * near * far) / dist) / (far - near)) + 1) / 2;
+  const near = 1;
+  const far = 100;
+  ok(softParticleFade(2.5, rawAt(2.5, near, far), near, far, 2) === 0, 'soft fade at contact is 0');
+  ok(softParticleFade(3, rawAt(2.5, near, far), near, far, 2) === 0, 'soft fade behind occluder is 0');
+  approx(softParticleFade(2, rawAt(3, near, far), near, far, 2), 0.5, 1e-9, 'soft fade midpoint is 0.5');
+  approx(softParticleFade(2, rawAt(2.5, near, far), near, far, 2), 0.15625, 1e-9, 'soft fade quarter smoothstep');
+  ok(softParticleFade(2, rawAt(4, near, far), near, far, 2) === 1, 'soft fade beyond distance is 1');
+  ok(softParticleFade(20, 1, 0.3, 5000, 2) === 1, 'soft fade sky cleared depth is 1');
+  for (const badSoft of [0, -1, NaN, Infinity, -Infinity]) {
+    ok(softParticleFade(2, rawAt(1.5, near, far), near, far, badSoft) === 1, `soft fade disabled ${String(badSoft)}`);
+  }
+  ok(softParticleFade(NaN, rawAt(3, near, far), near, far, 2) === 1, 'soft fade NaN frag distance keeps particle');
+  ok(softParticleFade(2, NaN, near, far, 2) === 1, 'soft fade NaN scene depth keeps particle');
+  ok(softParticleFade(2, 0.5, 0, far, 2) === 1, 'soft fade invalid near keeps particle');
+  ok(softParticleFade(2, 0.5, near, near, 2) === 1, 'soft fade invalid far keeps particle');
+  let prevFade = -1;
+  for (const dist of [1, 2, 2.25, 2.5, 2.75, 3, 4, 5]) {
+    const f = softParticleFade(2, rawAt(dist, near, far), near, far, 2);
+    ok(Number.isFinite(f) && f >= 0 && f <= 1 && f >= prevFade, `soft fade monotonic scene dist ${dist}`);
+    prevFade = f;
+  }
 }
 
 // --- ghost ---

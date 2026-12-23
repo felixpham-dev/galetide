@@ -447,7 +447,7 @@ export class GameView {
     if (!wantPost) resetCues(this.cues);
     if (wantPost && !this.postfx && this.duelShips) {
       try {
-        this.postfx = new PostFX(this.renderer, this.scene, this.camera);
+        this.postfx = new PostFX(this.renderer, this.scene, this.camera, this.fx);
       } catch {
         this.postfx = null;
       }
@@ -497,6 +497,7 @@ export class GameView {
     lightning: { skyActive: boolean; skyTimer: number; strikeT: number };
     wake: { player: number; enemy: number };
     cues: { bloomSpike: number; exposureBoost: number; whiteout: number };
+    softDepth: { available: boolean; enabled: boolean; width: number; height: number };
   } {
     const f = this.lastStormField;
     return {
@@ -528,6 +529,9 @@ export class GameView {
         exposureBoost: this.cues.exposureBoost,
         whiteout: this.cues.whiteout,
       },
+      softDepth: this.postfx
+        ? this.postfx.getSoftInfo()
+        : { available: false, enabled: false, width: 0, height: 0 },
     };
   }
 
@@ -821,7 +825,7 @@ export class GameView {
 
     if (opts.postfx !== false && this.duelQualityTier === 'high' && !this.postfx) {
       try {
-        this.postfx = new PostFX(this.renderer, this.scene, this.camera);
+        this.postfx = new PostFX(this.renderer, this.scene, this.camera, this.fx);
       } catch {
         this.postfx = null;
       }

@@ -4,7 +4,11 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { CopyShader } from 'three/addons/shaders/CopyShader.js';
 import { VFX_CUE_CAPS, type VfxCues } from './vfxCues.ts';
+import { SOFT_FX_LAYER } from './softDepth.ts';
+import type { FxSystem } from './fx.ts';
 
 const baseBloomStrength = 0.42;
 const bloomSpikeGain = 0.55;
@@ -39,23 +43,155 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+/** Renders scene without FX, copies linear color, then draws FxSystem with depth fade. */
+class SoftScenePass extends Pass {
+  readonly sceneRT: THREE.WebGLRenderTarget;
+  width = 1;
+  height = 1;
+  private copyMat: THREE.ShaderMaterial;
+  private fsQuad: FullScreenQuad;
+
+  constructor(
+    renderer: THREE.WebGLRenderer,
+    private scene: THREE.Scene,
+    private camera: THREE.PerspectiveCamera,
+  ) {
+    super();
+    this.needsSwap = false;
+    this.clear = false;
+    const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+    const w = Math.max(1, Math.floor(size.x));
+    const h = Math.max(1, Math.floor(size.y));
+    const depth = new THREE.DepthTexture(w, h);
+    depth.minFilter = THREE.NearestFilter;
+    depth.magFilter = THREE.NearestFilter;
+    this.sceneRT = new THREE.WebGLRenderTarget(w, h, {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+      depthTexture: depth,
+    });
+    this.sceneRT.texture.colorSpace = THREE.NoColorSpace;
+    this.sceneRT.texture.generateMipmaps = false;
+    this.sceneRT.texture.name = 'SoftScene.rt';
+    this.width = w;
+    this.height = h;
+    this.copyMat = new THREE.ShaderMaterial({
+      uniforms: { tDiffuse: { value: null }, opacity: { value: 1 } },
+      vertexShader: CopyShader.vertexShader,
+      fragmentShader: CopyShader.fragmentShader,
+      blending: THREE.NoBlending,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.fsQuad = new FullScreenQuad(this.copyMat);
+  }
+
+  get depthTexture(): THREE.DepthTexture {
+    return this.sceneRT.depthTexture as THREE.DepthTexture;
+  }
+
+  setSize(width: number, height: number): void {
+    const w = Math.max(1, Math.floor(width));
+    const h = Math.max(1, Math.floor(height));
+    if (w === this.width && h === this.height) return;
+    this.width = w;
+    this.height = h;
+    this.sceneRT.setSize(w, h);
+  }
+
+  render(
+    renderer: THREE.WebGLRenderer,
+    _writeBuffer: THREE.WebGLRenderTarget,
+    readBuffer: THREE.WebGLRenderTarget,
+  ): void {
+    const prevAutoClear = renderer.autoClear;
+    const savedMask = this.camera.layers.mask;
+    renderer.autoClear = false;
+    try {
+      renderer.setRenderTarget(this.sceneRT);
+      renderer.clear(renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil);
+      this.camera.layers.set(0);
+      renderer.render(this.scene, this.camera);
+
+      renderer.setRenderTarget(readBuffer);
+      this.copyMat.uniforms.tDiffuse.value = this.sceneRT.texture;
+      this.fsQuad.render(renderer);
+
+      this.camera.layers.set(SOFT_FX_LAYER);
+      const prevBackground = this.scene.background;
+      this.scene.background = null;
+      try {
+        renderer.render(this.scene, this.camera);
+      } finally {
+        this.scene.background = prevBackground;
+      }
+    } finally {
+      this.camera.layers.mask = savedMask;
+      renderer.autoClear = prevAutoClear;
+    }
+  }
+
+  dispose(): void {
+    this.sceneRT.dispose();
+    this.copyMat.dispose();
+    this.fsQuad.dispose();
+  }
+}
+
+export interface SoftInfo {
+  available: boolean;
+  enabled: boolean;
+  width: number;
+  height: number;
+}
+
 // Lightweight HDR bloom + output pass. Only emissive/HDR particles and glass bloom because the
 // threshold sits above 1.0 in linear space; storm ocean/sky stays below it.
 export class PostFX {
   private composer: EffectComposer;
   private bloom: UnrealBloomPass;
   private whiteoutPass: ShaderPass;
+  private renderPass: RenderPass;
+  private softPass: SoftScenePass | null = null;
+  private softAvailable = false;
+  private fx: FxSystem | null;
+  private camera: THREE.PerspectiveCamera;
   private enabled = true;
+  private lastW = -1;
+  private lastH = -1;
+  private lastDpr = -1;
 
-  constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera) {
+  constructor(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    fx: FxSystem | null = null,
+  ) {
+    this.camera = camera;
+    this.fx = fx;
     this.composer = new EffectComposer(renderer);
-    this.composer.addPass(new RenderPass(scene, camera));
+    this.renderPass = new RenderPass(scene, camera);
+    if (fx) {
+      try {
+        this.softPass = new SoftScenePass(renderer, scene, camera);
+        this.softAvailable = true;
+      } catch {
+        this.softPass = null;
+        this.softAvailable = false;
+      }
+    }
+    this.composer.addPass(this.renderPass);
+    if (this.softPass) this.composer.addPass(this.softPass);
     const size = new THREE.Vector2(window.innerWidth, window.innerHeight);
     this.bloom = new UnrealBloomPass(size, baseBloomStrength, 0.55, 0.88);
     this.composer.addPass(this.bloom);
     this.whiteoutPass = new ShaderPass(WhiteoutShader);
     this.composer.addPass(this.whiteoutPass);
     this.composer.addPass(new OutputPass());
+    this.setEnabled(true);
   }
 
   setCues(cues: VfxCues): void {
@@ -66,12 +202,50 @@ export class PostFX {
   }
 
   setSize(w: number, h: number, dpr: number): void {
+    if (w === this.lastW && h === this.lastH && dpr === this.lastDpr) return;
+    this.lastW = w;
+    this.lastH = h;
+    this.lastDpr = dpr;
     this.composer.setPixelRatio(dpr);
     this.composer.setSize(w, h);
+    this.syncSoft();
   }
 
   setEnabled(on: boolean): void {
     this.enabled = on;
+    if (on && this.fx && this.softAvailable && this.softPass) {
+      this.softPass.enabled = true;
+      this.renderPass.enabled = false;
+    } else {
+      if (this.softPass) this.softPass.enabled = false;
+      this.renderPass.enabled = on;
+    }
+    this.syncSoft();
+  }
+
+  private syncSoft(): void {
+    if (!this.fx) return;
+    if (this.enabled && this.softAvailable && this.softPass) {
+      this.fx.setSoftDepth(
+        true,
+        this.softPass.depthTexture,
+        this.softPass.width,
+        this.softPass.height,
+        this.camera.near,
+        this.camera.far,
+      );
+    } else {
+      this.fx.setSoftDepth(false, null, 1, 1, this.camera.near, this.camera.far);
+    }
+  }
+
+  getSoftInfo(): SoftInfo {
+    return {
+      available: this.softAvailable,
+      enabled: this.softAvailable && this.enabled,
+      width: this.softPass ? this.softPass.width : 0,
+      height: this.softPass ? this.softPass.height : 0,
+    };
   }
 
   render(): void {
@@ -83,5 +257,6 @@ export class PostFX {
     this.composer.dispose();
     this.bloom.dispose();
     this.whiteoutPass.dispose();
+    this.softPass?.dispose();
   }
 }

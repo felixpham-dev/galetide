@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { getFxAtlas } from './textures.ts';
 import { mulberry32 } from '../sim/rng.ts';
 import { qualityFxScale, type DuelQualityTier } from '../sim/duelSettings.ts';
+import { SOFT_DISTANCE_BY_TILE, SOFT_FX_LAYER, sanitizeSoftCamera } from './softDepth.ts';
 
 // Pooled instanced-billboard FX: two draw calls (alpha + additive) backed by a canvas atlas.
 // Particles are simulated in fixed SoA-ish object pools and written into dynamic instance attributes.
@@ -116,6 +117,12 @@ function createBatch(scene: THREE.Scene, atlas: THREE.Texture, additive: boolean
       uAtlas: { value: atlas },
       uFogColor: { value: new THREE.Color(0x263b4b) },
       uFogDensity: { value: 0.0018 },
+      uDepth: { value: null as THREE.Texture | null },
+      uResolution: { value: new THREE.Vector2(1, 1) },
+      uCameraNear: { value: 0.3 },
+      uCameraFar: { value: 5000 },
+      uSoftEnabled: { value: 0 },
+      uSoftDistance: { value: new Float32Array(SOFT_DISTANCE_BY_TILE) },
     },
     vertexShader: /* glsl */ `
       attribute vec3 aCenter;
@@ -123,9 +130,12 @@ function createBatch(scene: THREE.Scene, atlas: THREE.Texture, additive: boolean
       attribute float aRot;
       attribute float aTile;
       attribute vec4 aColor;
+      uniform float uSoftEnabled;
+      uniform float uSoftDistance[8];
       varying vec2 vUv;
       varying vec4 vCol;
       varying float vDist;
+      varying float vSoftDist;
       void main() {
         vec4 mv = modelViewMatrix * vec4(aCenter, 1.0);
         float c = cos(aRot);
@@ -137,22 +147,40 @@ function createBatch(scene: THREE.Scene, atlas: THREE.Texture, additive: boolean
         vUv = (cell + vec2(uv.x, 1.0 - uv.y) * 0.96 + 0.02) * vec2(0.25, 0.5);
         vCol = aColor;
         vDist = -mv.z;
+        int softIdx = int(aTile + 0.5);
+        vSoftDist = (uSoftEnabled > 0.5 && softIdx >= 0 && softIdx < 8) ? uSoftDistance[softIdx] : 0.0;
       }
     `,
     fragmentShader: /* glsl */ `
       uniform sampler2D uAtlas;
       uniform vec3 uFogColor;
       uniform float uFogDensity;
+      uniform sampler2D uDepth;
+      uniform vec2 uResolution;
+      uniform float uCameraNear;
+      uniform float uCameraFar;
+      uniform float uSoftEnabled;
       varying vec2 vUv;
       varying vec4 vCol;
       varying float vDist;
+      varying float vSoftDist;
       void main() {
         vec4 t = texture2D(uAtlas, vUv);
         if (t.a < 0.012) discard;
         vec3 rgb = t.rgb * vCol.rgb;
         float fog = 1.0 - exp(-uFogDensity * vDist);
         rgb = mix(rgb, uFogColor, fog * 0.55);
-        gl_FragColor = vec4(rgb, t.a * vCol.a);
+        float soft = 1.0;
+        if (uSoftEnabled > 0.5 && vSoftDist > 0.0) {
+          float raw = texture2D(uDepth, gl_FragCoord.xy / uResolution).r;
+          float denom = (uCameraFar + uCameraNear) - (raw * 2.0 - 1.0) * (uCameraFar - uCameraNear);
+          float sceneDist = (2.0 * uCameraNear * uCameraFar) / max(0.0001, denom);
+          float gap = sceneDist - vDist;
+          if (gap <= 0.0) discard;
+          float x = clamp(gap / vSoftDist, 0.0, 1.0);
+          soft = x * x * (3.0 - 2.0 * x);
+        }
+        gl_FragColor = vec4(rgb, t.a * vCol.a * soft);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -201,6 +229,30 @@ export class FxSystem {
   setTier(tier: DuelQualityTier): void {
     if (tier !== 'high' && tier !== 'medium' && tier !== 'low') tier = 'high';
     this.tier = tier;
+  }
+
+  setSoftDepth(
+    enabled: boolean,
+    depth: THREE.Texture | null,
+    width: number,
+    height: number,
+    near: number,
+    far: number,
+  ): void {
+    const on = !!enabled && depth !== null;
+    const w = Number.isFinite(width) && width > 0 ? Math.max(1, Math.floor(width)) : 1;
+    const h = Number.isFinite(height) && height > 0 ? Math.max(1, Math.floor(height)) : 1;
+    const cam = sanitizeSoftCamera(near, far);
+    for (const batch of [this.alphaBatch, this.addBatch]) {
+      const u = batch.material.uniforms;
+      u.uSoftEnabled.value = on ? 1 : 0;
+      u.uDepth.value = on ? depth : null;
+      u.uResolution.value.set(w, h);
+      u.uCameraNear.value = cam.near;
+      u.uCameraFar.value = cam.far;
+      batch.material.depthTest = !on;
+      batch.mesh.layers.set(on ? SOFT_FX_LAYER : 0);
+    }
   }
 
   getTier(): DuelQualityTier {
