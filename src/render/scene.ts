@@ -10,6 +10,8 @@ import {
   STORM_RAIN_WIND_BASE,
   type StormField,
 } from '../sim/stormField.ts';
+import { buildLightningPlan } from '../sim/lightningPlan.ts';
+import { LightningRibbon } from './lightning.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
 import { PostFX } from './postfx.ts';
@@ -151,7 +153,6 @@ void main() {
 
 const STRIKE_DURATION = 0.32;
 const STRIKE_BEAM_HEIGHT = 84;
-const STRIKE_BOLT_FLOATS = 3 * 12 * 6;
 
 /** Dark basalt cluster merged into one flat-shaded geometry (wet band near the waterline). */
 function buildReefGeometry(reef: Reef, index: number, low: boolean): THREE.BufferGeometry {
@@ -289,9 +290,8 @@ export class GameView {
   private rainLines: THREE.LineSegments | null = null;
   private rainLinePositions: Float32Array | null = null;
   private rainDrops: Float32Array | null = null;
-  private bolt: THREE.LineSegments | null = null;
-  private boltMat: THREE.LineBasicMaterial | null = null;
-  private boltTimer = 0;
+  private skyLightning: LightningRibbon | null = null;
+  private strikeLightning: LightningRibbon | null = null;
   private duelCamSide = 1;
   private duelLow = false;
   private reefGroup: THREE.Group;
@@ -312,14 +312,10 @@ export class GameView {
   private zoneInnerMat!: THREE.MeshBasicMaterial;
   private zoneBeamMat!: THREE.ShaderMaterial;
   private strikeGroup!: THREE.Group;
-  private strikeBolt!: THREE.LineSegments;
-  private strikeBoltMat!: THREE.LineBasicMaterial;
-  private strikeBoltPositions!: Float32Array;
   private strikeColumn!: THREE.Mesh;
   private strikeColumnMat!: THREE.MeshBasicMaterial;
   private strikeRing!: THREE.Mesh;
   private strikeRingMat!: THREE.MeshBasicMaterial;
-  private strikeT = 0;
   private strikeFlash = 0;
   private strikeRingBase = LIGHTNING_RADIUS;
   private strikeSeed = 0;
@@ -431,6 +427,8 @@ export class GameView {
       this.reefSignature = '';
     }
     this.fx?.setTier(this.duelQualityTier);
+    this.skyLightning?.setTier(this.duelQualityTier);
+    this.strikeLightning?.setTier(this.duelQualityTier);
     const wantPost = this.duelQualityTier === 'high';
     if (wantPost && !this.postfx && this.duelShips) {
       try {
@@ -500,9 +498,9 @@ export class GameView {
         windZ: f.windZ,
       },
       lightning: {
-        skyActive: this.bolt ? this.bolt.visible : false,
-        skyTimer: this.boltTimer,
-        strikeT: this.strikeT,
+        skyActive: this.skyLightning ? this.skyLightning.isActive() : false,
+        skyTimer: this.skyLightning ? this.skyLightning.remaining() : 0,
+        strikeT: this.strikeLightning ? this.strikeLightning.remaining() : 0,
       },
     };
   }
@@ -835,20 +833,8 @@ export class GameView {
     this.rainLines.frustumCulled = false;
     this.scene.add(this.rainLines);
 
-    // Lightning bolt strands.
-    const boltGeo = new THREE.BufferGeometry();
-    boltGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6 * 14 * 3), 3));
-    this.boltMat = new THREE.LineBasicMaterial({
-      color: new THREE.Color(3.2, 4.0, 5.6),
-      transparent: true,
-      opacity: 0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    this.bolt = new THREE.LineSegments(boltGeo, this.boltMat);
-    this.bolt.frustumCulled = false;
-    this.bolt.visible = false;
-    this.scene.add(this.bolt);
+    // Sky lightning ribbon (procedural, instanced strands).
+    this.skyLightning = new LightningRibbon(this.scene, 'sky', this.duelQualityTier);
 
     // Shells: bright tracer capsules aligned to velocity.
     const shellGeo = new THREE.CylinderGeometry(0.1, 0.16, 2.4, 6);
@@ -861,7 +847,7 @@ export class GameView {
       this.shellPool.push(shell);
     }
 
-    // Lightning strike-zone telegraph (cyan-white, additive) + reusable strike bolt.
+    // Lightning strike-zone telegraph (cyan-white, additive) + strike column/ring.
     const zoneSeg = opts.low ? 22 : 44;
     const zoneRingGeo = new THREE.TorusGeometry(1, 0.024, 6, zoneSeg);
     const zoneInnerGeo = new THREE.TorusGeometry(1, 0.04, 6, zoneSeg);
@@ -931,24 +917,9 @@ export class GameView {
     this.zoneGroup.add(this.zoneBeam);
     this.scene.add(this.zoneGroup);
 
+    this.strikeLightning = new LightningRibbon(this.scene, 'strike', this.duelQualityTier);
     this.strikeGroup = new THREE.Group();
     this.strikeGroup.visible = false;
-    this.strikeBoltPositions = new Float32Array(STRIKE_BOLT_FLOATS);
-    const strikeBoltGeo = new THREE.BufferGeometry();
-    const strikeBoltAttr = new THREE.BufferAttribute(this.strikeBoltPositions, 3);
-    strikeBoltAttr.setUsage(THREE.DynamicDrawUsage);
-    strikeBoltGeo.setAttribute('position', strikeBoltAttr);
-    this.strikeBoltMat = new THREE.LineBasicMaterial({
-      color: new THREE.Color(3.0, 4.6, 6.0),
-      transparent: true,
-      opacity: 0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      fog: false,
-    });
-    this.strikeBolt = new THREE.LineSegments(strikeBoltGeo, this.strikeBoltMat);
-    this.strikeBolt.frustumCulled = false;
-    this.strikeGroup.add(this.strikeBolt);
     this.strikeColumnMat = new THREE.MeshBasicMaterial({
       color: new THREE.Color(1.8, 3.2, 4.4),
       transparent: true,
@@ -980,10 +951,9 @@ export class GameView {
     this.scene.add(this.strikeGroup);
   }
 
-  /** Called when the storm is about to flash so the bolt geometry appears in the sky. */
+  /** Called when the storm is about to flash so the sky ribbon appears. */
   triggerLightning(): void {
-    if (!this.bolt || !this.boltMat) return;
-    this.boltTimer = 0.24;
+    if (!this.skyLightning) return;
     const dir = this.tmpVec.subVectors(this.camTarget, this.camPos);
     dir.y = 0;
     if (dir.lengthSq() < 1) dir.set(0, 0, 1);
@@ -996,26 +966,16 @@ export class GameView {
     const dist = 620;
     const baseX = this.camPos.x + fx * dist;
     const baseZ = this.camPos.z + fz * dist;
-    const pos: number[] = [];
-    for (let s = -1; s <= 1; s++) {
-      let px = baseX + rx * s * 1.5;
-      let py = 46;
-      let pz = baseZ + rz * s * 1.5;
-      for (let i = 0; i < 14; i++) {
-        const t = (i + 1) / 14;
-        const y = 46 + t * 440;
-        const off = (this.rand() - 0.5) * (s === 0 ? 74 : 108) + s * 2.4;
-        const nx = baseX + rx * off + fx * (this.rand() - 0.5) * 22;
-        const nz = baseZ + rz * off + fz * (this.rand() - 0.5) * 22;
-        pos.push(px, py, pz, nx, y, nz);
-        px = nx;
-        py = y;
-        pz = nz;
-      }
-    }
-    this.bolt.geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    this.bolt.visible = true;
-    this.boltMat.opacity = 1;
+    this.skyLightning.fire(
+      buildLightningPlan({
+        mode: 'sky',
+        tier: this.duelQualityTier,
+        seed: (this.rand() * 0x100000000) >>> 0,
+        start: [baseX, 46, baseZ],
+        end: [baseX, 486, baseZ],
+        spread: 80,
+      }),
+    );
     if (this.flashLight) {
       this.flashLight.position.set(fx * 140 + rx * (this.rand() - 0.5) * 120, 160, fz * 140 + rz * (this.rand() - 0.5) * 120);
     }
@@ -1039,21 +999,19 @@ export class GameView {
     }
     this.enemyFuseAccum = 0;
     this.blastFlash = 0;
-    this.boltTimer = 0;
     this.fovKick = 0;
     this.fovKickSm = 0;
     this.duelShakeTime = 0;
-    this.strikeT = 0;
     this.strikeFlash = 0;
     this.fxEventSeq = 0;
     this.lastDuelTime = 0;
     this.lastAmpScale = 0.9;
     this.lastStormField = sampleStormField(this.waves, 0, 0.15, false);
     this.duelShips?.enemy.setFuseGlow(0);
-    if (this.bolt) this.bolt.visible = false;
+    this.skyLightning?.reset();
+    this.strikeLightning?.reset();
     if (this.strikeGroup) {
       this.strikeGroup.visible = false;
-      this.strikeBoltMat.opacity = 0;
       this.strikeColumnMat.opacity = 0;
       this.strikeRingMat.opacity = 0;
     }
@@ -1137,52 +1095,28 @@ export class GameView {
     this.addShake(0.6);
     this.hitKick(0.9);
     this.strikeFlash = 1;
-    this.strikeT = STRIKE_DURATION;
     if (this.flashLight) this.flashLight.position.set(x + 34, 128, z + 44);
-    if (!this.strikeGroup) return;
-    this.hideZone();
-    this.strikeRingBase = radius;
-    this.strikeSeed = this.rand() * Math.PI * 2;
-    const strands = this.duelLow ? 2 : 3;
-    const segs = this.duelLow ? 8 : 12;
-    const pos = this.strikeBoltPositions;
-    const topY = y + STRIKE_BEAM_HEIGHT;
-    let o = 0;
-    for (let s = 0; s < strands; s++) {
-      const spread = s === 0 ? 0 : 0.6 * radius;
-      const topX = x + (this.rand() - 0.5) * spread;
-      const topZ = z + (this.rand() - 0.5) * spread;
-      const bottomX = x + (this.rand() - 0.5) * (s === 0 ? 0 : radius * 0.3);
-      const bottomZ = z + (this.rand() - 0.5) * (s === 0 ? 0 : radius * 0.3);
-      const amp = s === 0 ? 3.8 : 2.4;
-      let px = topX;
-      let py = topY;
-      let pz = topZ;
-      for (let i = 1; i <= segs; i++) {
-        const t = i / segs;
-        const bend = amp * Math.sin(t * Math.PI);
-        const nx = topX + (bottomX - topX) * t + (this.rand() - 0.5) * bend * 2;
-        const nz = topZ + (bottomZ - topZ) * t + (this.rand() - 0.5) * bend * 2;
-        const ny = topY + (y - topY) * t + (i < segs ? (this.rand() - 0.5) * 3 : 0);
-        pos[o++] = px;
-        pos[o++] = py;
-        pos[o++] = pz;
-        pos[o++] = nx;
-        pos[o++] = ny;
-        pos[o++] = nz;
-        px = nx;
-        py = ny;
-        pz = nz;
-      }
+    if (this.strikeGroup) {
+      this.hideZone();
+      this.strikeRingBase = radius;
+      this.strikeSeed = this.rand() * Math.PI * 2;
     }
-    const attr = this.strikeBolt.geometry.getAttribute('position') as THREE.BufferAttribute;
-    attr.needsUpdate = true;
-    this.strikeBolt.geometry.setDrawRange(0, strands * segs * 2);
+    this.strikeLightning?.fire(
+      buildLightningPlan({
+        mode: 'strike',
+        tier: this.duelQualityTier,
+        seed: (this.rand() * 0x100000000) >>> 0,
+        start: [x, y + STRIKE_BEAM_HEIGHT, z],
+        end: [x, y, z],
+        spread: radius * 0.5,
+        widthScale: radius / LIGHTNING_RADIUS,
+      }),
+    );
+    if (!this.strikeGroup) return;
     this.strikeColumn.position.set(x, y + STRIKE_BEAM_HEIGHT * 0.5, z);
     this.strikeColumn.scale.set(radius * 0.18, STRIKE_BEAM_HEIGHT, radius * 0.18);
     this.strikeRing.position.set(x, y + 0.3, z);
     this.strikeRing.scale.set(radius * 0.6, radius * 0.6, 1);
-    this.strikeBoltMat.opacity = 1;
     this.strikeColumnMat.opacity = 0.85;
     this.strikeRingMat.opacity = 0.95;
     this.strikeGroup.visible = true;
@@ -1326,9 +1260,10 @@ export class GameView {
     const blastFlash = this.blastFlash;
     this.blastFlash = Math.max(0, this.blastFlash - dt * 3.5);
     this.strikeFlash = Math.max(0, this.strikeFlash - dt * 4.5);
-    this.strikeT = Math.max(0, this.strikeT - dt);
     const vfxFlash = Math.min(2.2, flash + blastFlash + this.strikeFlash) * (this.duelReduceMotion ? 0.35 : 1);
     const reduced = this.duelReduceMotion;
+    this.skyLightning?.update(dt, time, reduced);
+    this.strikeLightning?.update(dt, time, reduced);
     const lowQ = this.duelQualityTier === 'low';
 
     // Auto framing: bounded angular look offset near the player, continuous side blend.
@@ -1520,7 +1455,7 @@ export class GameView {
       }
     }
 
-    // Storm wall alert + lightning bolt fade.
+    // Storm wall alert.
     if (this.stormWallUniforms) {
       const pr = Math.hypot(p.x, p.z);
       const alert = Math.max(0, Math.min(1, (pr - (ARENA_RADIUS - 70)) / 60));
@@ -1529,16 +1464,6 @@ export class GameView {
       this.stormWallUniforms.uFlash.value = vfxFlash;
       this.stormWallUniforms.uFogColor.value.copy(this.fog.color);
     }
-    if (this.boltTimer > 0 && this.bolt && this.boltMat) {
-      this.boltTimer = Math.max(0, this.boltTimer - dt);
-      const age = 0.24 - this.boltTimer;
-      const pulse = Math.max(Math.exp(-16 * age), 0.55 * Math.exp(-Math.pow((age - 0.075) / 0.02, 2)));
-      this.boltMat.opacity = Math.max(0, Math.min(1, pulse * (reduced ? 0.35 : 1)));
-      this.bolt.visible = this.boltTimer > 0;
-    } else if (this.bolt) {
-      this.bolt.visible = false;
-    }
-
     // Reefs: foam collars ride the swell; rock clusters stay fixed to mean sea.
     if (duel.reefs !== this.reefSource || duel.reefs.length !== this.reefCount) this.syncReefs(duel.reefs);
     for (let i = 0; i < this.reefClusters.length; i++) {
@@ -1572,12 +1497,12 @@ export class GameView {
       this.hideZone();
     }
 
-    // Strike bolt, pillar and shock ring fade-out.
+    // Strike pillar and shock ring fade-out (the ribbon ages itself).
     if (this.strikeGroup) {
-      if (this.strikeT > 0) {
-        const k = this.strikeT / STRIKE_DURATION;
+      const strikeT = this.strikeLightning ? this.strikeLightning.remaining() : 0;
+      if (strikeT > 0) {
+        const k = strikeT / STRIKE_DURATION;
         const flick = (0.72 + 0.28 * Math.sin(time * 95 + this.strikeSeed)) * (reduced ? 0.35 : 1);
-        this.strikeBoltMat.opacity = Math.min(1, k * 1.3) * flick;
         this.strikeColumnMat.opacity = k * k * 0.9 * flick;
         this.strikeRingMat.opacity = k * k * 0.95 * (reduced ? 0.35 : 1);
         const rs = this.strikeRingBase * (0.55 + 0.5 * (1 - k));
