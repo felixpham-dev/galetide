@@ -1874,6 +1874,8 @@ async function init(): Promise<void> {
         calls: view.renderer.info.render.calls,
         triangles: view.renderer.info.render.triangles,
         points: view.renderer.info.render.points,
+        textures: view.renderer.info.memory.textures,
+        geometries: view.renderer.info.memory.geometries,
       }),
       fx: () => view.getDuelFxTelemetry(),
       fxEvent: (name: string, p: DuelFxEventParams = {}) => {
