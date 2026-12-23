@@ -13,6 +13,11 @@ import {
   STORM_FX_WIND_BASE,
 } from '../src/sim/stormField.ts';
 import {
+  LIGHTNING_LOD,
+  buildLightningPlan,
+  type LightningMode,
+} from '../src/sim/lightningPlan.ts';
+import {
   makeDuel,
   stepDuel,
   solveBallistic,
@@ -276,6 +281,116 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   approx(opposite.dirX, 0, 1e-6, 'zero-sum waves fallback x');
   approx(opposite.dirZ, 1, 1e-6, 'zero-sum waves fallback z');
   ok(STORM_RAIN_WIND_BASE === 6.5 && STORM_FX_WIND_BASE === 2.5, 'storm base wind scales fixed');
+}
+
+// --- lightning plan ---
+{
+  assert.deepEqual(LIGHTNING_LOD.high, { segments: 16, branches: 3, flickerHz: 16 });
+  assert.deepEqual(LIGHTNING_LOD.medium, { segments: 12, branches: 2, flickerHz: 12 });
+  assert.deepEqual(LIGHTNING_LOD.low, { segments: 8, branches: 1, flickerHz: 9 });
+  ok(true, 'lightning LOD constants');
+
+  const start = [10, 50, -20] as const;
+  const end = [18, 430, -12] as const;
+  const baseInput = { mode: 'sky' as LightningMode, tier: 'high' as const, seed: 12345, start, end, spread: 80 };
+  const a = buildLightningPlan(baseInput);
+  const b = buildLightningPlan(baseInput);
+  assert.deepEqual(a, b);
+  ok(a.mode === 'sky' && a.tier === 'high' && a.seed === 12345, 'lightning plan identity');
+  ok(a.segments === 16 && a.branches === 3 && a.flickerHz === 16, 'lightning plan LOD fields');
+  ok(a.strands.length === 4, 'lightning plan strand count');
+  assert.deepEqual(a.trunkStart, start);
+  assert.deepEqual(a.trunkEnd, end);
+  const trunk = a.strands[0];
+  assert.deepEqual(trunk.start, start);
+  assert.deepEqual(trunk.end, end);
+  ok(!trunk.branch && trunk.parentU === -1 && trunk.trunkSeed === a.seed && trunk.seed === a.seed, 'trunk strand metadata');
+  ok(trunk.width > 0 && trunk.jitter > 0, 'trunk width and jitter positive');
+
+  for (const s of a.strands) {
+    for (const v of [...s.start, ...s.end]) ok(Number.isFinite(v), 'lightning strand finite');
+    ok(s.width > 0 && s.jitter > 0, 'lightning strand width/jitter positive');
+  }
+  for (const br of a.strands.slice(1)) {
+    ok(br.branch === true, 'branch flag true');
+    ok(br.parentU > 0 && br.parentU < 1, 'branch parentU within trunk');
+    for (let i = 0; i < 3; i++) {
+      approx(br.start[i], start[i] + (end[i] - start[i]) * br.parentU, 1e-4, 'branch root on trunk');
+    }
+    const dx = br.end[0] - br.start[0];
+    const dy = br.end[1] - br.start[1];
+    const dz = br.end[2] - br.start[2];
+    ok(Math.hypot(dx, dy, dz) > 0.5, 'branch length positive');
+    ok(br.end[1] >= Math.min(start[1], end[1]) - 1e-6 && br.end[1] <= Math.max(start[1], end[1]) + 1e-6, 'branch tip y bounded');
+    ok(br.seed !== br.trunkSeed && br.trunkSeed === a.seed, 'branch seeds distinct from trunk');
+    ok(br.width < trunk.width && br.jitter < trunk.jitter, 'branch thinner than trunk');
+  }
+
+  const seed2 = buildLightningPlan({ ...baseInput, seed: 54321 });
+  ok(JSON.stringify(seed2.strands.slice(1)) !== JSON.stringify(a.strands.slice(1)), 'plan varies with seed');
+
+  for (const tier of ['high', 'medium', 'low'] as const) {
+    for (const mode of ['sky', 'strike'] as LightningMode[]) {
+      const p = buildLightningPlan({
+        mode, tier, seed: 777,
+        start: [0, 84, 0], end: [0, 0, 0], spread: 6,
+      });
+      ok(p.strands.length === 1 + LIGHTNING_LOD[tier].branches, `strand count ${mode}/${tier}`);
+      ok(p.segments === LIGHTNING_LOD[tier].segments && p.flickerHz === LIGHTNING_LOD[tier].flickerHz, `LOD applied ${mode}/${tier}`);
+      ok(p.strands.every((s) => s.start.every(Number.isFinite) && s.end.every(Number.isFinite)), `finite ${mode}/${tier}`);
+      for (const br of p.strands.slice(1)) {
+        for (let i = 0; i < 3; i++) {
+          approx(br.start[i], p.trunkStart[i] + (p.trunkEnd[i] - p.trunkStart[i]) * br.parentU, 1e-4, 'tier branch root on trunk');
+        }
+        ok(Math.hypot(br.end[0] - br.start[0], br.end[1] - br.start[1], br.end[2] - br.start[2]) > 0, 'tier branch length positive');
+        ok(br.end[1] >= Math.min(p.trunkStart[1], p.trunkEnd[1]) - 1e-6 && br.end[1] <= Math.max(p.trunkStart[1], p.trunkEnd[1]) + 1e-6, 'tier branch tip y bounded');
+        ok(br.seed !== br.trunkSeed && br.trunkSeed === p.seed, 'tier branch seed distinct');
+      }
+    }
+  }
+
+  const tx = end[0] - start[0];
+  const tz = end[2] - start[2];
+  const hl = Math.hypot(tx, tz) || 1;
+  const px = -tz / hl;
+  const pz = tx / hl;
+  for (const br of a.strands.slice(1)) {
+    const lateral = Math.abs((br.end[0] - br.start[0]) * px + (br.end[2] - br.start[2]) * pz);
+    ok(lateral <= 80 + 1e-6, 'branch lateral offset bounded by spread');
+  }
+
+  const strike = buildLightningPlan({
+    mode: 'strike', tier: 'high', seed: 42,
+    start: [0, 84, 0], end: [0, 0, 0], spread: 6, widthScale: 1,
+  });
+  const strike2 = buildLightningPlan({
+    mode: 'strike', tier: 'high', seed: 42,
+    start: [0, 84, 0], end: [0, 0, 0], spread: 6, widthScale: 2,
+  });
+  approx(strike2.strands[0].width, strike.strands[0].width * 2, 1e-6, 'widthScale doubles width');
+  const skyPlan = buildLightningPlan({
+    mode: 'sky', tier: 'high', seed: 42,
+    start: [0, 84, 0], end: [0, 0, 0], spread: 6,
+  });
+  ok(skyPlan.strands[0].width > strike.strands[0].width, 'sky ribbon wider than strike in world units');
+
+  for (const bad of [
+    { mode: 'sky' as const, tier: 'nope' as unknown as 'high', seed: NaN, start: [0, 0, 0] as const, end: [0, 0, 0] as const, spread: NaN },
+    { mode: 'strike' as const, tier: 'low' as const, seed: 0xffffffff, start: [5, 84, 5] as const, end: [5, 84, 5] as const, spread: -10 },
+    { mode: 'strike' as const, tier: 'medium' as const, seed: 0, start: [0, 84, 0] as const, end: [0, 0, 0] as const, spread: Infinity },
+  ]) {
+    const p = buildLightningPlan(bad);
+    ok(p.strands.every((s) => s.start.every(Number.isFinite) && s.end.every(Number.isFinite) && s.width > 0 && s.jitter > 0), 'edge plan finite');
+    ok(p.strands.every((s) => Number.isFinite(s.seed) && Number.isFinite(s.trunkSeed) && Number.isFinite(s.parentU)), 'edge plan seeds finite');
+    ok(p.strands.slice(1).every((s) => Math.hypot(s.end[0] - s.start[0], s.end[1] - s.start[1], s.end[2] - s.start[2]) > 0), 'edge branch length positive');
+    assert.deepEqual(buildLightningPlan(bad), p);
+    ok(p.strands.length === 1 + LIGHTNING_LOD[p.tier].branches, 'edge plan LOD valid');
+  }
+  const badTier = buildLightningPlan({
+    mode: 'sky', tier: 'nope' as unknown as 'high', seed: 1,
+    start: [0, 0, 0], end: [0, 100, 0], spread: 20,
+  });
+  ok(badTier.tier === 'low' && badTier.strands.length === 2, 'invalid tier falls back to low');
 }
 
 // --- ghost ---
