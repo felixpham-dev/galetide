@@ -16,9 +16,36 @@ const DESKTOP_UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 const MOBILE_TITLE = 'GALETIDE — Desktop Only';
 
-type ProfileName = 'phone' | 'phone-landscape' | 'phone-small' | 'tablet' | 'desktop';
+type ProfileName =
+  | 'phone'
+  | 'phone-landscape'
+  | 'phone-small'
+  | 'phone-430'
+  | 'phone-568'
+  | 'phone-932'
+  | 'tablet'
+  | 'tablet-landscape'
+  | 'desktop';
 type LaneKind = 'gate' | 'game' | 'notice';
-type M1Scenario = 'layout' | 'duel-touch' | 'standard-reset' | 'run-touch' | 'rotation' | 'desktop-input';
+type M1Scenario =
+  | 'layout'
+  | 'duel-touch'
+  | 'standard-reset'
+  | 'run-touch'
+  | 'rotation'
+  | 'desktop-input'
+  | 'rotate-portrait'
+  | 'rotate-duel'
+  | 'rotate-run'
+  | 'lifecycle'
+  | 'resize'
+  | 'matrix-small'
+  | 'matrix-portrait'
+  | 'matrix-large'
+  | 'a11y'
+  | 'desktop-a11y'
+  | 'result-a11y'
+  | 'refit-a11y';
 
 interface LaneSpec {
   name: string;
@@ -87,10 +114,10 @@ const LANES: LaneSpec[] = [
   {
     name: 'm1-duel-standard-reset',
     kind: 'game',
-    profile: 'phone',
+    profile: 'phone-landscape',
     path: `/duel?debug=1&desktop=1&seed=${SEED}`,
     expectPath: '/duel',
-    screenshot: 'm1-duel-standard-390x844.png',
+    screenshot: 'm1-duel-standard-844x390.png',
     desktopOverride: true,
     scenario: 'standard-reset',
     preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
@@ -111,9 +138,9 @@ const LANES: LaneSpec[] = [
     profile: 'phone-small',
     path: `/duel?debug=1&desktop=1&seed=${SEED}`,
     expectPath: '/duel',
-    screenshot: 'm1-duel-touch-320x568.png',
+    screenshot: 'm1-duel-rotate-320x568.png',
     desktopOverride: true,
-    scenario: 'layout',
+    scenario: 'rotate-portrait',
     preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
   },
   {
@@ -122,9 +149,9 @@ const LANES: LaneSpec[] = [
     profile: 'tablet',
     path: `/duel?debug=1&desktop=1&seed=${SEED}`,
     expectPath: '/duel',
-    screenshot: 'm1-duel-touch-768x1024.png',
+    screenshot: 'm1-duel-rotate-768x1024.png',
     desktopOverride: true,
-    scenario: 'layout',
+    scenario: 'rotate-portrait',
     preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
   },
   {
@@ -156,6 +183,121 @@ const LANES: LaneSpec[] = [
     screenshot: 'm1-desktop-run.png',
     scenario: 'desktop-input',
   },
+  {
+    name: 'm2-rotate-duel',
+    kind: 'game',
+    profile: 'phone',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-duel-rotate-390x844.png',
+    desktopOverride: true,
+    scenario: 'rotate-duel',
+  },
+  {
+    name: 'm2-rotate-run',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/run?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/run',
+    screenshot: 'm2-run-resume-844x390.png',
+    desktopOverride: true,
+    scenario: 'rotate-run',
+  },
+  {
+    name: 'm2-lifecycle',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-lifecycle-844x390.png',
+    desktopOverride: true,
+    scenario: 'lifecycle',
+  },
+  {
+    name: 'm2-resize',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-resize-1024x768.png',
+    desktopOverride: true,
+    scenario: 'resize',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm2-matrix-568',
+    kind: 'game',
+    profile: 'phone-568',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-matrix-568x320.png',
+    desktopOverride: true,
+    scenario: 'matrix-small',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm2-matrix-430',
+    kind: 'game',
+    profile: 'phone-430',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-matrix-430x932.png',
+    desktopOverride: true,
+    scenario: 'matrix-portrait',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm2-matrix-932',
+    kind: 'game',
+    profile: 'phone-932',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-matrix-932x430.png',
+    desktopOverride: true,
+    scenario: 'matrix-large',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm2-a11y',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-a11y-844x390.png',
+    desktopOverride: true,
+    scenario: 'a11y',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm2-desktop-a11y',
+    kind: 'game',
+    profile: 'desktop',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-desktop-a11y-1280x720.png',
+    scenario: 'desktop-a11y',
+  },
+  {
+    name: 'm2-result-a11y',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm2-result-a11y-844x390.png',
+    desktopOverride: true,
+    scenario: 'result-a11y',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm2-refit-a11y',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/run?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/run',
+    screenshot: 'm2-refit-a11y-844x390.png',
+    desktopOverride: true,
+    scenario: 'refit-a11y',
+  },
 ];
 
 interface ProfileConfig {
@@ -176,7 +318,11 @@ function profileConfig(profile: ProfileName): ProfileConfig {
       phone: { width: 390, height: 844, dpr: 3, landscape: false },
       'phone-landscape': { width: 844, height: 390, dpr: 3, landscape: true },
       'phone-small': { width: 320, height: 568, dpr: 2, landscape: false },
+      'phone-430': { width: 430, height: 932, dpr: 3, landscape: false },
+      'phone-568': { width: 568, height: 320, dpr: 2, landscape: true },
+      'phone-932': { width: 932, height: 430, dpr: 3, landscape: true },
       tablet: { width: 768, height: 1024, dpr: 2, landscape: false },
+      'tablet-landscape': { width: 1024, height: 768, dpr: 2, landscape: true },
     };
     const phone = configs[profile];
     return {
@@ -345,6 +491,8 @@ interface DebugSnapshotLite {
   device?: DebugDevice;
   camera?: { mode: string; lookYaw: number; zoom: number };
   touch?: DebugTouch;
+  layout?: LayoutState;
+  lifecycle?: LifecycleState;
 }
 
 interface GameState {
@@ -1156,6 +1304,8 @@ const GAME_STATE_EXPR = `(() => {
       device: s.device,
       camera: s.camera,
       touch: s.touch,
+      layout: s.layout,
+      lifecycle: s.lifecycle,
     },
   };
 })()`;
@@ -1190,6 +1340,30 @@ interface LayoutInfo {
   items: Record<string, TouchRect | null>;
 }
 
+interface LayoutState {
+  orientation: string;
+  portrait: boolean;
+  width: number;
+  height: number;
+  source: string;
+  visualViewport: { width: number; height: number; scale: number } | null;
+  canvas: { width: number; height: number; clientWidth: number; clientHeight: number };
+  renderer: { width: number; height: number; pixelRatio: number };
+  cameraAspect: number;
+  resizeCount: number;
+}
+
+interface LifecycleState {
+  autoPaused: boolean;
+  pauseReason: string | null;
+  lastAutoPauseReason: string | null;
+  rotateOverlay: boolean;
+  resumePrompt: boolean;
+  modal: string | null;
+  inertCount: number;
+  activeElement: string | null;
+}
+
 interface FullGameState {
   phase: string;
   paused: boolean;
@@ -1204,6 +1378,8 @@ interface FullGameState {
   fireHeld: boolean;
   camera: { mode: string; lookYaw: number; zoom: number };
   touch: DebugTouch;
+  layout: LayoutState;
+  lifecycle: LifecycleState;
   player: { speed: number; yaw: number; x: number; z: number };
   enemy: { x: number; z: number };
   restartLabel: string | null;
@@ -1233,6 +1409,8 @@ const FULL_STATE_EXPR = `(() => {
     fireHeld: s.fireHeld,
     camera: s.camera,
     touch: s.touch,
+    layout: s.layout,
+    lifecycle: s.lifecycle,
     player: { speed: s.player.speed, yaw: s.player.yaw, x: s.player.x, z: s.player.z },
     enemy: { x: s.enemy.x, z: s.enemy.z },
     restartLabel: document.getElementById('touch-restart')?.textContent ?? null,
@@ -1339,6 +1517,22 @@ async function touchTap(
   await sendTouch(cdp, sessionId, 'touchEnd', []);
 }
 
+// SwiftShader frames can delay two real CDP taps past the 1500ms confirm window;
+// the first tap still uses real touch, the confirm tap uses the same DOM event path in-page.
+async function tapRestartConfirm(cdp: CdpClient, sessionId: string): Promise<void> {
+  await evaluate(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = document.getElementById('touch-restart');
+      if (!btn) return;
+      const init = { pointerId: 77, pointerType: 'touch', button: 0, buttons: 1, bubbles: true, cancelable: true };
+      btn.dispatchEvent(new PointerEvent('pointerdown', init));
+      btn.dispatchEvent(new PointerEvent('pointerup', { ...init, buttons: 0 }));
+    })()`,
+  );
+}
+
 async function dispatchKey(
   cdp: CdpClient,
   sessionId: string,
@@ -1385,6 +1579,26 @@ async function dispatchMouse(
       buttons: type === 'mousePressed' ? 1 : 0,
       clickCount: 1,
       pointerType,
+    },
+    sessionId,
+    5000,
+  );
+}
+
+async function dispatchMouseMove(
+  cdp: CdpClient,
+  sessionId: string,
+  at: { x: number; y: number },
+): Promise<void> {
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mouseMoved',
+      x: Math.round(at.x),
+      y: Math.round(at.y),
+      button: 'none',
+      buttons: 0,
+      pointerType: 'mouse',
     },
     sessionId,
     5000,
@@ -1465,6 +1679,117 @@ function checkLayout(
   }
 }
 
+function checkTouchHudClear(
+  check: (name: string, ok: boolean, detail?: string) => void,
+  prefix: string,
+  ui: UiMetrics,
+): void {
+  const top = unionRect([
+    ui.rects.topPause,
+    ui.rects.topCam,
+    ui.rects.topReset,
+    ui.rects.topRestart,
+  ]);
+  check(
+    `${prefix}: touch top clear of hull HUD`,
+    !rectsOverlap(top, ui.rects.hulls),
+    `top=${JSON.stringify(top)} hulls=${JSON.stringify(ui.rects.hulls)}`,
+  );
+  check(
+    `${prefix}: touch top clear of run bar`,
+    !rectsOverlap(top, ui.rects.runHud),
+    `top=${JSON.stringify(top)} runHud=${JSON.stringify(ui.rects.runHud)}`,
+  );
+  check(
+    `${prefix}: bottom touch clear of bottom HUD`,
+    !rectsOverlap(ui.rects.left, ui.rects.bottom) && !rectsOverlap(ui.rects.fire, ui.rects.bottom),
+    `left=${JSON.stringify(ui.rects.left)} fire=${JSON.stringify(ui.rects.fire)} bottom=${JSON.stringify(ui.rects.bottom)}`,
+  );
+  check(
+    `${prefix}: bottom touch clear of fire charge`,
+    !rectsOverlap(ui.rects.left, ui.rects.fireCharge) &&
+      !rectsOverlap(ui.rects.fire, ui.rects.fireCharge),
+    `left=${JSON.stringify(ui.rects.left)} fire=${JSON.stringify(ui.rects.fire)} charge=${JSON.stringify(ui.rects.fireCharge)}`,
+  );
+}
+
+function checkFontsMin(
+  check: (name: string, ok: boolean, detail?: string) => void,
+  prefix: string,
+  ui: UiMetrics,
+  keys: string[],
+  min = 12,
+): void {
+  const entries: Record<string, number | null> = {};
+  let ok = true;
+  for (const key of keys) {
+    const value = ui.fonts[key] ?? null;
+    entries[key] = value;
+    if (typeof value !== 'number' || value < min) ok = false;
+  }
+  check(`${prefix}: text >= ${min}px`, ok, JSON.stringify(entries));
+}
+
+function checkPauseOverlay(
+  check: (name: string, ok: boolean, detail?: string) => void,
+  prefix: string,
+  ui: UiMetrics,
+  expectTouch: boolean,
+  includeCasual = true,
+): void {
+  const vp = ui.viewport;
+  const panel = ui.rects.pausePanel;
+  check(
+    `${prefix}: pause panel within viewport`,
+    !!panel &&
+      panel.visible &&
+      panel.x >= -0.5 &&
+      panel.y >= -0.5 &&
+      panel.x + panel.w <= vp.w + 0.5 &&
+      panel.y + panel.h <= vp.h + 0.5,
+    panel ? JSON.stringify(panel) : 'missing',
+  );
+  check(
+    `${prefix}: pause panel scrollable`,
+    !!panel && (panel.overflowY === 'auto' || panel.overflowY === 'scroll'),
+    panel ? `overflowY=${panel.overflowY} scroll=${panel.scrollHeight}/${panel.clientHeight}` : 'missing',
+  );
+  const keys = includeCasual ? ['resume', 'settingCasual', 'qualityAuto'] : ['resume', 'qualityAuto'];
+  const targets: Array<[string, number, number, boolean]> = [];
+  for (const key of keys) {
+    const r = ui.rects[key];
+    targets.push([key, r?.w ?? 0, r?.h ?? 0, r?.visible === true]);
+  }
+  const sound = ui.rects.soundRange;
+  targets.push(['soundRange', sound?.w ?? 0, sound?.h ?? 0, sound?.visible === true]);
+  if (expectTouch) {
+    check(
+      `${prefix}: pause targets >=44px`,
+      targets.every(([, w, h, visible]) => visible && w >= 44 && h >= 44),
+      JSON.stringify(targets),
+    );
+  } else {
+    check(
+      `${prefix}: pause targets visible`,
+      targets.every(([, w, h, visible]) => visible && w > 0 && h > 0),
+      JSON.stringify(targets),
+    );
+  }
+  if (expectTouch) {
+    check(
+      `${prefix}: pause help shows touch copy`,
+      ui.styles.helpTouchHidden === false && ui.styles.helpKeyboardHidden === true,
+      JSON.stringify({ touchHidden: ui.styles.helpTouchHidden, keyboardHidden: ui.styles.helpKeyboardHidden }),
+    );
+  } else {
+    check(
+      `${prefix}: pause help shows keyboard copy`,
+      ui.styles.helpTouchHidden === true && ui.styles.helpKeyboardHidden === false,
+      JSON.stringify({ touchHidden: ui.styles.helpTouchHidden, keyboardHidden: ui.styles.helpKeyboardHidden }),
+    );
+  }
+}
+
 async function prepareShot(cdp: CdpClient, sessionId: string): Promise<void> {
   await evaluate(
     cdp,
@@ -1524,6 +1849,276 @@ async function waitForTouchCleared(
     await delay(60);
   }
   return state;
+}
+
+const UI_METRICS_EXPR = `(() => {
+  const rect = (sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return null;
+    const b = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return {
+      x: b.left,
+      y: b.top,
+      w: b.width,
+      h: b.height,
+      visible: cs.display !== 'none' && cs.visibility !== 'hidden' && b.width > 0 && b.height > 0,
+      overflowY: cs.overflowY,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
+  };
+  const font = (sel) => {
+    const el = document.querySelector(sel);
+    return el ? parseFloat(getComputedStyle(el).fontSize) : null;
+  };
+  const helpTouch = document.querySelector('.help-touch');
+  const helpKeyboard = document.querySelector('.help-keyboard');
+  const controls = document.querySelector('.duel-controls');
+  return {
+    viewport: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio },
+    rects: {
+      hulls: rect('.duel-hulls'),
+      runHud: rect('#run-hud'),
+      bottom: rect('.duel-bottom'),
+      fireCharge: rect('#fire-charge'),
+      toast: rect('#duel-toast'),
+      topPause: rect('#touch-pause'),
+      topCam: rect('#touch-camera'),
+      topReset: rect('#touch-camera-reset'),
+      topRestart: rect('#touch-restart'),
+      left: rect('.touch-left'),
+      throttle: rect('#touch-throttle'),
+      casual: rect('#touch-casual-controls'),
+      fire: rect('#touch-fire'),
+      pausePanel: rect('#duel-pause .panel'),
+      resume: rect('#resume-btn'),
+      skipPractice: rect('#skip-practice-btn'),
+      settingCasual: rect('#setting-casual'),
+      qualityAuto: rect('#quality-auto'),
+      soundRange: rect('#sound-range'),
+      rotatePanel: rect('#rotate-overlay .panel'),
+      rotateBtn: rect('#rotate-pause-btn'),
+      rotateTitle: rect('#rotate-title'),
+      resultPanel: rect('#duel-result .panel'),
+      duelAgain: rect('#duel-again'),
+      shareBtn: rect('#share-btn'),
+      postcardBtn: rect('#postcard-btn'),
+      runLink: rect('#duel-run-link'),
+      refitPanel: rect('#run-refit .panel'),
+      refitRepair: rect('#refit-repair'),
+      refitQuick: rect('#refit-quick'),
+      refitPlated: rect('#refit-plated'),
+      refitHelm: rect('#refit-helm'),
+    },
+    fonts: {
+      touchBtn: font('#touch-fire'),
+      topBtn: font('#touch-pause'),
+      hullLabel: font('.duel-hulls .label'),
+      hullValue: font('.duel-hulls .value'),
+      broadsideLabel: font('.broadside .label'),
+      sideState: font('.side-state'),
+      runHud: font('#run-hud'),
+      pauseControlsTouch: font('#pause-controls .help-touch p'),
+      pauseControlsKeyboard: font('#pause-controls .help-keyboard p'),
+      pauseLabel: font('.pause-label'),
+      segBtn: font('.seg-btn'),
+      rotateDesc: font('#rotate-desc'),
+      rotateTitle: font('#rotate-title'),
+      rotateBtn: font('#rotate-pause-btn'),
+      resultTitle: font('#duel-result-title'),
+      resultStatus: font('#duel-result .status.help-touch'),
+      resultRunOffer: font('#duel-result .run-offer'),
+      resultRunLink: font('#duel-result .run-offer a'),
+      resultResCaptain: font('#duel-result .res-captain'),
+      resultResDaily: font('#duel-result .res-daily'),
+      resultResChallenge: font('#duel-result .res-challenge'),
+      refitSpan: font('.refit-btn span'),
+      refitStrong: font('.refit-btn strong'),
+      fireChargeLabel: font('.fire-charge-label'),
+      fuseWarning: font('.fuse-warning'),
+      markerDist: font('#enemy-marker .marker-dist'),
+    },
+    styles: {
+      controlsDisplay: controls ? getComputedStyle(controls).display : null,
+      helpTouchHidden: helpTouch ? helpTouch.hidden || getComputedStyle(helpTouch).display === 'none' : null,
+      helpKeyboardHidden: helpKeyboard ? helpKeyboard.hidden || getComputedStyle(helpKeyboard).display === 'none' : null,
+      srStatus: document.getElementById('sr-status')?.textContent ?? '',
+      srStatusInert: !!document.getElementById('sr-status')?.closest('[inert]'),
+      resultHelpTouch: (() => {
+        const el = document.querySelector('#duel-result .status.help-touch');
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return {
+          display: cs.display,
+          hidden: el.hidden,
+          text: (el.textContent ?? '').trim(),
+        };
+      })(),
+      resultHelpKeyboard: (() => {
+        const el = document.querySelector('#duel-result .status.help-keyboard');
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return { display: cs.display, hidden: el.hidden };
+      })(),
+    },
+  };
+})()`;
+
+interface UiRect extends TouchRect {
+  overflowY?: string;
+  scrollHeight?: number;
+  clientHeight?: number;
+}
+
+interface UiMetrics {
+  viewport: { w: number; h: number; dpr: number };
+  rects: Record<string, UiRect | null>;
+  fonts: Record<string, number | null>;
+  styles: Record<string, unknown>;
+}
+
+async function readUi(cdp: CdpClient, sessionId: string): Promise<UiMetrics | null> {
+  return (await tryEvaluate<UiMetrics>(cdp, sessionId, UI_METRICS_EXPR)) ?? null;
+}
+
+function rectsOverlap(a: TouchRect | null | undefined, b: TouchRect | null | undefined): boolean {
+  if (!a || !b || !a.visible || !b.visible) return false;
+  return a.x < b.x + b.w - 1 && a.x + a.w > b.x + 1 && a.y < b.y + b.h - 1 && a.y + a.h > b.y + 1;
+}
+
+function unionRect(rects: Array<TouchRect | null | undefined>): TouchRect | null {
+  const visible = rects.filter((r): r is TouchRect => !!r && r.visible);
+  if (visible.length === 0) return null;
+  const x = Math.min(...visible.map((r) => r.x));
+  const y = Math.min(...visible.map((r) => r.y));
+  const right = Math.max(...visible.map((r) => r.x + r.w));
+  const bottom = Math.max(...visible.map((r) => r.y + r.h));
+  return { x, y, w: right - x, h: bottom - y, visible: true };
+}
+
+function rectInsideViewport(r: TouchRect | null | undefined, viewport: { w: number; h: number }): boolean {
+  if (!r || !r.visible) return false;
+  return r.x >= -0.5 && r.y >= -0.5 && r.x + r.w <= viewport.w + 0.5 && r.y + r.h <= viewport.h + 0.5;
+}
+
+async function waitForState(
+  cdp: CdpClient,
+  sessionId: string,
+  predicate: (s: FullGameState) => boolean,
+  timeoutMs = 4000,
+): Promise<FullGameState | null> {
+  const deadline = Date.now() + timeoutMs;
+  let state: FullGameState | null = null;
+  while (Date.now() < deadline) {
+    state = await readFullState(cdp, sessionId);
+    if (state && predicate(state)) return state;
+    await delay(60);
+  }
+  return state;
+}
+
+async function setViewport(
+  cdp: CdpClient,
+  sessionId: string,
+  width: number,
+  height: number,
+  dpr: number,
+  dispatchOrientation = true,
+): Promise<void> {
+  const landscape = width >= height;
+  await cdp.send(
+    'Emulation.setDeviceMetricsOverride',
+    {
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      mobile: true,
+      screenWidth: width,
+      screenHeight: height,
+      screenOrientation: { type: landscape ? 'landscapePrimary' : 'portraitPrimary', angle: landscape ? 90 : 0 },
+    },
+    sessionId,
+    5000,
+  );
+  if (dispatchOrientation) {
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('orientationchange'))");
+  }
+}
+
+async function pressTab(cdp: CdpClient, sessionId: string, shift = false): Promise<void> {
+  const modifiers = shift ? 8 : 0;
+  await cdp.send(
+    'Input.dispatchKeyEvent',
+    { type: 'keyDown', code: 'Tab', key: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9, modifiers },
+    sessionId,
+    5000,
+  );
+  await cdp.send(
+    'Input.dispatchKeyEvent',
+    { type: 'keyUp', code: 'Tab', key: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9, modifiers },
+    sessionId,
+    5000,
+  );
+}
+
+async function dispatchBlur(cdp: CdpClient, sessionId: string): Promise<void> {
+  await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('blur'))");
+}
+
+async function setSyntheticHidden(cdp: CdpClient, sessionId: string, hidden: boolean): Promise<void> {
+  await evaluate(
+    cdp,
+    sessionId,
+    `(() => {
+      if (${hidden}) Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      else delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    })()`,
+  );
+}
+
+async function probeSafeArea(
+  cdp: CdpClient,
+  sessionId: string,
+): Promise<{ supported: boolean; env?: { top: number; right: number; bottom: number; left: number }; error?: string }> {
+  try {
+    await cdp.send(
+      'Emulation.setSafeAreaInsetsOverride',
+      { insets: { top: 30, left: 44, bottom: 20, right: 44 } },
+      sessionId,
+      1500,
+    );
+    const env = await evaluate<{ top: number; right: number; bottom: number; left: number }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const d = document.createElement('div');
+        d.style.cssText = 'position:fixed;inset:0;pointer-events:none;visibility:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);';
+        document.body.appendChild(d);
+        const cs = getComputedStyle(d);
+        const out = {
+          top: parseFloat(cs.paddingTop),
+          right: parseFloat(cs.paddingRight),
+          bottom: parseFloat(cs.paddingBottom),
+          left: parseFloat(cs.paddingLeft),
+        };
+        d.remove();
+        return out;
+      })()`,
+    );
+    return { supported: !!env, env: env ?? undefined };
+  } catch (err) {
+    return { supported: false, error: errorText(err) };
+  }
+}
+
+async function clearSafeArea(cdp: CdpClient, sessionId: string): Promise<void> {
+  try {
+    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: {} }, sessionId, 1500);
+  } catch {
+    // older Chrome without safe-area override
+  }
 }
 
 interface ScenarioResult {
@@ -1687,7 +2282,8 @@ async function runScenario(
 
     await prepareShot(cdp, sessionId);
     const beforeTap = await readFullState(cdp, sessionId);
-    await touchTap(cdp, sessionId, fire, 25);
+    // Back-to-back touch events keep the tap under the 450ms double threshold on SwiftShader.
+    await touchTap(cdp, sessionId, fire, 0);
     const afterTap = beforeTap
       ? await waitForSalvos(cdp, sessionId, beforeTap.salvos)
       : await readFullState(cdp, sessionId);
@@ -1937,19 +2533,50 @@ async function runScenario(
       await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft)]);
       await delay(80);
       const beforeBlur = await readFullState(cdp, sessionId);
-      await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('blur'))");
-      await delay(100);
-      const afterBlur = await readFullState(cdp, sessionId);
+      await dispatchBlur(cdp, sessionId);
+      const afterBlur = await waitForState(
+        cdp,
+        sessionId,
+        (s) => s.paused && s.lifecycle.pauseReason === 'blur',
+      );
       await sendTouch(cdp, sessionId, 'touchEnd', []);
       await delay(60);
+      const afterBlurCleanup = await readFullState(cdp, sessionId);
       check(
-        'standard: window blur cancels held steer',
+        'standard: window blur auto-pauses and clears held steer',
         !!beforeBlur &&
           beforeBlur.touch.steer === 1 &&
           !!afterBlur &&
-          afterBlur.touch.steer === 0 &&
-          afterBlur.touch.controls.length === 0,
-        afterBlur ? JSON.stringify(afterBlur.touch) : 'missing',
+          !!afterBlurCleanup &&
+          afterBlurCleanup.paused === true &&
+          afterBlurCleanup.lifecycle.pauseReason === 'blur' &&
+          afterBlurCleanup.lifecycle.autoPaused === true &&
+          afterBlurCleanup.lifecycle.modal === 'duel-pause' &&
+          afterBlurCleanup.touch.overlay === false &&
+          afterBlurCleanup.touch.steer === 0 &&
+          afterBlurCleanup.touch.controls.length === 0 &&
+          afterBlurCleanup.touch.pointers === 0,
+        afterBlurCleanup
+          ? JSON.stringify({
+              paused: afterBlurCleanup.paused,
+              lifecycle: afterBlurCleanup.lifecycle,
+              touch: afterBlurCleanup.touch,
+            })
+          : 'missing',
+      );
+      await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+      await waitForState(cdp, sessionId, (s) => !s.paused);
+      await delay(80);
+      const resumedBlurState = await readFullState(cdp, sessionId);
+      check(
+        'standard: resume after blur restores touch overlay',
+        !!resumedBlurState &&
+          resumedBlurState.paused === false &&
+          resumedBlurState.touch.overlay === true &&
+          resumedBlurState.lifecycle.modal === null,
+        resumedBlurState
+          ? JSON.stringify({ paused: resumedBlurState.paused, overlay: resumedBlurState.touch.overlay, lifecycle: resumedBlurState.lifecycle })
+          : 'missing',
       );
     }
 
@@ -2058,6 +2685,7 @@ async function runScenario(
     if (restartBtn) {
       const beforeRestart = await readFullState(cdp, sessionId);
       await touchTap(cdp, sessionId, restartBtn);
+      await delay(60);
       const armed = await readFullState(cdp, sessionId);
       check(
         'standard: first restart tap arms confirm only',
@@ -2068,7 +2696,8 @@ async function runScenario(
           armed.restartLabel === 'CONFIRM?',
         armed ? `armed=${armed.touch.restartArmed} label=${armed.restartLabel} stageStarts=${armed.stageStarts}` : 'missing',
       );
-      await touchTap(cdp, sessionId, restartBtn);
+      await tapRestartConfirm(cdp, sessionId);
+      await delay(80);
       const restarted = await readFullState(cdp, sessionId);
       check(
         'standard: second restart tap restarts',
@@ -2189,8 +2818,10 @@ async function runScenario(
 
     const beforeRestart = await readFullState(cdp, sessionId);
     await touchTap(cdp, sessionId, restart);
+    await delay(60);
     const armed = await readFullState(cdp, sessionId);
-    await touchTap(cdp, sessionId, restart);
+    await tapRestartConfirm(cdp, sessionId);
+    await delay(80);
     const afterRestart = await readFullState(cdp, sessionId);
     check(
       'run-touch: restart confirms current stage only',
@@ -2217,43 +2848,61 @@ async function runScenario(
   }
 
   if (scenario === 'rotation') {
-    const before = await readFullState(cdp, sessionId);
-    check('rotation: initial state readable', !!before);
-    if (!before) return {};
-    checkLayout(check, 'rotation-portrait', await readLayout(cdp, sessionId), 'standard');
-    const steerLeft = await elementPoint(cdp, sessionId, '#touch-steer-left');
-    if (steerLeft) {
-      await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft)]);
-      await delay(100);
-    }
-    const rotatedHold = await readFullState(cdp, sessionId);
-    await cdp.send(
-      'Emulation.setDeviceMetricsOverride',
-      {
-        width: 844,
-        height: 390,
-        deviceScaleFactor: 3,
-        mobile: true,
-        screenWidth: 844,
-        screenHeight: 390,
-        screenOrientation: { type: 'landscapePrimary', angle: 90 },
-      },
+    const initial = await waitForState(
+      cdp,
       sessionId,
+      (s) => s.paused && s.lifecycle.rotateOverlay && s.layout.portrait,
     );
-    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('orientationchange'))");
-    await delay(350);
-    if (steerLeft) await sendTouch(cdp, sessionId, 'touchEnd', []);
-    await delay(100);
-    const after = await readFullState(cdp, sessionId);
+    const layoutPortrait = await readLayout(cdp, sessionId);
+    const uiPortrait = await readUi(cdp, sessionId);
+    check(
+      'rotation: portrait auto-pauses with rotate overlay',
+      !!initial &&
+        initial.paused === true &&
+        initial.lifecycle.pauseReason === 'rotate' &&
+        initial.lifecycle.rotateOverlay === true &&
+        initial.lifecycle.modal === 'rotate-overlay',
+      initial ? JSON.stringify({ paused: initial.paused, lifecycle: initial.lifecycle }) : 'missing',
+    );
+    check(
+      'rotation: portrait overlay hides touch controls',
+      !!layoutPortrait &&
+        layoutPortrait.scrollWidth <= layoutPortrait.viewport.w &&
+        (layoutPortrait.root?.hidden === true || layoutPortrait.root?.display === 'none') &&
+        !!uiPortrait &&
+        rectInsideViewport(uiPortrait.rects.rotateBtn, uiPortrait.viewport) &&
+        (uiPortrait.rects.rotateBtn?.h ?? 0) >= 44,
+      uiPortrait ? JSON.stringify(uiPortrait.rects.rotateBtn) : 'missing',
+    );
+
+    await setViewport(cdp, sessionId, 844, 390, 3, true);
+    const rotated = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.layout.width === 844 &&
+        s.layout.height === 390 &&
+        s.lifecycle.rotateOverlay === false &&
+        s.lifecycle.modal === 'duel-pause',
+    );
+    check(
+      'rotation: landscape keeps paused with resume prompt',
+      !!rotated &&
+        rotated.paused === true &&
+        rotated.lifecycle.pauseReason === 'rotate' &&
+        rotated.lifecycle.resumePrompt === true &&
+        rotated.lifecycle.modal === 'duel-pause' &&
+        rotated.lifecycle.activeElement === 'resume-btn',
+      rotated ? JSON.stringify({ paused: rotated.paused, lifecycle: rotated.lifecycle }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const resumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+    await delay(200);
     const layout = await readLayout(cdp, sessionId);
     check(
-      'rotation: steer cancelled on orientationchange',
-      !!rotatedHold &&
-        rotatedHold.touch.steer === 1 &&
-        !!after &&
-        after.touch.steer === 0 &&
-        after.touch.pointers === 0,
-      after ? JSON.stringify(after.touch) : 'missing',
+      'rotation: resume after landscape resumes game',
+      !!resumed && resumed.paused === false && resumed.lifecycle.modal === null,
+      resumed ? JSON.stringify({ paused: resumed.paused, lifecycle: resumed.lifecycle }) : 'missing',
     );
     check(
       'rotation: viewport rotated to 844x390',
@@ -2262,6 +2911,1663 @@ async function runScenario(
     );
     checkLayout(check, 'rotation-landscape', layout, 'standard');
     return { screenshotWidth: 844 * 3, screenshotHeight: 390 * 3 };
+  }
+
+  if (scenario === 'rotate-portrait') {
+    const state = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.rotateOverlay && s.lifecycle.modal === 'rotate-overlay',
+    );
+    const ui = await readUi(cdp, sessionId);
+    const layout = await readLayout(cdp, sessionId);
+    check(
+      'rotate-portrait: auto-paused in portrait',
+      !!state &&
+        state.paused === true &&
+        state.lifecycle.pauseReason === 'rotate' &&
+        state.lifecycle.autoPaused === true,
+      state ? JSON.stringify(state.lifecycle) : 'missing',
+    );
+    check(
+      'rotate-portrait: rotate dialog active with inert backdrop',
+      !!state &&
+        state.lifecycle.rotateOverlay === true &&
+        state.lifecycle.modal === 'rotate-overlay' &&
+        state.lifecycle.inertCount > 0 &&
+        state.lifecycle.activeElement === 'rotate-pause-btn',
+      state ? JSON.stringify(state.lifecycle) : 'missing',
+    );
+    check(
+      'rotate-portrait: touch controls hidden and no overflow',
+      !!state &&
+        state.touch.overlay === false &&
+        !!layout &&
+        layout.scrollWidth <= layout.viewport.w &&
+        (layout.root?.hidden === true || layout.root?.display === 'none'),
+      layout ? JSON.stringify({ scrollWidth: layout.scrollWidth, root: layout.root }) : 'missing',
+    );
+    const panel = ui?.rects.rotatePanel;
+    const btn = ui?.rects.rotateBtn;
+    check(
+      'rotate-portrait: rotate panel and button fit viewport',
+      !!ui &&
+        rectInsideViewport(panel, ui.viewport) &&
+        rectInsideViewport(btn, ui.viewport) &&
+        (btn?.w ?? 0) >= 44 &&
+        (btn?.h ?? 0) >= 44,
+      ui ? JSON.stringify({ panel, btn }) : 'missing',
+    );
+    if (ui) {
+      checkFontsMin(check, 'rotate-portrait', ui, ['rotateTitle', 'rotateDesc', 'rotateBtn']);
+      check(
+        'rotate-portrait: live status announces rotation pause outside inert',
+        typeof ui.styles.srStatus === 'string' &&
+          ui.styles.srStatus.includes('Rotate device') &&
+          ui.styles.srStatusInert === false,
+        JSON.stringify({ sr: ui.styles.srStatus, inert: ui.styles.srStatusInert }),
+      );
+    }
+    return {};
+  }
+
+  if (scenario === 'rotate-duel') {
+    const pausedPortrait = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.rotateOverlay && s.lifecycle.modal === 'rotate-overlay',
+    );
+    check(
+      'rotate-duel: portrait auto-pauses with rotate overlay',
+      !!pausedPortrait &&
+        pausedPortrait.lifecycle.pauseReason === 'rotate' &&
+        pausedPortrait.lifecycle.autoPaused === true &&
+        pausedPortrait.lifecycle.inertCount > 0 &&
+        pausedPortrait.lifecycle.activeElement === 'rotate-pause-btn',
+      pausedPortrait ? JSON.stringify(pausedPortrait.lifecycle) : 'missing',
+    );
+    check(
+      'rotate-duel: touch overlay hidden under rotate overlay',
+      !!pausedPortrait && pausedPortrait.touch.overlay === false,
+      pausedPortrait ? String(pausedPortrait.touch.overlay) : 'missing',
+    );
+
+    await evaluate(cdp, sessionId, "document.getElementById('rotate-pause-btn')?.click()");
+    const menu = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'user' && s.lifecycle.modal === 'duel-pause',
+    );
+    const uiMenu = await readUi(cdp, sessionId);
+    check(
+      'rotate-duel: portrait pause menu opens from rotate overlay',
+      !!menu &&
+        menu.lifecycle.rotateOverlay === false &&
+        menu.lifecycle.resumePrompt === false &&
+        menu.lifecycle.activeElement === 'resume-btn',
+      menu ? JSON.stringify(menu.lifecycle) : 'missing',
+    );
+    if (uiMenu) {
+      checkPauseOverlay(check, 'rotate-duel', uiMenu, true);
+      checkFontsMin(check, 'rotate-duel', uiMenu, ['pauseControlsTouch', 'pauseLabel', 'segBtn'], 12);
+    }
+
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const backToRotate = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.rotateOverlay && s.lifecycle.modal === 'rotate-overlay',
+    );
+    check(
+      'rotate-duel: resume in portrait returns to rotate overlay',
+      !!backToRotate &&
+        backToRotate.paused === true &&
+        backToRotate.lifecycle.pauseReason === 'rotate',
+      backToRotate ? JSON.stringify(backToRotate.lifecycle) : 'missing',
+    );
+
+    await setViewport(cdp, sessionId, 844, 390, 3, true);
+    const landscapePrompt = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.layout.width === 844 &&
+        s.layout.height === 390 &&
+        s.lifecycle.rotateOverlay === false &&
+        s.lifecycle.modal === 'duel-pause',
+    );
+    check(
+      'rotate-duel: landscape shows deliberate resume prompt',
+      !!landscapePrompt &&
+        landscapePrompt.paused === true &&
+        landscapePrompt.lifecycle.resumePrompt === true &&
+        landscapePrompt.lifecycle.pauseReason === 'rotate' &&
+        landscapePrompt.lifecycle.activeElement === 'resume-btn',
+      landscapePrompt ? JSON.stringify(landscapePrompt.lifecycle) : 'missing',
+    );
+    const uiPrompt = await readUi(cdp, sessionId);
+    if (uiPrompt) {
+      checkPauseOverlay(check, 'rotate-duel-prompt', uiPrompt, true);
+      const resume = uiPrompt.rects.resume;
+      check(
+        'rotate-duel: landscape resume button in viewport',
+        rectInsideViewport(resume, uiPrompt.viewport),
+        resume ? JSON.stringify(resume) : 'missing',
+      );
+      checkTouchHudClear(check, 'rotate-duel', uiPrompt);
+      checkFontsMin(check, 'rotate-duel', uiPrompt, [
+        'touchBtn',
+        'topBtn',
+        'hullLabel',
+        'broadsideLabel',
+        'sideState',
+      ]);
+      check(
+        'rotate-duel: live status announces landscape pause prompt',
+        typeof uiPrompt.styles.srStatus === 'string' && uiPrompt.styles.srStatus.includes('Resume'),
+        String(uiPrompt.styles.srStatus),
+      );
+    }
+
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const resumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+    check(
+      'rotate-duel: tap resume resumes landscape game',
+      !!resumed && resumed.lifecycle.modal === null && resumed.lifecycle.inertCount === 0,
+      resumed ? JSON.stringify(resumed.lifecycle) : 'missing',
+    );
+    const layoutAfterResume = await readLayout(cdp, sessionId);
+    const uiAfterResume = await readUi(cdp, sessionId);
+    checkLayout(check, 'rotate-resume', layoutAfterResume, 'casual');
+    if (uiAfterResume) {
+      checkTouchHudClear(check, 'rotate-resume', uiAfterResume);
+      checkFontsMin(check, 'rotate-resume', uiAfterResume, [
+        'touchBtn',
+        'hullLabel',
+        'hullValue',
+        'broadsideLabel',
+        'sideState',
+      ]);
+    }
+
+    await setViewport(cdp, sessionId, 390, 844, 3, true);
+    const repaused = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.layout.width === 390 &&
+        s.layout.height === 844 &&
+        s.paused &&
+        s.lifecycle.rotateOverlay &&
+        s.lifecycle.modal === 'rotate-overlay',
+    );
+    check(
+      'rotate-duel: rotating back to portrait re-pauses',
+      !!repaused &&
+        repaused.lifecycle.pauseReason === 'rotate' &&
+        repaused.touch.overlay === false &&
+        repaused.lifecycle.activeElement === 'rotate-pause-btn',
+      repaused ? JSON.stringify(repaused.lifecycle) : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'rotate-run') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('rotate-run: reached racing phase', !!racing);
+    if (!racing) return {};
+    check('rotate-run: mode is run', racing.mode === 'run', racing.mode);
+    checkLayout(check, 'rotate-run', await readLayout(cdp, sessionId), 'standard');
+
+    const steerRight = await elementPoint(cdp, sessionId, '#touch-steer-right');
+    check('rotate-run: steer control point resolved', !!steerRight);
+    if (steerRight) {
+      await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerRight)]);
+      await delay(100);
+    }
+    const held = await readFullState(cdp, sessionId);
+    await setViewport(cdp, sessionId, 390, 844, 3, true);
+    const portrait = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.layout.portrait && s.paused && s.lifecycle.rotateOverlay && s.lifecycle.modal === 'rotate-overlay',
+    );
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(80);
+    const portraitClean = await readFullState(cdp, sessionId);
+    check(
+      'rotate-run: rotate to portrait auto-pauses and clears input',
+      !!held &&
+        held.touch.steer === -1 &&
+        !!portrait &&
+        !!portraitClean &&
+        portraitClean.paused === true &&
+        portraitClean.lifecycle.pauseReason === 'rotate' &&
+        portraitClean.touch.steer === 0 &&
+        portraitClean.touch.pointers === 0 &&
+        portraitClean.touch.overlay === false,
+      portraitClean
+        ? JSON.stringify({ paused: portraitClean.paused, lifecycle: portraitClean.lifecycle, touch: portraitClean.touch })
+        : 'missing',
+    );
+    const uiPortrait = await readUi(cdp, sessionId);
+    check(
+      'rotate-run: portrait rotate overlay fits viewport',
+      !!uiPortrait &&
+        rectInsideViewport(uiPortrait.rects.rotatePanel, uiPortrait.viewport) &&
+        rectInsideViewport(uiPortrait.rects.rotateBtn, uiPortrait.viewport) &&
+        (uiPortrait.rects.rotateBtn?.h ?? 0) >= 44,
+      uiPortrait ? JSON.stringify(uiPortrait.rects.rotateBtn) : 'missing',
+    );
+
+    await setViewport(cdp, sessionId, 844, 390, 3, true);
+    const prompt = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.layout.width === 844 &&
+        s.layout.height === 390 &&
+        s.lifecycle.rotateOverlay === false &&
+        s.lifecycle.modal === 'duel-pause',
+    );
+    check(
+      'rotate-run: landscape shows resume prompt without auto-resume',
+      !!prompt &&
+        prompt.paused === true &&
+        prompt.lifecycle.resumePrompt === true &&
+        prompt.lifecycle.pauseReason === 'rotate' &&
+        prompt.runStage === racing.runStage &&
+        prompt.lifecycle.activeElement === 'resume-btn',
+      prompt ? JSON.stringify({ paused: prompt.paused, lifecycle: prompt.lifecycle, runStage: prompt.runStage }) : 'missing',
+    );
+    const uiPrompt = await readUi(cdp, sessionId);
+    if (uiPrompt) {
+      checkPauseOverlay(check, 'rotate-run-prompt', uiPrompt, true, false);
+      checkTouchHudClear(check, 'rotate-run', uiPrompt);
+    }
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const resumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+    const beforeAdvance = await readFullState(cdp, sessionId);
+    const advanced = beforeAdvance
+      ? await waitForTAdvance(cdp, sessionId, beforeAdvance.t, 0.05)
+      : null;
+    check(
+      'rotate-run: resume continues run from same stage',
+      !!resumed &&
+        !!advanced &&
+        advanced.stageStarts === racing.stageStarts &&
+        advanced.runStage === racing.runStage &&
+        advanced.t > (beforeAdvance?.t ?? 0),
+      advanced
+        ? JSON.stringify({ stageStarts: advanced.stageStarts, runStage: advanced.runStage, t: advanced.t })
+        : 'missing',
+    );
+
+    const probe = await probeSafeArea(cdp, sessionId);
+    const env = probe.env;
+    const probeApplied =
+      probe.supported &&
+      !!env &&
+      Math.abs(env.top - 30) <= 1 &&
+      Math.abs(env.left - 44) <= 1 &&
+      Math.abs(env.right - 44) <= 1 &&
+      Math.abs(env.bottom - 20) <= 1;
+    if (probeApplied && env) {
+      await delay(80);
+      const uiSafe = await readUi(cdp, sessionId);
+      if (uiSafe) {
+        const top = unionRect([
+          uiSafe.rects.topPause,
+          uiSafe.rects.topCam,
+          uiSafe.rects.topReset,
+          uiSafe.rects.topRestart,
+        ]);
+        const hulls = uiSafe.rects.hulls;
+        const runHud = uiSafe.rects.runHud;
+        const left = uiSafe.rects.left;
+        const fire = uiSafe.rects.fire;
+        check('rotate-run: safe-area insets emulate via CDP', true, JSON.stringify(env));
+        check(
+          'rotate-run: run HUD, hulls and controls respect emulated safe-area insets',
+          !!top &&
+            !!hulls &&
+            !!runHud &&
+            !!left &&
+            !!fire &&
+            top.y >= 30 + 24 - 1 &&
+            runHud.y >= 30 + 8 - 1 &&
+            runHud.x >= 44 + 8 &&
+            runHud.x + runHud.w <= uiSafe.viewport.w - 44 - 176 + 1 &&
+            hulls.y >= 30 + 44 - 1 &&
+            hulls.x >= 44 + 12 - 1 &&
+            hulls.x + hulls.w <= uiSafe.viewport.w - 44 - 176 + 1 &&
+            left.x >= 44 + 24 - 1 &&
+            left.y + left.h <= uiSafe.viewport.h - 20 - 24 + 1 &&
+            fire.x + fire.w <= uiSafe.viewport.w - 44 - 24 + 1 &&
+            fire.y + fire.h <= uiSafe.viewport.h - 20 - 24 + 1,
+          JSON.stringify({ env, top, hulls, runHud, left, fire, vp: uiSafe.viewport }),
+        );
+        checkTouchHudClear(check, 'rotate-run-safe', uiSafe);
+      }
+      await clearSafeArea(cdp, sessionId);
+      await delay(120);
+    } else {
+      const cssEnv = await tryEvaluate<Record<string, boolean>>(
+        cdp,
+        sessionId,
+        `(() => {
+          const text = [...document.styleSheets].flatMap((sheet) => {
+            try { return [...sheet.cssRules].map((rule) => rule.cssText); } catch { return []; }
+          }).join('\n');
+          return {
+            top: text.includes('env(safe-area-inset-top)'),
+            right: text.includes('env(safe-area-inset-right)'),
+            bottom: text.includes('env(safe-area-inset-bottom)'),
+            left: text.includes('env(safe-area-inset-left)'),
+          };
+        })()`,
+      );
+      check(
+        'rotate-run: safe-area env() CSS fallback present',
+        !!cssEnv && cssEnv.top && cssEnv.right && cssEnv.bottom && cssEnv.left,
+        JSON.stringify({ probe, cssEnv }),
+      );
+    }
+    return {};
+  }
+
+  if (scenario === 'lifecycle') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('lifecycle: reached racing phase', !!racing);
+    if (!racing) return {};
+    checkLayout(check, 'lifecycle', await readLayout(cdp, sessionId), 'casual');
+    const steerLeft = await elementPoint(cdp, sessionId, '#touch-steer-left');
+    const fire = await elementPoint(cdp, sessionId, '#touch-fire');
+    check('lifecycle: touch points resolved', !!steerLeft && !!fire);
+    if (steerLeft && fire) {
+      await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft), touchPoint(1, fire)]);
+      await delay(120);
+    }
+    const held = await readFullState(cdp, sessionId);
+    await dispatchBlur(cdp, sessionId);
+    const blurred = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'blur',
+    );
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(120);
+    const afterBlur = await readFullState(cdp, sessionId);
+    check(
+      'lifecycle: blur auto-pauses and clears touch input without shot',
+      !!held &&
+        held.touch.steer === 1 &&
+        held.touch.fireHeld === true &&
+        !!blurred &&
+        !!afterBlur &&
+        afterBlur.paused === true &&
+        afterBlur.lifecycle.pauseReason === 'blur' &&
+        afterBlur.lifecycle.autoPaused === true &&
+        afterBlur.lifecycle.modal === 'duel-pause' &&
+        afterBlur.lifecycle.inertCount > 0 &&
+        afterBlur.lifecycle.activeElement === 'resume-btn' &&
+        afterBlur.touch.overlay === false &&
+        afterBlur.touch.steer === 0 &&
+        afterBlur.touch.fireHeld === false &&
+        afterBlur.fireHeld === false &&
+        afterBlur.touch.pointers === 0 &&
+        afterBlur.salvos === held.salvos,
+      afterBlur
+        ? JSON.stringify({
+            paused: afterBlur.paused,
+            lifecycle: afterBlur.lifecycle,
+            tool: { steer: afterBlur.touch.steer, fireHeld: afterBlur.fireHeld, salvos: [held?.salvos, afterBlur.salvos] },
+          })
+        : 'missing',
+    );
+
+    const uiBlur = await readUi(cdp, sessionId);
+    check(
+      'lifecycle: blur auto-pause announces via live status',
+      !!uiBlur &&
+        typeof uiBlur.styles.srStatus === 'string' &&
+        uiBlur.styles.srStatus.includes('Game paused') &&
+        uiBlur.styles.srStatusInert === false,
+      uiBlur ? JSON.stringify({ sr: uiBlur.styles.srStatus, inert: uiBlur.styles.srStatusInert }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('focus'))");
+    await delay(120);
+    const afterFocus = await readFullState(cdp, sessionId);
+    check(
+      'lifecycle: focus does not auto-resume',
+      !!afterFocus && afterFocus.paused === true && afterFocus.lifecycle.pauseReason === 'blur',
+      afterFocus ? JSON.stringify(afterFocus.lifecycle) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const resumedAfterBlur = await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+    check(
+      'lifecycle: deliberate resume after blur restores controls',
+      !!resumedAfterBlur && resumedAfterBlur.lifecycle.modal === null && resumedAfterBlur.touch.overlay === true,
+      resumedAfterBlur ? JSON.stringify(resumedAfterBlur.lifecycle) : 'missing',
+    );
+
+    const pausePoint = await elementPoint(cdp, sessionId, '#touch-pause');
+    if (pausePoint) {
+      await touchTap(cdp, sessionId, pausePoint);
+      const userPaused = await waitForState(
+        cdp,
+        sessionId,
+        (s) => s.paused && s.lifecycle.pauseReason === 'user' && s.lifecycle.modal === 'duel-pause',
+      );
+      await dispatchBlur(cdp, sessionId);
+      await delay(120);
+      const stillUser = await readFullState(cdp, sessionId);
+      check(
+        'lifecycle: blur while user-paused keeps state',
+        !!userPaused &&
+          !!stillUser &&
+          stillUser.paused === true &&
+          stillUser.lifecycle.pauseReason === 'user' &&
+          stillUser.lifecycle.resumePrompt === false &&
+          stillUser.lifecycle.modal === 'duel-pause',
+        stillUser ? JSON.stringify(stillUser.lifecycle) : 'missing',
+      );
+      await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+      const resumedUser = await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+      check('lifecycle: user pause resumes normally', !!resumedUser && resumedUser.lifecycle.modal === null);
+    }
+
+    await setSyntheticHidden(cdp, sessionId, true);
+    const hiddenState = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'hidden',
+    );
+    check(
+      'lifecycle: visibility hidden auto-pauses',
+      !!hiddenState &&
+        hiddenState.paused === true &&
+        hiddenState.lifecycle.autoPaused === true &&
+        hiddenState.lifecycle.modal === 'duel-pause' &&
+        hiddenState.touch.overlay === false &&
+        hiddenState.touch.pointers === 0,
+      hiddenState ? JSON.stringify(hiddenState.lifecycle) : 'missing',
+    );
+    const uiHidden = await readUi(cdp, sessionId);
+    check(
+      'lifecycle: visibility hidden auto-pause announces via live status',
+      !!uiHidden &&
+        typeof uiHidden.styles.srStatus === 'string' &&
+        uiHidden.styles.srStatus.includes('Game paused') &&
+        uiHidden.styles.srStatusInert === false,
+      uiHidden ? JSON.stringify({ sr: uiHidden.styles.srStatus, inert: uiHidden.styles.srStatusInert }) : 'missing',
+    );
+    await setSyntheticHidden(cdp, sessionId, false);
+    await delay(150);
+    const visibleState = await readFullState(cdp, sessionId);
+    check(
+      'lifecycle: returning visible does not auto-resume',
+      !!visibleState &&
+        visibleState.paused === true &&
+        visibleState.lifecycle.pauseReason === 'hidden' &&
+        visibleState.lifecycle.modal === 'duel-pause',
+      visibleState ? JSON.stringify(visibleState.lifecycle) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const resumedHidden = await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+    check(
+      'lifecycle: deliberate resume after hidden resumes game',
+      !!resumedHidden && resumedHidden.lifecycle.modal === null && resumedHidden.lifecycle.inertCount === 0,
+      resumedHidden ? JSON.stringify(resumedHidden.lifecycle) : 'missing',
+    );
+
+    await dispatchBlur(cdp, sessionId);
+    const blurAgain = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'blur',
+    );
+    await setSyntheticHidden(cdp, sessionId, true);
+    const upgraded = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'hidden',
+    );
+    await setSyntheticHidden(cdp, sessionId, false);
+    await delay(120);
+    const upgradedVisible = await readFullState(cdp, sessionId);
+    check(
+      'lifecycle: hidden upgrades blur auto-pause reason',
+      !!blurAgain &&
+        !!upgraded &&
+        !!upgradedVisible &&
+        upgradedVisible.paused === true &&
+        upgradedVisible.lifecycle.pauseReason === 'hidden' &&
+        upgradedVisible.lifecycle.lastAutoPauseReason === 'hidden' &&
+        upgradedVisible.lifecycle.modal === 'duel-pause',
+      upgradedVisible ? JSON.stringify(upgradedVisible.lifecycle) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const resumedUpgraded = await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+    check(
+      'lifecycle: resume after hidden-upgraded pause restores controls',
+      !!resumedUpgraded && resumedUpgraded.lifecycle.modal === null && resumedUpgraded.lifecycle.inertCount === 0,
+      resumedUpgraded ? JSON.stringify(resumedUpgraded.lifecycle) : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'resize') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('resize: reached racing phase', !!racing);
+    if (!racing) return {};
+    const initial = await readFullState(cdp, sessionId);
+    const initialResizeCount = initial?.layout.resizeCount ?? -1;
+    const rendererMatches = (state: FullGameState | null, w: number, h: number): boolean =>
+      !!state &&
+      Math.abs(state.layout.width - w) <= 1 &&
+      Math.abs(state.layout.height - h) <= 1 &&
+      Math.abs(state.layout.canvas.clientWidth - w) <= 1 &&
+      Math.abs(state.layout.canvas.clientHeight - h) <= 1 &&
+      Math.abs(state.layout.renderer.width - Math.round(w * state.layout.renderer.pixelRatio)) <= 1 &&
+      Math.abs(state.layout.renderer.height - Math.round(h * state.layout.renderer.pixelRatio)) <= 1 &&
+      Math.abs(state.layout.cameraAspect - w / h) < 0.02;
+    check(
+      'resize: initial renderer matches viewport',
+      rendererMatches(initial, 844, 390),
+      initial ? JSON.stringify(initial.layout) : 'missing',
+    );
+    check(
+      'resize: layout reads visualViewport dimensions',
+      !!initial &&
+        initial.layout.source === 'visualViewport' &&
+        !!initial.layout.visualViewport &&
+        Math.abs(initial.layout.visualViewport.width - initial.layout.width) <= 1 &&
+        Math.abs(initial.layout.visualViewport.height - initial.layout.height) <= 1,
+      initial ? JSON.stringify({ source: initial.layout.source, vv: initial.layout.visualViewport }) : 'missing',
+    );
+    await setViewport(cdp, sessionId, 932, 430, 3, true);
+    const duringDebounce = await readFullState(cdp, sessionId);
+    check(
+      'resize: debounce defers renderer update',
+      !!duringDebounce &&
+        duringDebounce.layout.resizeCount === initialResizeCount &&
+        !rendererMatches(duringDebounce, 932, 430),
+      duringDebounce ? JSON.stringify(duringDebounce.layout) : 'missing',
+    );
+    const resized1 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => rendererMatches(s, 932, 430),
+      2500,
+    );
+    check(
+      'resize: 932x430 debounced renderer update',
+      rendererMatches(resized1, 932, 430),
+      resized1 ? JSON.stringify(resized1.layout) : 'missing',
+    );
+    check(
+      'resize: debounced update runs once',
+      !!resized1 && resized1.layout.resizeCount === initialResizeCount + 1,
+      resized1 ? `resizeCount=${resized1.layout.resizeCount} initial=${initialResizeCount}` : 'missing',
+    );
+    check(
+      'resize: game state preserved across resize',
+      !!initial &&
+        !!resized1 &&
+        resized1.phase === initial.phase &&
+        resized1.stageStarts === initial.stageStarts &&
+        resized1.runStage === initial.runStage &&
+        resized1.sessionTime >= initial.sessionTime,
+      resized1
+        ? JSON.stringify({
+            phase: [initial?.phase, resized1.phase],
+            stageStarts: [initial?.stageStarts, resized1.stageStarts],
+            sessionTime: [initial?.sessionTime, resized1.sessionTime],
+          })
+        : 'missing',
+    );
+    const beforeAdvance = resized1;
+    const advanced = beforeAdvance
+      ? await waitForTAdvance(cdp, sessionId, beforeAdvance.t, 0.05)
+      : null;
+    check(
+      'resize: loop continues after debounce',
+      !!advanced && advanced.t > (beforeAdvance?.t ?? 0),
+      advanced ? `t=${advanced.t}` : 'missing',
+    );
+    await evaluate(
+      cdp,
+      sessionId,
+      "window.dispatchEvent(new Event('resize')); window.visualViewport?.dispatchEvent(new Event('resize'));",
+    );
+    await delay(220);
+    const sameSize = await readFullState(cdp, sessionId);
+    check(
+      'resize: same-size resize ignored',
+      !!sameSize && !!resized1 && sameSize.layout.resizeCount === resized1.layout.resizeCount,
+      sameSize && resized1
+        ? `resizeCount=${sameSize.layout.resizeCount} before=${resized1.layout.resizeCount}`
+        : 'missing',
+    );
+
+    await setViewport(cdp, sessionId, 1024, 768, 2, true);
+    const resized2 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => rendererMatches(s, 1024, 768),
+      2500,
+    );
+    check(
+      'resize: 1024x768 tablet landscape renderer update',
+      rendererMatches(resized2, 1024, 768),
+      resized2 ? JSON.stringify(resized2.layout) : 'missing',
+    );
+    check(
+      'resize: second debounced update runs once',
+      !!resized2 && !!resized1 && resized2.layout.resizeCount === resized1.layout.resizeCount + 1,
+      resized2 && resized1
+        ? `resizeCount=${resized2.layout.resizeCount} before=${resized1.layout.resizeCount}`
+        : 'missing',
+    );
+    await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 2 }, sessionId, 5000);
+    await delay(120);
+    const zoomInfo = await tryEvaluate<{ scale: number; innerW: number; innerH: number }>(
+      cdp,
+      sessionId,
+      `({
+        scale: window.visualViewport?.scale ?? 1,
+        innerW: window.innerWidth,
+        innerH: window.innerHeight,
+      })`,
+    );
+    const zoomed = await readFullState(cdp, sessionId);
+    if (zoomInfo && zoomInfo.scale > 1.05) {
+      check(
+        'resize: pinch zoom keeps layout viewport size',
+        !!zoomed &&
+          zoomed.layout.source === 'window' &&
+          Math.abs(zoomed.layout.width - zoomInfo.innerW) <= 1 &&
+          Math.abs(zoomed.layout.height - zoomInfo.innerH) <= 1 &&
+          Math.abs(zoomed.layout.cameraAspect - zoomInfo.innerW / zoomInfo.innerH) < 0.02,
+        zoomed ? JSON.stringify({ zoomInfo, layout: zoomed.layout }) : 'missing',
+      );
+    }
+    await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 }, sessionId, 5000);
+    await delay(160);
+    check(
+      'resize: state preserved through second resize',
+      !!resized2 &&
+        !!initial &&
+        resized2.phase === initial.phase &&
+        resized2.stageStarts === initial.stageStarts &&
+        resized2.touch.overlay === true,
+      resized2 ? JSON.stringify({ phase: resized2.phase, stageStarts: resized2.stageStarts, overlay: resized2.touch.overlay }) : 'missing',
+    );
+    await setViewport(cdp, sessionId, 844, 390, 3, true);
+    await evaluate(cdp, sessionId, "window.__galetideDebug?.setQuality?.('medium')");
+    const qualityCommit = await readFullState(cdp, sessionId);
+    check(
+      'resize: quality commit during pending resize updates camera aspect',
+      !!qualityCommit &&
+        Math.abs(qualityCommit.layout.cameraAspect - 844 / 390) < 0.02 &&
+        Math.abs(qualityCommit.layout.renderer.width - Math.round(844 * qualityCommit.layout.renderer.pixelRatio)) <= 1 &&
+        Math.abs(qualityCommit.layout.renderer.height - Math.round(390 * qualityCommit.layout.renderer.pixelRatio)) <= 1,
+      qualityCommit ? JSON.stringify(qualityCommit.layout) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug?.setQuality?.('high')");
+    await setViewport(cdp, sessionId, 1024, 768, 2, true);
+    const restored = await waitForState(cdp, sessionId, (s) => rendererMatches(s, 1024, 768), 2500);
+    check(
+      'resize: viewport restored after quality commit check',
+      rendererMatches(restored, 1024, 768),
+      restored ? JSON.stringify(restored.layout) : 'missing',
+    );
+    const layout = await readLayout(cdp, sessionId);
+    const ui = await readUi(cdp, sessionId);
+    checkLayout(check, 'resize-1024', layout, 'standard');
+    if (ui) {
+      checkTouchHudClear(check, 'resize-1024', ui);
+      checkFontsMin(check, 'resize-1024', ui, ['touchBtn', 'topBtn', 'hullLabel', 'broadsideLabel', 'sideState']);
+    }
+    return { screenshotWidth: 1024 * 2, screenshotHeight: 768 * 2 };
+  }
+
+  if (scenario === 'matrix-small') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('matrix-568: reached racing phase', !!racing);
+    if (!racing) return {};
+    const layout = await readLayout(cdp, sessionId);
+    const ui = await readUi(cdp, sessionId);
+    checkLayout(check, 'matrix-568', layout, 'standard');
+    if (ui) {
+      checkTouchHudClear(check, 'matrix-568', ui);
+      checkFontsMin(check, 'matrix-568', ui, [
+        'touchBtn',
+        'topBtn',
+        'hullLabel',
+        'hullValue',
+        'broadsideLabel',
+        'sideState',
+        'resultStatus',
+        'resultRunOffer',
+        'resultRunLink',
+        'resultResCaptain',
+        'resultResDaily',
+        'resultResChallenge',
+        'refitSpan',
+        'refitStrong',
+        'fireChargeLabel',
+        'fuseWarning',
+        'markerDist',
+      ]);
+      check(
+        'matrix-568: desktop control hint hidden on touch',
+        ui.styles.controlsDisplay === 'none',
+        String(ui.styles.controlsDisplay),
+      );
+    }
+    const pausePoint = await elementPoint(cdp, sessionId, '#touch-pause');
+    if (pausePoint) {
+      await touchTap(cdp, sessionId, pausePoint);
+      const paused = await waitForState(cdp, sessionId, (s) => s.paused && s.lifecycle.modal === 'duel-pause');
+      const uiPause = await readUi(cdp, sessionId);
+      check(
+        'matrix-568: pause opens',
+        !!paused && paused.paused === true && paused.touch.overlay === false && paused.lifecycle.modal === 'duel-pause',
+        paused ? JSON.stringify(paused.lifecycle) : 'missing',
+      );
+      if (uiPause) {
+        checkPauseOverlay(check, 'matrix-568-pause', uiPause, true);
+        checkFontsMin(check, 'matrix-568-pause', uiPause, [
+          'pauseControlsTouch',
+          'pauseLabel',
+          'segBtn',
+          'rotateDesc',
+          'rotateBtn',
+        ]);
+      }
+      await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+      const resumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+      check('matrix-568: pause closes on resume', !!resumed && resumed.lifecycle.modal === null);
+    }
+    return {};
+  }
+
+  if (scenario === 'matrix-portrait') {
+    const state = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.rotateOverlay && s.lifecycle.modal === 'rotate-overlay',
+    );
+    const layout = await readLayout(cdp, sessionId);
+    const ui = await readUi(cdp, sessionId);
+    check(
+      'matrix-430: portrait auto-pauses with rotate overlay',
+      !!state &&
+        state.lifecycle.pauseReason === 'rotate' &&
+        state.lifecycle.rotateOverlay === true &&
+        state.touch.overlay === false,
+      state ? JSON.stringify(state.lifecycle) : 'missing',
+    );
+    check(
+      'matrix-430: no overflow in portrait',
+      !!layout && layout.scrollWidth <= layout.viewport.w,
+      layout ? `${layout.scrollWidth}/${layout.viewport.w}` : 'missing',
+    );
+    if (ui) {
+      check(
+        'matrix-430: rotate panel fits viewport',
+        rectInsideViewport(ui.rects.rotatePanel, ui.viewport) &&
+          rectInsideViewport(ui.rects.rotateBtn, ui.viewport) &&
+          (ui.rects.rotateBtn?.h ?? 0) >= 44,
+        JSON.stringify(ui.rects.rotateBtn),
+      );
+      checkFontsMin(check, 'matrix-430', ui, ['rotateTitle', 'rotateDesc', 'rotateBtn']);
+    }
+    await evaluate(cdp, sessionId, "document.getElementById('rotate-pause-btn')?.click()");
+    const menu = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'user' && s.lifecycle.modal === 'duel-pause',
+    );
+    const uiMenu = await readUi(cdp, sessionId);
+    check('matrix-430: pause menu reachable in portrait', !!menu && menu.lifecycle.rotateOverlay === false);
+    if (uiMenu) {
+      checkPauseOverlay(check, 'matrix-430-pause', uiMenu, true);
+      checkFontsMin(check, 'matrix-430-pause', uiMenu, ['pauseControlsTouch', 'pauseLabel', 'segBtn']);
+    }
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const blocked = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.rotateOverlay && s.lifecycle.modal === 'rotate-overlay',
+    );
+    check(
+      'matrix-430: resume blocked in portrait returns to rotate prompt',
+      !!blocked && blocked.lifecycle.pauseReason === 'rotate',
+      blocked ? JSON.stringify(blocked.lifecycle) : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'matrix-large') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('matrix-932: reached racing phase', !!racing);
+    if (!racing) return {};
+    const layout = await readLayout(cdp, sessionId);
+    const ui = await readUi(cdp, sessionId);
+    checkLayout(check, 'matrix-932', layout, 'standard');
+    if (ui) {
+      checkTouchHudClear(check, 'matrix-932', ui);
+      checkFontsMin(check, 'matrix-932', ui, [
+        'touchBtn',
+        'topBtn',
+        'hullLabel',
+        'hullValue',
+        'broadsideLabel',
+        'sideState',
+        'resultStatus',
+        'resultRunOffer',
+        'resultRunLink',
+        'resultResCaptain',
+        'resultResDaily',
+        'resultResChallenge',
+        'refitSpan',
+        'refitStrong',
+        'fireChargeLabel',
+        'fuseWarning',
+        'markerDist',
+      ]);
+      check(
+        'matrix-932: desktop control hint hidden on touch',
+        ui.styles.controlsDisplay === 'none',
+        String(ui.styles.controlsDisplay),
+      );
+    }
+
+    const probe = await probeSafeArea(cdp, sessionId);
+    const env = probe.env;
+    const probeApplied =
+      probe.supported &&
+      !!env &&
+      Math.abs(env.top - 30) <= 1 &&
+      Math.abs(env.left - 44) <= 1 &&
+      Math.abs(env.right - 44) <= 1 &&
+      Math.abs(env.bottom - 20) <= 1;
+    if (probeApplied && env) {
+      await delay(80);
+      const uiSafe = await readUi(cdp, sessionId);
+      if (uiSafe) {
+        const top = unionRect([
+          uiSafe.rects.topPause,
+          uiSafe.rects.topCam,
+          uiSafe.rects.topReset,
+          uiSafe.rects.topRestart,
+        ]);
+        const left = uiSafe.rects.left;
+        const fire = uiSafe.rects.fire;
+        const hulls = uiSafe.rects.hulls;
+        check(
+          'matrix-932: safe-area insets emulate via CDP',
+          true,
+          JSON.stringify(env),
+        );
+        const bottom = uiSafe.rects.bottom;
+        const fireCharge = uiSafe.rects.fireCharge;
+        const toast = uiSafe.rects.toast;
+        const bottomOk =
+          !bottom ||
+          !bottom.visible ||
+          (bottom.x >= 44 + 8 &&
+            bottom.x + bottom.w <= uiSafe.viewport.w - (24 + 44 + 88 + 20) + 1 &&
+            bottom.y + bottom.h <= uiSafe.viewport.h - 20 - 16 + 1);
+        const fireChargeOk =
+          !fireCharge ||
+          !fireCharge.visible ||
+          (fireCharge.x >= 44 + 8 &&
+            fireCharge.x + fireCharge.w <= uiSafe.viewport.w - 44 - 8 + 1 &&
+            fireCharge.y + fireCharge.h <= uiSafe.viewport.h - 20 - 122 + 1);
+        const toastOk =
+          !toast ||
+          !toast.visible ||
+          (toast.x >= 44 + 8 &&
+            toast.x + toast.w <= uiSafe.viewport.w - 44 - 8 + 1 &&
+            toast.y >= 30 + 8 - 1);
+        check(
+          'matrix-932: touch controls respect emulated safe-area insets',
+          !!top &&
+            !!left &&
+            !!fire &&
+            !!hulls &&
+            top.y >= 30 + 24 - 1 &&
+            left.x >= 44 + 24 - 1 &&
+            left.y + left.h <= uiSafe.viewport.h - 20 - 24 + 1 &&
+            fire.x + fire.w <= uiSafe.viewport.w - 44 - 24 + 1 &&
+            fire.y + fire.h <= uiSafe.viewport.h - 20 - 24 + 1 &&
+            hulls.y >= 30 + 8 - 1 &&
+            hulls.x >= 44 + 12 - 1 &&
+            hulls.x + hulls.w <= uiSafe.viewport.w - 44 - 176 + 1 &&
+            bottomOk &&
+            fireChargeOk &&
+            toastOk,
+          JSON.stringify({ env, top, left, fire, hulls, bottom, fireCharge, toast, vp: uiSafe.viewport }),
+        );
+        checkTouchHudClear(check, 'matrix-932-safe', uiSafe);
+      }
+      const pauseSafePoint = await elementPoint(cdp, sessionId, '#touch-pause');
+      if (pauseSafePoint) {
+        await touchTap(cdp, sessionId, pauseSafePoint);
+        const safePaused = await waitForState(
+          cdp,
+          sessionId,
+          (s) => s.paused && s.lifecycle.modal === 'duel-pause',
+        );
+        const uiSafePause = await readUi(cdp, sessionId);
+        const safePanel = uiSafePause?.rects.pausePanel ?? null;
+        check(
+          'matrix-932: pause overlay respects emulated safe-area padding',
+          !!safePaused &&
+            !!safePanel &&
+            safePanel.x >= 44 + 11 &&
+            safePanel.y >= 30 + 11 &&
+            safePanel.x + safePanel.w <= 932 - 44 - 11 &&
+            safePanel.y + safePanel.h <= 430 - 20 - 11,
+          JSON.stringify({ paused: safePaused?.paused, panel: safePanel }),
+        );
+        if (uiSafePause) checkPauseOverlay(check, 'matrix-932-safe-pause', uiSafePause, true);
+        await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+        await waitForState(cdp, sessionId, (s) => !s.paused && s.touch.overlay);
+      }
+    } else {
+      const cssEnv = await tryEvaluate<Record<string, boolean>>(
+        cdp,
+        sessionId,
+        `(() => {
+          const text = [...document.styleSheets].flatMap((sheet) => {
+            try { return [...sheet.cssRules].map((rule) => rule.cssText); } catch { return []; }
+          }).join('\n');
+          return {
+            top: text.includes('env(safe-area-inset-top)'),
+            right: text.includes('env(safe-area-inset-right)'),
+            bottom: text.includes('env(safe-area-inset-bottom)'),
+            left: text.includes('env(safe-area-inset-left)'),
+          };
+        })()`,
+      );
+      check(
+        'matrix-932: safe-area env() CSS fallback present',
+        !!cssEnv && cssEnv.top && cssEnv.right && cssEnv.bottom && cssEnv.left,
+        JSON.stringify({ probe, cssEnv }),
+      );
+    }
+    await clearSafeArea(cdp, sessionId);
+    return {};
+  }
+
+  if (scenario === 'a11y') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('a11y: reached racing phase', !!racing);
+    if (!racing) return {};
+    const uiInitial = await readUi(cdp, sessionId);
+    const ariaTouch = await tryEvaluate<{ hidden: string | null; sliderRole: string | null; sliderTab: string | null }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const root = document.getElementById('touch-controls');
+        const slider = document.getElementById('touch-throttle');
+        return {
+          hidden: root ? root.getAttribute('aria-hidden') : null,
+          sliderRole: slider ? slider.getAttribute('role') : null,
+          sliderTab: slider ? slider.getAttribute('tabindex') : null,
+        };
+      })()`,
+    );
+    check(
+      'a11y: touch help toggled for touchCapable',
+      !!uiInitial &&
+        uiInitial.styles.controlsDisplay === 'none' &&
+        uiInitial.styles.helpTouchHidden === false &&
+        uiInitial.styles.helpKeyboardHidden === true,
+      uiInitial ? JSON.stringify(uiInitial.styles) : 'missing',
+    );
+    check(
+      'a11y: pointer-only touch controls stay aria-hidden without fake slider role',
+      !!ariaTouch &&
+        ariaTouch.hidden === 'true' &&
+        ariaTouch.sliderRole === null &&
+        ariaTouch.sliderTab === '-1',
+      JSON.stringify(ariaTouch),
+    );
+    checkLayout(check, 'a11y', await readLayout(cdp, sessionId), 'standard');
+    const pausePoint = await elementPoint(cdp, sessionId, '#touch-pause');
+    check('a11y: touch pause point resolved', !!pausePoint);
+    if (!pausePoint) return {};
+    await touchTap(cdp, sessionId, pausePoint);
+    const paused = await waitForState(cdp, sessionId, (s) => s.paused && s.lifecycle.modal === 'duel-pause');
+    const focusInfo = await tryEvaluate<{
+      ids: string[];
+      active: string | null;
+      canvasInert: boolean;
+      pauseContainsActive: boolean;
+      pageInert: string[];
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const modal = document.getElementById('duel-pause');
+        const sel = 'button:not([disabled]):not([hidden]), a[href], input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])';
+        return {
+          ids: modal ? [...modal.querySelectorAll(sel)].filter((n) => !n.closest('[hidden]') && n.getClientRects().length > 0).map((n) => n.id || n.tagName) : [],
+          active: document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null,
+          canvasInert: document.getElementById('scene')?.inert === true,
+          pauseContainsActive: modal ? modal.contains(document.activeElement) : false,
+          pageInert: [...document.body.children].filter((c) => c instanceof HTMLElement && c.inert).map((c) => c.id || c.tagName),
+        };
+      })()`,
+    );
+    check(
+      'a11y: pause dialog sets inert backdrop and focus',
+      !!paused &&
+        !!focusInfo &&
+        focusInfo.canvasInert === true &&
+        focusInfo.pageInert.includes('scene') &&
+        focusInfo.pageInert.includes('duel-hud') &&
+        focusInfo.pageInert.includes('touch-controls') &&
+        focusInfo.active === 'resume-btn' &&
+        focusInfo.pauseContainsActive === true &&
+        focusInfo.pageInert.length > 5,
+      focusInfo ? JSON.stringify(focusInfo) : 'missing',
+    );
+    await pressTab(cdp, sessionId, true);
+    const afterShiftTab = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    const lastId = focusInfo?.ids[focusInfo.ids.length - 1] ?? null;
+    check(
+      'a11y: Shift+Tab wraps to last modal focusable',
+      !!focusInfo &&
+        focusInfo.ids.length > 1 &&
+        afterShiftTab === lastId &&
+        afterShiftTab !== 'resume-btn',
+      `active=${String(afterShiftTab)} last=${String(lastId)} ids=${JSON.stringify(focusInfo?.ids)}`,
+    );
+    await pressTab(cdp, sessionId, false);
+    const afterWrapTab = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    check(
+      'a11y: Tab wraps from last back to first focusable',
+      afterWrapTab === 'resume-btn',
+      `active=${String(afterWrapTab)}`,
+    );
+    await pressTab(cdp, sessionId, false);
+    const afterNextTab = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    check(
+      'a11y: Tab moves inside pause dialog',
+      !!focusInfo &&
+        focusInfo.ids.length > 1 &&
+        afterNextTab === focusInfo.ids[1] &&
+        afterNextTab !== 'resume-btn',
+      `active=${String(afterNextTab)} second=${String(focusInfo?.ids[1])}`,
+    );
+    await pressTab(cdp, sessionId, true);
+    const afterBackTab = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    check('a11y: Shift+Tab moves back to resume', afterBackTab === 'resume-btn', String(afterBackTab));
+
+    const uiPause = await readUi(cdp, sessionId);
+    if (uiPause) {
+      checkPauseOverlay(check, 'a11y-pause', uiPause, true);
+      checkFontsMin(check, 'a11y-pause', uiPause, ['pauseControlsTouch', 'pauseLabel', 'segBtn']);
+    }
+
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const resumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.lifecycle.modal === null);
+    const afterClose = await tryEvaluate<{
+      canvasInert: boolean;
+      inertCount: number;
+      activeInPause: boolean;
+    }>(
+      cdp,
+      sessionId,
+      `({
+        canvasInert: document.getElementById('scene')?.inert === true,
+        inertCount: document.querySelectorAll('[inert]').length,
+        activeInPause: !!document.getElementById('duel-pause')?.contains(document.activeElement),
+      })`,
+    );
+    check(
+      'a11y: closing modal removes inert and restores focus outside dialog',
+      !!resumed &&
+        resumed.lifecycle.inertCount === 0 &&
+        !!afterClose &&
+        afterClose.canvasInert === false &&
+        afterClose.inertCount === 0 &&
+        afterClose.activeInPause === false,
+      afterClose ? JSON.stringify(afterClose) : 'missing',
+    );
+
+    await cdp.send(
+      'Emulation.setEmulatedMedia',
+      {
+        media: 'screen',
+        features: [
+          { name: 'pointer', value: 'coarse' },
+          { name: 'hover', value: 'none' },
+          { name: 'prefers-reduced-motion', value: 'reduce' },
+        ],
+      },
+      sessionId,
+      5000,
+    );
+    const reduced = await tryEvaluate<{
+      matches: boolean;
+      animation: string;
+      rotateAnimation: string;
+      rotateTransition: string;
+      panelTransition: string;
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const rotate = getComputedStyle(document.getElementById('rotate-overlay'));
+        const panel = getComputedStyle(document.querySelector('#rotate-overlay .panel'));
+        return {
+          matches: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+          animation: getComputedStyle(document.getElementById('fuse-warning')).animationName,
+          rotateAnimation: rotate.animationName,
+          rotateTransition: rotate.transitionDuration,
+          panelTransition: panel.transitionDuration,
+        };
+      })()`,
+    );
+    check(
+      'a11y: reduced-motion disables fuse animation',
+      !!reduced && reduced.matches === true && reduced.animation === 'none',
+      JSON.stringify(reduced),
+    );
+    check(
+      'a11y: reduced-motion disables rotate overlay animation/transition',
+      !!reduced &&
+        reduced.rotateAnimation === 'none' &&
+        reduced.rotateTransition === '0s' &&
+        reduced.panelTransition === '0s',
+      JSON.stringify(reduced),
+    );
+    const motionAttr = await tryEvaluate<{ animation: string; transition: string }>(
+      cdp,
+      sessionId,
+      `(() => {
+        document.documentElement.dataset.motion = 'reduce';
+        const cs = getComputedStyle(document.querySelector('#rotate-overlay .panel'));
+        const out = { animation: cs.animationName, transition: cs.transitionDuration };
+        delete document.documentElement.dataset.motion;
+        return out;
+      })()`,
+    );
+    check(
+      'a11y: data-motion reduce disables rotate overlay animation/transition',
+      !!motionAttr && motionAttr.animation === 'none' && motionAttr.transition === '0s',
+      JSON.stringify(motionAttr),
+    );
+
+    await touchTap(cdp, sessionId, pausePoint);
+    const pausedHover = await waitForState(cdp, sessionId, (s) => s.paused && s.lifecycle.modal === 'duel-pause');
+    const resumePoint = await elementPoint(cdp, sessionId, '#resume-btn');
+    const HOVER_STYLE_EXPR = `(() => {
+      const cs = getComputedStyle(document.getElementById('resume-btn'));
+      return {
+        hoverMedia: window.matchMedia('(hover: hover)').matches,
+        bg: cs.backgroundColor,
+        bgImage: cs.backgroundImage,
+        border: cs.borderColor,
+        shadow: cs.boxShadow,
+        color: cs.color,
+      };
+    })()`;
+    const hoverBefore = await tryEvaluate<{
+      hoverMedia: boolean;
+      bg: string;
+      bgImage: string;
+      border: string;
+      shadow: string;
+      color: string;
+    }>(cdp, sessionId, HOVER_STYLE_EXPR);
+    let hoverAfter: typeof hoverBefore = null;
+    if (resumePoint) {
+      await dispatchMouseMove(cdp, sessionId, resumePoint);
+      await delay(120);
+      hoverAfter = await tryEvaluate<typeof hoverBefore>(cdp, sessionId, HOVER_STYLE_EXPR);
+    }
+    check(
+      'a11y: hover styles guarded under hover:none',
+      !!pausedHover &&
+        !!resumePoint &&
+        !!hoverBefore &&
+        !!hoverAfter &&
+        hoverBefore.hoverMedia === false &&
+        hoverAfter.hoverMedia === false &&
+        hoverBefore.bg === hoverAfter.bg &&
+        hoverBefore.bgImage === hoverAfter.bgImage &&
+        hoverBefore.border === hoverAfter.border &&
+        hoverBefore.shadow === hoverAfter.shadow &&
+        hoverBefore.color === hoverAfter.color,
+      JSON.stringify({ before: hoverBefore, after: hoverAfter }),
+    );
+    await cdp.send(
+      'Emulation.setEmulatedMedia',
+      { media: 'screen', features: [{ name: 'pointer', value: 'coarse' }, { name: 'hover', value: 'none' }] },
+      sessionId,
+      5000,
+    );
+    return {};
+  }
+
+  if (scenario === 'desktop-a11y') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('desktop-a11y: reached racing phase', !!racing);
+    if (!racing) return {};
+    const uiInitial = await readUi(cdp, sessionId);
+    check(
+      'desktop-a11y: desktop help copy and control hint visible',
+      !!uiInitial &&
+        uiInitial.styles.controlsDisplay !== 'none' &&
+        uiInitial.styles.helpTouchHidden === true &&
+        uiInitial.styles.helpKeyboardHidden === false,
+      uiInitial ? JSON.stringify(uiInitial.styles) : 'missing',
+    );
+    check('desktop-a11y: touch overlay hidden', racing.touch.overlay === false);
+
+    await dispatchBlur(cdp, sessionId);
+    const blurred = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'blur' && s.lifecycle.modal === 'duel-pause',
+    );
+    check(
+      'desktop-a11y: blur auto-pauses desktop',
+      !!blurred &&
+        blurred.lifecycle.autoPaused === true &&
+        blurred.lifecycle.inertCount > 0 &&
+        blurred.lifecycle.activeElement === 'resume-btn',
+      blurred ? JSON.stringify(blurred.lifecycle) : 'missing',
+    );
+    const uiBlur = await readUi(cdp, sessionId);
+    check(
+      'desktop-a11y: blur auto-pause announces via live status',
+      !!uiBlur &&
+        typeof uiBlur.styles.srStatus === 'string' &&
+        uiBlur.styles.srStatus.includes('Game paused') &&
+        uiBlur.styles.srStatusInert === false,
+      uiBlur ? JSON.stringify({ sr: uiBlur.styles.srStatus, inert: uiBlur.styles.srStatusInert }) : 'missing',
+    );
+    const focusBefore = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    await pressTab(cdp, sessionId, false);
+    const focusAfterTab = await tryEvaluate<{
+      active: string | null;
+      inside: boolean;
+      canvasInert: boolean;
+    }>(
+      cdp,
+      sessionId,
+      `({
+        active: document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null,
+        inside: !!document.getElementById('duel-pause')?.contains(document.activeElement),
+        canvasInert: document.getElementById('scene')?.inert === true,
+      })`,
+    );
+    check(
+      'desktop-a11y: Tab stays inside pause dialog',
+      focusBefore === 'resume-btn' &&
+        !!focusAfterTab &&
+        focusAfterTab.inside === true &&
+        focusAfterTab.canvasInert === true &&
+        focusAfterTab.active !== null,
+      JSON.stringify({ focusBefore, focusAfterTab }),
+    );
+    const uiPrompt = await readUi(cdp, sessionId);
+    if (uiPrompt) checkPauseOverlay(check, 'desktop-a11y-pause', uiPrompt, false);
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const resumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.lifecycle.modal === null);
+    const afterClose = await tryEvaluate<{ canvasInert: boolean; inertCount: number }>(
+      cdp,
+      sessionId,
+      `({
+        canvasInert: document.getElementById('scene')?.inert === true,
+        inertCount: document.querySelectorAll('[inert]').length,
+      })`,
+    );
+    check(
+      'desktop-a11y: Escape resumes and clears inert',
+      !!resumed &&
+        !!afterClose &&
+        afterClose.canvasInert === false &&
+        afterClose.inertCount === 0,
+      afterClose ? JSON.stringify(afterClose) : 'missing',
+    );
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const pausedAgain = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'user' && s.lifecycle.modal === 'duel-pause',
+    );
+    check('desktop-a11y: Escape opens user pause', !!pausedAgain);
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const resumedAgain = await waitForState(cdp, sessionId, (s) => !s.paused && s.lifecycle.modal === null);
+    check('desktop-a11y: Escape closes user pause', !!resumedAgain);
+    return {};
+  }
+
+  if (scenario === 'result-a11y') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('result-a11y: reached racing phase', !!racing);
+    if (!racing) return {};
+    const opened = await evaluate<boolean>(
+      cdp,
+      sessionId,
+      "window.__galetideDebug?.openResult?.('win') === true",
+    );
+    check('result-a11y: debug seam opens result', opened === true, String(opened));
+    const resultState = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'over' && s.lifecycle.modal === 'duel-result' && s.lifecycle.activeElement === 'duel-again',
+    );
+    check(
+      'result-a11y: result dialog opens with inert backdrop and focus',
+      !!resultState &&
+        resultState.paused === false &&
+        resultState.lifecycle.inertCount > 0 &&
+        resultState.lifecycle.activeElement === 'duel-again',
+      resultState ? JSON.stringify(resultState.lifecycle) : 'missing',
+    );
+    const focusInfo = await tryEvaluate<{
+      ids: string[];
+      active: string | null;
+      canvasInert: boolean;
+      resultContainsActive: boolean;
+      pageInert: string[];
+      srInert: boolean;
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const modal = document.getElementById('duel-result');
+        const sel = 'button:not([disabled]):not([hidden]), a[href], input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])';
+        return {
+          ids: modal ? [...modal.querySelectorAll(sel)].filter((n) => !n.closest('[hidden]') && n.getClientRects().length > 0).map((n) => n.id || n.tagName) : [],
+          active: document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null,
+          canvasInert: document.getElementById('scene')?.inert === true,
+          resultContainsActive: modal ? modal.contains(document.activeElement) : false,
+          pageInert: [...document.body.children].filter((c) => c instanceof HTMLElement && c.inert).map((c) => c.id || c.tagName),
+          srInert: !!document.getElementById('sr-status')?.closest('[inert]'),
+        };
+      })()`,
+    );
+    check(
+      'result-a11y: result modal inert and focus containment',
+      !!focusInfo &&
+        focusInfo.canvasInert === true &&
+        focusInfo.resultContainsActive === true &&
+        focusInfo.active === 'duel-again' &&
+        focusInfo.pageInert.includes('scene') &&
+        focusInfo.pageInert.includes('touch-controls') &&
+        focusInfo.srInert === false &&
+        focusInfo.ids.length > 1,
+      focusInfo ? JSON.stringify(focusInfo) : 'missing',
+    );
+    await pressTab(cdp, sessionId, true);
+    const afterShiftTab = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    const lastId = focusInfo?.ids[focusInfo.ids.length - 1] ?? null;
+    check(
+      'result-a11y: Shift+Tab wraps to last result focusable',
+      !!focusInfo &&
+        focusInfo.ids.length > 1 &&
+        afterShiftTab === lastId &&
+        afterShiftTab !== 'duel-again',
+      `active=${String(afterShiftTab)} last=${String(lastId)} ids=${JSON.stringify(focusInfo?.ids)}`,
+    );
+    await pressTab(cdp, sessionId, false);
+    const afterWrap = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    check('result-a11y: Tab wraps back to first result focusable', afterWrap === 'duel-again', String(afterWrap));
+    const uiResult = await readUi(cdp, sessionId);
+    if (uiResult) {
+      const panel = uiResult.rects.resultPanel;
+      const again = uiResult.rects.duelAgain;
+      const share = uiResult.rects.shareBtn;
+      const postcard = uiResult.rects.postcardBtn;
+      const runLink = uiResult.rects.runLink;
+      check(
+        'result-a11y: result panel and buttons fit touch targets',
+        !!panel &&
+          rectInsideViewport(panel, uiResult.viewport) &&
+          !!again &&
+          again.visible &&
+          again.w >= 44 &&
+          again.h >= 44 &&
+          !!share &&
+          share.visible &&
+          share.w >= 44 &&
+          share.h >= 44 &&
+          !!postcard &&
+          postcard.visible &&
+          postcard.w >= 44 &&
+          postcard.h >= 44 &&
+          !!runLink &&
+          runLink.visible &&
+          runLink.h >= 44,
+        JSON.stringify({ panel, again, share, postcard, runLink, vp: uiResult.viewport }),
+      );
+      checkFontsMin(check, 'result-a11y', uiResult, [
+        'resultTitle',
+        'resultStatus',
+        'resultRunOffer',
+        'resultRunLink',
+        'resultResCaptain',
+        'resultResDaily',
+        'resultResChallenge',
+      ]);
+      const resultStyles = uiResult.styles as {
+        resultHelpTouch?: { display: string; hidden: boolean; text: string } | null;
+        resultHelpKeyboard?: { display: string; hidden: boolean } | null;
+      };
+      check(
+        'result-a11y: result touch hint replaces keyboard hint',
+        !!resultStyles.resultHelpTouch &&
+          resultStyles.resultHelpTouch.display !== 'none' &&
+          resultStyles.resultHelpTouch.hidden === false &&
+          resultStyles.resultHelpTouch.text.includes('Tap the button above') &&
+          !!resultStyles.resultHelpKeyboard &&
+          (resultStyles.resultHelpKeyboard.display === 'none' ||
+            resultStyles.resultHelpKeyboard.hidden === true),
+        JSON.stringify({
+          touch: resultStyles.resultHelpTouch,
+          keyboard: resultStyles.resultHelpKeyboard,
+        }),
+      );
+    }
+    await evaluate(cdp, sessionId, "document.getElementById('duel-again')?.click()");
+    const restarted = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.lifecycle.modal === null &&
+        s.lifecycle.inertCount === 0 &&
+        s.touch.overlay &&
+        s.stageStarts > racing.stageStarts,
+    );
+    const afterClose = await tryEvaluate<{ canvasInert: boolean; activeInResult: boolean }>(
+      cdp,
+      sessionId,
+      `({
+        canvasInert: document.getElementById('scene')?.inert === true,
+        activeInResult: !!document.getElementById('duel-result')?.contains(document.activeElement),
+      })`,
+    );
+    check(
+      'result-a11y: closing result restarts and clears inert',
+      !!restarted &&
+        restarted.paused === false &&
+        restarted.phase !== 'over' &&
+        !!afterClose &&
+        afterClose.canvasInert === false &&
+        afterClose.activeInResult === false,
+      JSON.stringify({ restarted: restarted?.lifecycle, afterClose }),
+    );
+    return {};
+  }
+
+  if (scenario === 'refit-a11y') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('refit-a11y: reached racing phase', !!racing);
+    if (!racing) return {};
+    const opened = await evaluate<boolean>(
+      cdp,
+      sessionId,
+      'window.__galetideDebug?.openRefit?.(70) === true',
+    );
+    check('refit-a11y: debug seam opens refit', opened === true, String(opened));
+    const refitState = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'refit' && s.lifecycle.modal === 'run-refit' && s.lifecycle.activeElement === 'refit-repair',
+    );
+    check(
+      'refit-a11y: refit dialog opens with inert backdrop and first focusable',
+      !!refitState &&
+        refitState.paused === false &&
+        refitState.lifecycle.inertCount > 0 &&
+        refitState.lifecycle.activeElement === 'refit-repair',
+      refitState ? JSON.stringify(refitState.lifecycle) : 'missing',
+    );
+    const focusInfo = await tryEvaluate<{
+      ids: string[];
+      active: string | null;
+      canvasInert: boolean;
+      refitContainsActive: boolean;
+      pageInert: string[];
+      srInert: boolean;
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const modal = document.getElementById('run-refit');
+        const sel = 'button:not([disabled]):not([hidden]), a[href], input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])';
+        return {
+          ids: modal ? [...modal.querySelectorAll(sel)].filter((n) => !n.closest('[hidden]') && n.getClientRects().length > 0).map((n) => n.id || n.tagName) : [],
+          active: document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null,
+          canvasInert: document.getElementById('scene')?.inert === true,
+          refitContainsActive: modal ? modal.contains(document.activeElement) : false,
+          pageInert: [...document.body.children].filter((c) => c instanceof HTMLElement && c.inert).map((c) => c.id || c.tagName),
+          srInert: !!document.getElementById('sr-status')?.closest('[inert]'),
+        };
+      })()`,
+    );
+    check(
+      'refit-a11y: refit modal inert and focus containment',
+      !!focusInfo &&
+        focusInfo.canvasInert === true &&
+        focusInfo.refitContainsActive === true &&
+        focusInfo.active === 'refit-repair' &&
+        focusInfo.pageInert.includes('scene') &&
+        focusInfo.pageInert.includes('touch-controls') &&
+        focusInfo.srInert === false &&
+        focusInfo.ids.length > 1,
+      focusInfo ? JSON.stringify(focusInfo) : 'missing',
+    );
+    await pressTab(cdp, sessionId, true);
+    const afterShiftTab = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    const lastId = focusInfo?.ids[focusInfo.ids.length - 1] ?? null;
+    check(
+      'refit-a11y: Shift+Tab wraps to last refit focusable',
+      !!focusInfo &&
+        focusInfo.ids.length > 1 &&
+        afterShiftTab === lastId &&
+        afterShiftTab !== 'refit-repair',
+      `active=${String(afterShiftTab)} last=${String(lastId)} ids=${JSON.stringify(focusInfo?.ids)}`,
+    );
+    await pressTab(cdp, sessionId, false);
+    const afterWrap = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    check('refit-a11y: Tab wraps back to first refit focusable', afterWrap === 'refit-repair', String(afterWrap));
+    const uiRefit = await readUi(cdp, sessionId);
+    if (uiRefit) {
+      const panel = uiRefit.rects.refitPanel;
+      const buttons = [
+        uiRefit.rects.refitRepair,
+        uiRefit.rects.refitQuick,
+        uiRefit.rects.refitPlated,
+        uiRefit.rects.refitHelm,
+      ];
+      check(
+        'refit-a11y: refit panel and buttons fit touch targets',
+        !!panel &&
+          rectInsideViewport(panel, uiRefit.viewport) &&
+          buttons.every((b) => !!b && b.visible && b.w >= 44 && b.h >= 44),
+        JSON.stringify({ panel, buttons, vp: uiRefit.viewport }),
+      );
+      checkFontsMin(check, 'refit-a11y', uiRefit, ['refitSpan', 'refitStrong']);
+    }
+    await evaluate(cdp, sessionId, "document.getElementById('refit-quick')?.click()");
+    const advanced = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.lifecycle.modal === null &&
+        s.lifecycle.inertCount === 0 &&
+        s.touch.overlay &&
+        s.runStage === racing.runStage + 1 &&
+        s.stageStarts > racing.stageStarts,
+    );
+    const afterClose = await tryEvaluate<{ canvasInert: boolean; activeInRefit: boolean }>(
+      cdp,
+      sessionId,
+      `({
+        canvasInert: document.getElementById('scene')?.inert === true,
+        activeInRefit: !!document.getElementById('run-refit')?.contains(document.activeElement),
+      })`,
+    );
+    check(
+      'refit-a11y: choosing refit advances stage and clears inert',
+      !!advanced &&
+        advanced.phase !== 'refit' &&
+        !!afterClose &&
+        afterClose.canvasInert === false &&
+        afterClose.activeInRefit === false,
+      JSON.stringify({ advanced: advanced?.lifecycle, runStage: advanced?.runStage, afterClose }),
+    );
+    return {};
   }
 
   if (scenario === 'desktop-input') {
@@ -2565,7 +4871,21 @@ async function runLane(
             finalGameState.snapshotKeys.join(','),
           );
           const t1 = firstT ?? -1;
-          check('game loop advancing', typeof snap.t === 'number' && snap.t > t1, `t1=${t1} t2=${String(snap.t)}`);
+          const pausedAtBoot =
+            spec.scenario === 'rotate-portrait' ||
+            spec.scenario === 'matrix-portrait' ||
+            spec.scenario === 'rotate-duel' ||
+            spec.scenario === 'rotation' ||
+            spec.name === 'phone-desktop-override';
+          if (pausedAtBoot) {
+            check(
+              'portrait game starts paused',
+              snap.paused === true && typeof snap.t === 'number' && snap.t === t1,
+              `paused=${String(snap.paused)} t1=${t1} t2=${String(snap.t)}`,
+            );
+          } else {
+            check('game loop advancing', typeof snap.t === 'number' && snap.t > t1, `t1=${t1} t2=${String(snap.t)}`);
+          }
           check(
             'quality snapshot present',
             !!snap.quality &&

@@ -132,8 +132,10 @@ button:active {
   box-shadow: 0 8px 26px rgba(80, 200, 220, 0.28);
 }
 
+@media (hover: hover) {
 .primary:hover {
   background: linear-gradient(180deg, #a5f4fe, #5fd4e6);
+}
 }
 
 .secondary {
@@ -146,8 +148,10 @@ button:active {
   border: 1px solid var(--line);
 }
 
+@media (hover: hover) {
 .secondary:hover:not(:disabled) {
   background: rgba(111, 227, 242, 0.12);
+}
 }
 
 .secondary:disabled {
@@ -769,9 +773,11 @@ body.low-hull #hit-vignette {
   box-shadow: 0 8px 24px rgba(255, 160, 60, 0.3);
 }
 
+@media (hover: hover) {
 #duel-pause .primary:hover,
 #duel-result .primary:hover {
   background: linear-gradient(180deg, #ffe28a, #ffab55);
+}
 }
 
 #duel-result .status {
@@ -1259,10 +1265,12 @@ body.tempest::after {
   color: #a8c1cc;
 }
 
+@media (hover: hover) {
 .refit-btn:hover {
   border-color: #ffd166;
   background: rgba(255, 209, 102, 0.1);
   box-shadow: 0 0 18px rgba(255, 180, 60, 0.2), inset 0 1px rgba(255, 255, 255, 0.08);
+}
 }
 
 .refit-btn:active {
@@ -1658,9 +1666,11 @@ body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([h
   text-shadow: 0 1px 2px #000;
 }
 
+@media (hover: hover) {
 #duel-result .actions .secondary:hover:not(:disabled) {
   border-color: rgba(111, 227, 242, 0.6);
   background: rgba(111, 227, 242, 0.14);
+}
 }
 
 #duel-result .actions .secondary:active:not(:disabled) {
@@ -1697,9 +1707,11 @@ body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([h
   border-bottom: 1px solid rgba(255, 209, 102, 0.45);
 }
 
+@media (hover: hover) {
 #duel-result .run-offer a:hover {
   color: #ffe9a8;
   border-color: #ffe9a8;
+}
 }
 
 @media (max-width: 720px) {
@@ -2091,9 +2103,11 @@ body.casual-mode #throttle-val {
   text-shadow: 1px 1px 2px #000;
 }
 
+@media (hover: hover) {
 #duel-pause .actions .secondary:hover:not(:disabled) {
   border-color: #6fe3f2;
   background: rgba(111, 227, 242, 0.14);
+}
 }
 
 body[data-mode='run'] #setting-casual,
@@ -2161,11 +2175,13 @@ body[data-mode='run'] .pause-controls .control-casual {
   color: #a8c1cc;
 }
 
+@media (hover: hover) {
 .toggle-btn:hover,
 .seg-btn:hover {
   color: #f2fbff;
   border-color: rgba(111, 227, 242, 0.5);
   background: rgba(111, 227, 242, 0.08);
+}
 }
 
 .toggle-btn[aria-pressed='true'] {
@@ -2176,10 +2192,12 @@ body[data-mode='run'] .pause-controls .control-casual {
   text-shadow: none;
 }
 
+@media (hover: hover) {
 .toggle-btn[aria-pressed='true']:hover {
   color: #1a0d02;
   background: linear-gradient(180deg, #ffe9a8, #ffc266);
   border-color: #ffe9a8;
+}
 }
 
 .seg-group {
@@ -2213,10 +2231,12 @@ body[data-mode='run'] .pause-controls .control-casual {
   text-shadow: none;
 }
 
+@media (hover: hover) {
 .seg-btn[aria-pressed='true']:hover {
   color: #06161f;
   background: linear-gradient(180deg, #a5f4fe, #5fd4e6);
   border-color: #c9f8ff;
+}
 }
 
 .sound-control {
@@ -2679,4 +2699,359 @@ body:has(.overlay:not([hidden])) .touch-controls {
 .touch-fire-btn.active {
   border-color: #ffb199;
   background: rgba(255, 120, 90, 0.52);
+}
+
+/* ---------- M2: mobile HUD, orientation, safe areas & lifecycle ---------- */
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.help-touch[hidden],
+.help-keyboard[hidden] {
+  display: none !important;
+}
+
+.rotate-overlay {
+  z-index: 30;
+}
+
+html:has(body.touch-input),
+body.touch-input {
+  height: 100dvh;
+  min-height: 100svh;
+}
+
+body.touch-input .duel-controls {
+  display: none !important;
+}
+
+body.touch-input .overlay {
+  height: 100dvh;
+  box-sizing: border-box;
+  padding: calc(12px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right))
+    calc(12px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+  overscroll-behavior: contain;
+  touch-action: pan-y pinch-zoom;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.touch-input .overlay .panel {
+  box-sizing: border-box;
+  max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y pinch-zoom;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.touch-input #duel-pause {
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+body.touch-input h2 {
+  font-size: clamp(28px, 9vw, 44px);
+  overflow-wrap: anywhere;
+}
+
+body.touch-input .panel {
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+body.touch-input .sub,
+body.touch-input .status,
+body.touch-input .res-daily,
+body.touch-input .res-challenge,
+body.touch-input .stats .label,
+body.touch-input .refit-btn span,
+body.touch-input .run-offer,
+body.touch-input .pause-controls,
+body.touch-input .pause-label,
+body.touch-input .toggle-btn,
+body.touch-input .seg-btn,
+body.touch-input #sound-range,
+body.touch-input #duel-pause .actions .primary,
+body.touch-input #duel-pause .actions .secondary,
+body.touch-input #duel-result .actions .primary,
+body.touch-input #duel-result .actions .secondary,
+body.touch-input .refit-btn strong,
+body.touch-input .refit-btn span {
+  font-size: 12px;
+}
+
+body.touch-input .pause-row {
+  grid-template-columns: 68px minmax(0, 1fr);
+  gap: 4px 8px;
+}
+
+body.touch-input .pause-row-toggle {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+body.touch-input #duel-pause .actions .primary,
+body.touch-input #duel-pause .actions .secondary,
+body.touch-input #duel-result .actions .primary,
+body.touch-input #duel-result .actions .secondary,
+body.touch-input #duel-result .run-offer a,
+body.touch-input .toggle-btn,
+body.touch-input .seg-btn,
+body.touch-input .refit-btn {
+  min-height: 44px;
+}
+
+body.touch-input .run-offer a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+body.touch-input .duel-hulls {
+  top: calc(8px + env(safe-area-inset-top));
+  left: calc(12px + env(safe-area-inset-left));
+  right: calc(12px + env(safe-area-inset-right));
+  width: auto;
+  max-width: 720px;
+  transform: none;
+  gap: 10px;
+  padding: 6px 9px 7px;
+}
+
+body.touch-input .hull-head .label,
+body.touch-input .broadside .label,
+body.touch-input .side-state,
+body.touch-input .run-hud,
+body.touch-input .duel-mode-tag,
+body.touch-input .challenge-banner {
+  font-size: 12px;
+  letter-spacing: 0.06em;
+}
+
+body.touch-input .run-hud {
+  max-width: calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+}
+
+body.touch-input .hull-head .value {
+  font-size: 18px;
+}
+
+body.touch-input .duel-bottom {
+  bottom: calc(22px + env(safe-area-inset-bottom));
+}
+
+body.touch-input .fire-charge {
+  max-width: calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+}
+
+body.touch-input #duel-toast {
+  max-width: calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  white-space: normal;
+  text-align: center;
+}
+
+body.touch-input .captain-bark {
+  max-width: calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+}
+
+body.touch-input .touch-top-btn {
+  font-size: 12px;
+}
+
+body.touch-input .panel .actions {
+  gap: 8px;
+}
+
+@media (orientation: landscape) {
+  body.touch-input .duel-hulls {
+    right: calc(176px + env(safe-area-inset-right));
+  }
+
+  body.touch-input .run-hud {
+    left: calc(env(safe-area-inset-left) + (100% - env(safe-area-inset-left) - env(safe-area-inset-right) - 176px) / 2);
+    max-width: calc(100% - 200px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  }
+
+  body.touch-input[data-mode='run'] .duel-hulls {
+    top: calc(44px + env(safe-area-inset-top));
+  }
+
+  body.touch-input .duel-bottom {
+    left: calc(24px + env(safe-area-inset-left) + min(190px, 42vw) + 20px);
+    right: calc(24px + env(safe-area-inset-right) + 88px + 20px);
+    width: auto;
+    transform: none;
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    gap: 8px;
+    justify-content: center;
+  }
+
+  body.touch-input .duel-bottom .broadside {
+    width: 150px;
+    min-width: 0;
+    padding: 6px 6px;
+  }
+
+  body.touch-input .duel-bottom .ship-info {
+    width: 150px;
+    min-width: 0;
+    padding: 6px 8px;
+  }
+}
+
+@media (max-width: 720px) and (orientation: landscape) {
+  body.touch-input[data-mode='run'] .duel-hulls {
+    top: calc(42px + env(safe-area-inset-top));
+  }
+
+  body.touch-input .duel-bottom {
+    left: calc(24px + env(safe-area-inset-left) + min(190px, 42vw) + 6px);
+    right: calc(24px + env(safe-area-inset-right) + 88px + 6px);
+    bottom: calc(6px + env(safe-area-inset-bottom));
+    width: auto;
+    transform: none;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-template-areas: 'port star';
+    gap: 4px;
+    padding: 0;
+  }
+
+  body.touch-input .duel-bottom .ship-info {
+    display: none;
+  }
+
+  body.touch-input .duel-bottom #port-box {
+    grid-area: port;
+  }
+
+  body.touch-input .duel-bottom #star-box {
+    grid-area: star;
+  }
+
+  body.touch-input .duel-bottom .broadside {
+    grid-area: auto;
+    width: auto;
+    min-width: 0;
+    padding: 4px 3px;
+    gap: 3px;
+  }
+
+  body.touch-input .duel-bottom .broadside .label,
+  body.touch-input .duel-bottom .side-state {
+    font-size: 12px;
+    letter-spacing: 0.02em;
+    gap: 3px;
+  }
+
+  body.touch-input .duel-bottom .pips span {
+    width: 13px;
+    height: 8px;
+  }
+
+  body.touch-input .fire-charge {
+    left: calc(24px + env(safe-area-inset-left) + min(190px, 42vw) + 6px);
+    right: calc(24px + env(safe-area-inset-right) + 88px + 6px);
+    width: auto;
+    transform: none;
+    bottom: calc(66px + env(safe-area-inset-bottom));
+  }
+}
+
+body.touch-input .rotate-panel {
+  width: min(420px, 100%);
+  padding: 24px 18px;
+}
+
+body.touch-input .rotate-panel h2 {
+  font-size: clamp(28px, 8vw, 40px);
+}
+
+body.touch-input .rotate-desc {
+  margin: 0 auto 4px;
+  max-width: 320px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #cfe3ec;
+}
+
+body.touch-input .rotate-panel .actions {
+  margin-top: 16px;
+}
+
+body.touch-input .rotate-panel .actions .secondary {
+  min-height: 44px;
+  font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.touch-input .rotate-overlay,
+  body.touch-input .rotate-overlay * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+:root[data-motion='reduce'] .rotate-overlay,
+:root[data-motion='reduce'] .rotate-overlay * {
+  animation: none !important;
+  transition: none !important;
+}
+
+/* M2 W3 fixes: IDs outrank the mobile cascade below without touching desktop */
+
+body.touch-input #duel-pause,
+body.touch-input #run-refit,
+body.touch-input #duel-result,
+body.touch-input .overlay.rotate-overlay {
+  padding: calc(12px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right))
+    calc(12px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+}
+
+body.touch-input #duel-pause .panel,
+body.touch-input #run-refit .panel,
+body.touch-input #duel-result .panel,
+body.touch-input .overlay.rotate-overlay .panel {
+  max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+body.touch-input #duel-result .res-captain,
+body.touch-input #duel-result .res-daily,
+body.touch-input #duel-result .res-challenge,
+body.touch-input #duel-result .status,
+body.touch-input #duel-result .run-offer,
+body.touch-input #duel-result .run-offer a,
+body.touch-input #duel-result .stats .label,
+body.touch-input .res-stamp,
+body.touch-input .fire-charge-label,
+body.touch-input .fuse-warning,
+body.touch-input #enemy-marker .marker-dist,
+body.touch-input .captain-bark.coach {
+  font-size: 12px;
+}
+
+body.touch-input #duel-result .panel > .status.help-touch {
+  display: block;
+}
+
+@media (orientation: landscape) {
+  body.touch-input .duel-mode-tag,
+  body.touch-input .challenge-banner {
+    left: calc(env(safe-area-inset-left) + (100% - env(safe-area-inset-left) - env(safe-area-inset-right) - 176px) / 2);
+    max-width: calc(100% - 200px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  }
+
+  body.touch-input .duel-mode-tag {
+    line-height: 1.25;
+  }
 }
