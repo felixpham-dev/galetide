@@ -2,6 +2,7 @@ import { decodeGhost, GHOST_HZ, ghostAt, type Ghost, type GhostSample } from './
 
 export const DUEL_GHOST_VERSION = 2;
 export const DUEL_CHALLENGE_MAX_URL = 4000;
+export const DUEL_CHALLENGE_PREFERRED_URL = 2000;
 export const DUEL_GHOST_MAX_SAMPLES = 5 * 60 * GHOST_HZ;
 export const DUEL_DAILY_KEY = 'galetide.duel.daily';
 export const DUEL_DAILY_CASUAL_KEY = 'galetide.duel.daily.casual';
@@ -199,7 +200,23 @@ export function parseResultParam(text: string | null): DuelOutcomeMeta | null {
   if (!Number.isFinite(time) || !Number.isFinite(hull) || !Number.isFinite(salvos) || !Number.isFinite(hits)) {
     return null;
   }
-  return { outcome: m[1] === 'w' ? 'win' : 'lose', time, hull, salvos, hits };
+  return {
+    outcome: m[1] === 'w' ? 'win' : 'lose',
+    time: Math.min(3600, Math.max(0, time)),
+    hull: Math.min(100, Math.max(0, Math.round(hull))),
+    salvos: Math.min(10000, Math.max(0, Math.round(salvos))),
+    hits: Math.min(10000, Math.max(0, Math.round(hits))),
+  };
+}
+
+export function isChallengeHashShape(hash: string): boolean {
+  if (typeof hash !== 'string') return false;
+  const raw = hash.replace(/^#/, '');
+  if (!raw) return false;
+  const params = new URLSearchParams(raw);
+  const v = params.get('v');
+  if (v === null || !/^\d+$/.test(v)) return false;
+  return parseResultParam(params.get('r')) !== null;
 }
 
 export function buildChallengeUrl(
@@ -218,7 +235,7 @@ export function buildChallengeUrl(
   u.hash = withGhost;
   let url = u.href;
   let ghostIncluded = Boolean(ghostCode);
-  if (url.length > DUEL_CHALLENGE_MAX_URL && ghostCode) {
+  if (url.length > DUEL_CHALLENGE_PREFERRED_URL && ghostCode) {
     u.hash = baseHash;
     url = u.href;
     ghostIncluded = false;
@@ -252,13 +269,14 @@ export async function decodeDuelChallenge(
     } else {
       let decoded: Ghost | null = null;
       try {
-        decoded = await decodeGhost(g);
+        decoded = await decodeGhost(g, DUEL_GHOST_MAX_SAMPLES);
       } catch {
         decoded = null;
       }
       if (
         decoded !== null &&
         decoded.samples.length > 0 &&
+        decoded.samples.length <= DUEL_GHOST_MAX_SAMPLES &&
         Number.isFinite(decoded.duration) &&
         decoded.duration >= 0 &&
         ghostAt(decoded, 0) !== null

@@ -1,3 +1,5 @@
+import { AudioLifecycle, type AudioState } from './sim/audioPolicy.ts';
+
 // Procedural storm-ocean audio: no samples, everything from noise buffers + oscillators.
 export class GameAudio {
   private ctx: AudioContext | null = null;
@@ -15,22 +17,54 @@ export class GameAudio {
   private tempestOn = false;
   private tempestCuePlayed = false;
   private volume = 0.55;
+  private muted = false;
+  private readonly lifecycle: AudioLifecycle;
+  onStateChange: ((state: AudioState) => void) | null = null;
+
+  constructor() {
+    this.lifecycle = new AudioLifecycle({
+      create: () => this.createContext(),
+      onStateChange: (state) => this.onStateChange?.(state),
+    });
+  }
 
   get ready(): boolean {
     return this.ctx !== null;
+  }
+
+  get state(): AudioState {
+    return this.lifecycle.state;
+  }
+
+  get running(): boolean {
+    return this.lifecycle.running;
+  }
+
+  get pendingResume(): boolean {
+    return this.lifecycle.pendingResume;
+  }
+
+  get needsResumePrompt(): boolean {
+    return this.lifecycle.needsGesture && !this.muted;
   }
 
   getVolume(): number {
     return this.volume;
   }
 
-  setVolume(volume: number): void {
-    if (!Number.isFinite(volume)) return;
-    const v = Math.min(1, Math.max(0, volume));
-    this.volume = v;
+  getMuted(): boolean {
+    return this.muted;
+  }
+
+  effectiveVolume(): number {
+    return this.muted ? 0 : this.volume;
+  }
+
+  private applyGain(): void {
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master) return;
+    const v = this.effectiveVolume();
     if (typeof master.gain.setTargetAtTime === 'function') {
       master.gain.setTargetAtTime(v, ctx.currentTime, 0.02);
     } else {
@@ -38,20 +72,64 @@ export class GameAudio {
     }
   }
 
+  setVolume(volume: number): void {
+    if (!Number.isFinite(volume)) return;
+    this.volume = Math.min(1, Math.max(0, volume));
+    this.applyGain();
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = !!muted;
+    this.applyGain();
+  }
+
   start(): void {
-    if (this.ctx) {
-      if (this.ctx.state === 'suspended') void this.ctx.resume();
-      return;
-    }
+    this.lifecycle.start();
+  }
+
+  suspend(): void {
+    this.lifecycle.suspend();
+  }
+
+  setHidden(hidden: boolean): void {
+    this.lifecycle.setHidden(hidden);
+  }
+
+  sync(): void {
+    this.lifecycle.sync();
+  }
+
+  dispose(): void {
+    this.lifecycle.dispose();
+    this.ctx = null;
+    this.master = null;
+    this.oceanGain = null;
+    this.windGain = null;
+    this.windFilter = null;
+    this.rainGain = null;
+    this.engineGain = null;
+    this.engineOsc = null;
+    this.engineFilter = null;
+    this.noiseBuffer = null;
+  }
+
+  private createContext(): AudioContext | null {
     const Ctor =
       window.AudioContext ??
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctor) return;
-    const ctx = new Ctor();
+    if (!Ctor) return null;
+    let ctx: AudioContext;
+    try {
+      ctx = new Ctor();
+    } catch {
+      return null;
+    }
     this.ctx = ctx;
+    try {
+    ctx.onstatechange = () => this.lifecycle.sync();
 
     const master = ctx.createGain();
-    master.gain.value = this.volume;
+    master.gain.value = this.effectiveVolume();
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -14;
     comp.knee.value = 12;
@@ -145,7 +223,27 @@ export class GameAudio {
     this.engineFilter = engineFilter;
     this.engineGain = engineGain;
     this.playTempestCue();
+    return ctx;
+    } catch {
+      this.ctx = null;
+      this.master = null;
+      this.oceanGain = null;
+      this.windGain = null;
+      this.windFilter = null;
+      this.rainGain = null;
+      this.engineGain = null;
+      this.engineOsc = null;
+      this.engineFilter = null;
+      this.noiseBuffer = null;
+      try {
+        void ctx.close?.();
+      } catch {
+        // Ignore close failures while cleaning up a failed graph.
+      }
+      return null;
+    }
   }
+
 
   update(
     storm: number,
@@ -157,7 +255,7 @@ export class GameAudio {
     engine = true,
   ): void {
     const ctx = this.ctx;
-    if (!ctx || !this.oceanGain || !this.windGain || !this.rainGain || !this.engineGain) return;
+    if (!ctx || !this.lifecycle.running || !this.oceanGain || !this.windGain || !this.rainGain || !this.engineGain) return;
     this.playTempestCue();
     this.time += dt;
     const t = ctx.currentTime;
@@ -213,7 +311,7 @@ export class GameAudio {
     gainPeak: number,
     q = 1,
   ): void {
-    if (!this.ctx) return;
+    if (!this.ctx || !this.lifecycle.running) return;
     this.noiseAt(this.ctx.currentTime, duration, filterType, freq, gainPeak, q);
   }
 
@@ -228,7 +326,7 @@ export class GameAudio {
     const ctx = this.ctx;
     const buf = this.noiseBuffer;
     const master = this.master;
-    if (!ctx || !buf || !master) return;
+    if (!ctx || !buf || !master || !this.lifecycle.running) return;
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const filter = ctx.createBiquadFilter();
@@ -256,7 +354,7 @@ export class GameAudio {
   ): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const osc = ctx.createOscillator();
     osc.type = type;
     osc.frequency.setValueAtTime(freqStart, t);
@@ -295,7 +393,7 @@ export class GameAudio {
   cannon(power = 1, dist = 0, double = false): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const atten = 1 / (1 + dist * 0.02);
     const base = ctx.currentTime;
     if (double) {
@@ -354,7 +452,7 @@ export class GameAudio {
   explosion(power = 1, dist = 0): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const atten = 1 / (1 + dist * 0.02);
     const p = Math.min(Math.max(power, 0), 2);
     const g = p * atten;
@@ -385,7 +483,7 @@ export class GameAudio {
   /** Short sizzling spark cue when a cinder fuse lights. */
   fuseLit(): void {
     const ctx = this.ctx;
-    if (!ctx) return;
+    if (!ctx || !this.lifecycle.running) return;
     const t = ctx.currentTime;
     this.noiseAt(t, 0.32, 'highpass', 3000, 0.055, 0.8);
     this.toneAt(t, 'triangle', 320, 880, 0.28, 0.03);
@@ -405,7 +503,7 @@ export class GameAudio {
   chargeReady(): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const t = ctx.currentTime;
     for (const [freq, gainPeak] of [
       [1046.5, 0.055],
@@ -438,7 +536,7 @@ export class GameAudio {
     if (!this.tempestOn || this.tempestCuePlayed) return;
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     this.tempestCuePlayed = true;
     const t = ctx.currentTime;
     this.noiseAt(t, 1.8, 'lowpass', 180, 0.22, 0.7);
@@ -450,7 +548,7 @@ export class GameAudio {
   uiConfirm(): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const t = ctx.currentTime;
     for (const [freq, delay] of [
       [660, 0],
@@ -486,7 +584,7 @@ export class GameAudio {
     this.stressTimer = 2.0 + Math.random() * 2.5;
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const t = ctx.currentTime;
     const osc = ctx.createOscillator();
     osc.type = 'sawtooth';
@@ -512,7 +610,7 @@ export class GameAudio {
   sinking(duration = 2.2): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const t = ctx.currentTime;
     // Water rush sweeping down in pitch.
     const src = ctx.createBufferSource();
@@ -540,7 +638,7 @@ export class GameAudio {
   stinger(win: boolean): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const t = ctx.currentTime;
     if (win) {
       const notes = [220, 277.18, 329.63, 440];
@@ -588,7 +686,7 @@ export class GameAudio {
     const ctx = this.ctx;
     const master = this.master;
     const buf = this.noiseBuffer;
-    if (!ctx || !master || !buf) return;
+    if (!ctx || !master || !buf || !this.lifecycle.running) return;
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const filter = ctx.createBiquadFilter();
@@ -610,7 +708,7 @@ export class GameAudio {
   lightningWarn(duration = 2.8): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const dur = Number.isFinite(duration) ? Math.max(0.15, duration) : 2.8;
     const t = ctx.currentTime;
     const end = t + dur;
@@ -668,7 +766,7 @@ export class GameAudio {
   lightningStrike(dist = 0): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const atten = 1 / (1 + Math.max(0, dist) * 0.02);
     if (!(atten > 0.001)) return;
     const t = ctx.currentTime;
@@ -698,7 +796,7 @@ export class GameAudio {
   reefHit(power = 1, dist = 0): void {
     const ctx = this.ctx;
     const master = this.master;
-    if (!ctx || !master) return;
+    if (!ctx || !master || !this.lifecycle.running) return;
     const atten = 1 / (1 + Math.max(0, dist) * 0.02);
     const p = Math.min(Math.max(power, 0), 2);
     const g = p * atten;

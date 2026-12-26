@@ -45,7 +45,13 @@ type M1Scenario =
   | 'a11y'
   | 'desktop-a11y'
   | 'result-a11y'
-  | 'refit-a11y';
+  | 'refit-a11y'
+  | 'm3-audio'
+  | 'm3-share'
+  | 'm3-poster'
+  | 'm3-poster-fail'
+  | 'm3-challenge'
+  | 'm3-desktop';
 
 interface LaneSpec {
   name: string;
@@ -58,6 +64,212 @@ interface LaneSpec {
   scenario?: M1Scenario;
   preScript?: string;
 }
+
+const AUDIO_STUB_SCRIPT = `(() => {
+  const stub = window.__audioStub = {
+    created: 0,
+    resumeCalls: 0,
+    suspendCalls: 0,
+    closeCalls: 0,
+    autoResume: true,
+    autoSuspend: true,
+    resumeMode: 'resolve',
+    contexts: [],
+    setState(state) {
+      for (const c of stub.contexts) {
+        c.state = state;
+        if (typeof c.onstatechange === 'function') c.onstatechange();
+      }
+    },
+    resolvePending() {
+      for (const c of stub.contexts) {
+        if (c.__pendingResolve) {
+          c.state = 'running';
+          const resolve = c.__pendingResolve;
+          c.__pendingResolve = null;
+          if (typeof c.onstatechange === 'function') c.onstatechange();
+          resolve();
+        }
+      }
+    },
+  };
+  class Param {
+    constructor(v) { this.value = v === undefined ? 0 : v; }
+    setValueAtTime(v) { this.value = v; }
+    setTargetAtTime(v) { this.value = v; }
+    linearRampToValueAtTime(v) { this.value = v; }
+    exponentialRampToValueAtTime(v) { this.value = v; }
+    cancelScheduledValues() {}
+  }
+  class FakeNode {
+    connect() { return this; }
+    disconnect() {}
+  }
+  class FakeCtx {
+    constructor() {
+      this.state = 'suspended';
+      this.sampleRate = 48000;
+      this.currentTime = 0;
+      this.destination = new FakeNode();
+      this.onstatechange = null;
+      this.__pendingResolve = null;
+      stub.created++;
+      stub.contexts.push(this);
+    }
+    createGain() { const n = new FakeNode(); n.gain = new Param(1); return n; }
+    createDynamicsCompressor() {
+      const n = new FakeNode();
+      n.threshold = new Param(-24);
+      n.knee = new Param(30);
+      n.ratio = new Param(12);
+      n.attack = new Param(0.003);
+      n.release = new Param(0.25);
+      return n;
+    }
+    createBuffer(channels, length) {
+      const data = new Float32Array(length);
+      return { length, numberOfChannels: channels, sampleRate: 48000, getChannelData: () => data };
+    }
+    createBufferSource() {
+      const n = new FakeNode();
+      n.buffer = null;
+      n.loop = false;
+      n.start = () => {};
+      n.stop = () => {};
+      return n;
+    }
+    createBiquadFilter() {
+      const n = new FakeNode();
+      n.type = 'lowpass';
+      n.frequency = new Param(350);
+      n.Q = new Param(1);
+      n.gain = new Param(0);
+      return n;
+    }
+    createOscillator() {
+      const n = new FakeNode();
+      n.type = 'sine';
+      n.frequency = new Param(440);
+      n.detune = new Param(0);
+      n.start = () => {};
+      n.stop = () => {};
+      return n;
+    }
+    resume() {
+      stub.resumeCalls++;
+      if (stub.resumeMode === 'reject') return Promise.reject(new Error('blocked'));
+      if (stub.resumeMode === 'pending') {
+        return new Promise((resolve) => {
+          this.__pendingResolve = resolve;
+        });
+      }
+      if (stub.autoResume) {
+        this.state = 'running';
+        if (typeof this.onstatechange === 'function') this.onstatechange();
+      }
+      return Promise.resolve();
+    }
+    suspend() {
+      stub.suspendCalls++;
+      if (stub.autoSuspend) {
+        this.state = 'suspended';
+        if (typeof this.onstatechange === 'function') this.onstatechange();
+      }
+      return Promise.resolve();
+    }
+    close() {
+      stub.closeCalls++;
+      this.state = 'closed';
+      if (typeof this.onstatechange === 'function') this.onstatechange();
+      return Promise.resolve();
+    }
+  }
+  window.AudioContext = FakeCtx;
+  window.webkitAudioContext = FakeCtx;
+})()`;
+
+const SHARE_STUB_SCRIPT = `(() => {
+  const stub = window.__shareStub = {
+    shareCalls: [],
+    canShareCalls: [],
+    clipboardCalls: [],
+    clipboardActive: [],
+    pendingResolvers: [],
+    shareMode: 'resolve',
+    canShareFiles: false,
+    clipboardMode: 'resolve',
+  };
+  const isActive = () => (navigator.userActivation ? navigator.userActivation.isActive : null);
+  const eventTrusted = () => (typeof window.event !== 'undefined' && window.event ? window.event.isTrusted : null);
+  const share = (data) => {
+    stub.shareCalls.push({
+      title: data && data.title,
+      text: data && data.text,
+      url: data && data.url,
+      files: data && data.files ? data.files.length : 0,
+      fileInfo: data && data.files
+        ? Array.from(data.files).map((f) => ({ name: f.name, size: f.size, type: f.type }))
+        : [],
+      active: isActive(),
+      trustedEvent: eventTrusted(),
+    });
+    if (stub.shareMode === 'abort') {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      return Promise.reject(err);
+    }
+    if (stub.shareMode === 'reject') return Promise.reject(new Error('share failed'));
+    if (stub.shareMode === 'pending') {
+      return new Promise((resolve, reject) => {
+        stub.pendingResolvers.push({ resolve, reject });
+      });
+    }
+    return Promise.resolve();
+  };
+  const canShare = (data) => {
+    stub.canShareCalls.push({ files: data && data.files ? data.files.length : 0, active: isActive() });
+    return stub.canShareFiles === true;
+  };
+  const clipboard = {
+    writeText(text) {
+      stub.clipboardCalls.push(text);
+      stub.clipboardActive.push(isActive());
+      if (stub.clipboardMode === 'reject') return Promise.reject(new Error('clipboard denied'));
+      return Promise.resolve();
+    },
+  };
+  try { Object.defineProperty(navigator, 'share', { configurable: true, writable: true, value: share }); } catch {}
+  try { Object.defineProperty(navigator, 'canShare', { configurable: true, writable: true, value: canShare }); } catch {}
+  try { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: clipboard }); } catch {}
+  const urlStub = window.__urlStub = { created: [], revoked: [], blobs: [] };
+  const origCreate = URL.createObjectURL.bind(URL);
+  const origRevoke = URL.revokeObjectURL.bind(URL);
+  URL.createObjectURL = (blob) => {
+    const url = origCreate(blob);
+    urlStub.created.push(url);
+    urlStub.blobs.push({
+      url,
+      size: blob && blob.size ? blob.size : 0,
+      type: blob && blob.type ? blob.type : '',
+    });
+    return url;
+  };
+  URL.revokeObjectURL = (url) => {
+    urlStub.revoked.push(url);
+    return origRevoke(url);
+  };
+})()`;
+
+const POSTER_FAIL_SCRIPT = `(() => {
+  const stub = window.__posterStub = { mode: 'throw' };
+  HTMLCanvasElement.prototype.toBlob = function (cb) {
+    if (stub.mode === 'throw') throw new Error('toBlob exploded');
+    if (stub.mode === 'null') {
+      cb(null);
+      return;
+    }
+  };
+})()`;
 
 const LANES: LaneSpec[] = [
   {
@@ -297,6 +509,70 @@ const LANES: LaneSpec[] = [
     screenshot: 'm2-refit-a11y-844x390.png',
     desktopOverride: true,
     scenario: 'refit-a11y',
+  },
+  {
+    name: 'm3-audio',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm3-audio-844x390.png',
+    desktopOverride: true,
+    scenario: 'm3-audio',
+    preScript: AUDIO_STUB_SCRIPT,
+  },
+  {
+    name: 'm3-share',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm3-share-844x390.png',
+    desktopOverride: true,
+    scenario: 'm3-share',
+    preScript: SHARE_STUB_SCRIPT,
+  },
+  {
+    name: 'm3-poster',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm3-poster-844x390.png',
+    desktopOverride: true,
+    scenario: 'm3-poster',
+    preScript: SHARE_STUB_SCRIPT,
+  },
+  {
+    name: 'm3-poster-fail',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm3-poster-fail-844x390.png',
+    desktopOverride: true,
+    scenario: 'm3-poster-fail',
+    preScript: SHARE_STUB_SCRIPT + ';\n' + POSTER_FAIL_SCRIPT,
+  },
+  {
+    name: 'm3-challenge',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}#v=2&r=w72.3-100-5-3&g=v2z.g4.NcZZCkBQAIbRP7sgQ4ZwM2TIlGtDVmpRipTvPB1JciXnvnQ-nv3jk4CEJCIxSUhKMpKTgpTEkIrUpCEt6UhPBjKSicxkISvZyE4sOb68`,
+    expectPath: '/duel',
+    screenshot: 'm3-challenge-844x390.png',
+    desktopOverride: true,
+    scenario: 'm3-challenge',
+  },
+  {
+    name: 'm3-desktop',
+    kind: 'game',
+    profile: 'desktop',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm3-desktop-1280x720.png',
+    scenario: 'm3-desktop',
+    preScript: AUDIO_STUB_SCRIPT + ';\n' + SHARE_STUB_SCRIPT,
   },
 ];
 
@@ -1364,9 +1640,49 @@ interface LifecycleState {
   activeElement: string | null;
 }
 
+interface AudioStateInfo {
+  state: string;
+  running: boolean;
+  ready: boolean;
+  pendingResume: boolean;
+  needsResumePrompt: boolean;
+  muted: boolean;
+  effectiveVolume: number;
+}
+
+interface ShareStateInfo {
+  url: string;
+  ghostIncluded: boolean;
+  ready: boolean;
+  fallbackVisible: boolean;
+  posterModal: boolean;
+  posterReady: boolean;
+  posterBusy: boolean;
+}
+
+interface ChallengeStateInfo {
+  result: { outcome: string; time: number; hull: number; salvos: number; hits: number } | null;
+  hasGhost: boolean;
+  versionOk: boolean;
+  version: number | null;
+  assisted: boolean;
+  ghostDropped: string | null;
+}
+
+interface ComfortStateInfo {
+  soundMuted: boolean;
+  soundVolume: number;
+  motionPref: string;
+  shakePref: string;
+  reduceMotion: boolean;
+  shakeScale: number;
+}
+
 interface FullGameState {
   phase: string;
   paused: boolean;
+  outcome: string | null;
+  practiceMode: boolean;
   t: number;
   sessionTime: number;
   mode: string;
@@ -1380,6 +1696,11 @@ interface FullGameState {
   touch: DebugTouch;
   layout: LayoutState;
   lifecycle: LifecycleState;
+  comfort: ComfortStateInfo;
+  audio: AudioStateInfo;
+  share: ShareStateInfo;
+  challenge: ChallengeStateInfo;
+  ghost: { samples: number; duration: number; shareUrl: string; shareGhostIncluded: boolean };
   player: { speed: number; yaw: number; x: number; z: number };
   enemy: { x: number; z: number };
   restartLabel: string | null;
@@ -1398,6 +1719,8 @@ const FULL_STATE_EXPR = `(() => {
   return {
     phase: s.phase,
     paused: s.paused,
+    outcome: s.outcome,
+    practiceMode: s.practiceMode,
     t: s.t,
     sessionTime: s.sessionTime,
     mode: s.mode,
@@ -1411,6 +1734,11 @@ const FULL_STATE_EXPR = `(() => {
     touch: s.touch,
     layout: s.layout,
     lifecycle: s.lifecycle,
+    comfort: s.comfort,
+    audio: s.audio,
+    share: s.share,
+    challenge: s.challenge,
+    ghost: s.ghost,
     player: { speed: s.player.speed, yaw: s.player.yaw, x: s.player.x, z: s.player.z },
     enemy: { x: s.enemy.x, z: s.enemy.z },
     restartLabel: document.getElementById('touch-restart')?.textContent ?? null,
@@ -1603,6 +1931,27 @@ async function dispatchMouseMove(
     sessionId,
     5000,
   );
+}
+
+async function clickElement(cdp: CdpClient, sessionId: string, selector: string): Promise<boolean> {
+  const at = await tryEvaluate<{ x: number; y: number }>(
+    cdp,
+    sessionId,
+    `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!(el instanceof HTMLElement)) return null;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      const b = el.getBoundingClientRect();
+      if (b.width <= 0 || b.height <= 0) return null;
+      return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+    })()`,
+  );
+  if (!at) return false;
+  await dispatchMouseMove(cdp, sessionId, at);
+  await dispatchMouse(cdp, sessionId, 'mousePressed', at);
+  await delay(30);
+  await dispatchMouse(cdp, sessionId, 'mouseReleased', at);
+  return true;
 }
 
 function checkLayout(
@@ -1910,6 +2259,17 @@ const UI_METRICS_EXPR = `(() => {
       refitQuick: rect('#refit-quick'),
       refitPlated: rect('#refit-plated'),
       refitHelm: rect('#refit-helm'),
+      muteBtn: rect('#sound-mute-btn'),
+      audioResume: rect('#audio-resume-btn'),
+      shareUrl: rect('#share-url'),
+      shareStatus: rect('#share-status'),
+      posterModal: rect('#poster-modal'),
+      posterPanel: rect('#poster-modal .panel'),
+      posterImg: rect('#poster-img'),
+      posterClose: rect('#poster-close'),
+      posterDownload: rect('#poster-download'),
+      posterStatus: rect('#poster-status'),
+      challengeBanner: rect('#challenge-banner'),
     },
     fonts: {
       touchBtn: font('#touch-fire'),
@@ -1938,6 +2298,14 @@ const UI_METRICS_EXPR = `(() => {
       fireChargeLabel: font('.fire-charge-label'),
       fuseWarning: font('.fuse-warning'),
       markerDist: font('#enemy-marker .marker-dist'),
+      shareUrl: font('#share-url'),
+      shareStatus: font('#share-status'),
+      muteBtn: font('#sound-mute-btn'),
+      audioResume: font('#audio-resume-btn'),
+      posterDesc: font('#poster-desc'),
+      posterStatus: font('#poster-status'),
+      posterClose: font('#poster-close'),
+      posterDownload: font('#poster-download'),
     },
     styles: {
       controlsDisplay: controls ? getComputedStyle(controls).display : null,
@@ -1961,6 +2329,37 @@ const UI_METRICS_EXPR = `(() => {
         const cs = getComputedStyle(el);
         return { display: cs.display, hidden: el.hidden };
       })(),
+      shareStatusText: document.getElementById('share-status')?.textContent ?? '',
+      shareUrlHidden: !!document.getElementById('share-url')?.hidden,
+      shareUrlValue: (() => {
+        const el = document.getElementById('share-url');
+        return el instanceof HTMLInputElement ? el.value : '';
+      })(),
+      shareUrlReadonly: document.getElementById('share-url')?.hasAttribute('readonly') ?? false,
+      shareUrlSelection: (() => {
+        const el = document.getElementById('share-url');
+        if (!(el instanceof HTMLInputElement)) return null;
+        return {
+          start: el.selectionStart,
+          end: el.selectionEnd,
+          active: document.activeElement === el,
+          length: el.value.length,
+        };
+      })(),
+      shareBtnDisabled: !!document.getElementById('share-btn')?.disabled,
+      postcardBtnDisabled: !!document.getElementById('postcard-btn')?.disabled,
+      posterModalHidden: !!document.getElementById('poster-modal')?.hidden,
+      posterImgSrc: document.getElementById('poster-img')?.getAttribute('src') ?? '',
+      posterImgAlt: document.getElementById('poster-img')?.getAttribute('alt') ?? '',
+      posterDownloadHref: document.getElementById('poster-download')?.getAttribute('href') ?? '',
+      posterDownloadName: document.getElementById('poster-download')?.getAttribute('download') ?? '',
+      posterStatusText: document.getElementById('poster-status')?.textContent ?? '',
+      soundMutePressed: document.getElementById('sound-mute-btn')?.getAttribute('aria-pressed') ?? '',
+      soundMuteText: (document.getElementById('sound-mute-btn')?.textContent ?? '').trim(),
+      soundValText: (document.getElementById('sound-val')?.textContent ?? '').trim(),
+      audioResumeHidden: !!document.getElementById('audio-resume-btn')?.hidden,
+      challengeBannerText: (document.getElementById('challenge-banner')?.textContent ?? '').trim(),
+      challengeBannerHidden: !!document.getElementById('challenge-banner')?.hidden,
     },
   };
 })()`;
@@ -2016,6 +2415,94 @@ async function waitForState(
     await delay(60);
   }
   return state;
+}
+
+interface AudioStubInfo {
+  created: number;
+  resumeCalls: number;
+  suspendCalls: number;
+  closeCalls: number;
+}
+
+interface ShareCallInfo {
+  title?: string;
+  text?: string;
+  url?: string;
+  files: number;
+  fileInfo: { name: string; size: number; type: string }[];
+  active?: boolean | null;
+  trustedEvent?: boolean | null;
+}
+
+interface ShareStubInfo {
+  shareCalls: ShareCallInfo[];
+  canShareCalls: { files: number; active?: boolean | null }[];
+  clipboardCalls: string[];
+  clipboardActive: (boolean | null)[];
+}
+
+interface UrlStubInfo {
+  created: string[];
+  revoked: string[];
+  blobs: { url: string; size: number; type: string }[];
+}
+
+async function readAudioStub(cdp: CdpClient, sessionId: string): Promise<AudioStubInfo | null> {
+  return (
+    (await tryEvaluate<AudioStubInfo>(
+      cdp,
+      sessionId,
+      `(() => {
+        const s = window.__audioStub;
+        return s ? { created: s.created, resumeCalls: s.resumeCalls, suspendCalls: s.suspendCalls, closeCalls: s.closeCalls } : null;
+      })()`,
+    )) ?? null
+  );
+}
+
+async function readShareStub(cdp: CdpClient, sessionId: string): Promise<ShareStubInfo | null> {
+  return (
+    (await tryEvaluate<ShareStubInfo>(
+      cdp,
+      sessionId,
+      `(() => {
+        const s = window.__shareStub;
+        return s ? { shareCalls: s.shareCalls, canShareCalls: s.canShareCalls, clipboardCalls: s.clipboardCalls, clipboardActive: s.clipboardActive } : null;
+      })()`,
+    )) ?? null
+  );
+}
+
+async function readUrlStub(cdp: CdpClient, sessionId: string): Promise<UrlStubInfo | null> {
+  return (
+    (await tryEvaluate<UrlStubInfo>(
+      cdp,
+      sessionId,
+      `(() => {
+        const s = window.__urlStub;
+        return s ? { created: s.created, revoked: s.revoked, blobs: s.blobs } : null;
+      })()`,
+    )) ?? null
+  );
+}
+
+async function waitForText(
+  cdp: CdpClient,
+  sessionId: string,
+  id: string,
+  predicate: (text: string) => boolean,
+  timeoutMs = 2500,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let text = '';
+  while (Date.now() < deadline) {
+    text =
+      (await tryEvaluate<string>(cdp, sessionId, `document.getElementById(${JSON.stringify(id)})?.textContent ?? ''`)) ??
+      '';
+    if (predicate(text)) return text;
+    await delay(40);
+  }
+  return text;
 }
 
 async function setViewport(
@@ -4693,6 +5180,1423 @@ async function runScenario(
       'desktop: overlay remains hidden after input',
       !!finalState && finalState.touch.overlay === false,
       finalState ? String(finalState.touch.overlay) : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'm3-audio') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('m3-audio: reached racing phase', !!racing);
+    if (!racing) return {};
+    const initial = await readFullState(cdp, sessionId);
+    const initialStub = await readAudioStub(cdp, sessionId);
+    const initialUi = await readUi(cdp, sessionId);
+    check(
+      'm3-audio: lazy — no AudioContext before gesture',
+      !!initial &&
+        initial.audio.state === 'idle' &&
+        initial.audio.ready === false &&
+        initial.audio.running === false &&
+        !!initialStub &&
+        initialStub.created === 0 &&
+        initialUi?.styles.audioResumeHidden === true,
+      initial ? JSON.stringify({ audio: initial.audio, stub: initialStub }) : 'missing',
+    );
+    const layout = await readLayout(cdp, sessionId);
+    const center = layout
+      ? { x: layout.viewport.w / 2, y: layout.viewport.h * 0.45 }
+      : { x: 422, y: 175 };
+    await dispatchMouse(cdp, sessionId, 'mousePressed', center);
+    await delay(30);
+    await dispatchMouse(cdp, sessionId, 'mouseReleased', center);
+    const unlocked = await waitForState(cdp, sessionId, (s) => s.audio.state === 'running');
+    const unlockedStub = await readAudioStub(cdp, sessionId);
+    check(
+      'm3-audio: gesture creates one context and starts running',
+      !!unlocked &&
+        unlocked.audio.ready === true &&
+        unlocked.audio.running === true &&
+        unlocked.audio.pendingResume === false &&
+        unlocked.audio.needsResumePrompt === false &&
+        !!unlockedStub &&
+        unlockedStub.created === 1 &&
+        unlockedStub.resumeCalls === 1,
+      unlocked ? JSON.stringify({ audio: unlocked.audio, stub: unlockedStub }) : 'missing',
+    );
+    await dispatchMouse(cdp, sessionId, 'mousePressed', center);
+    await delay(20);
+    await dispatchMouse(cdp, sessionId, 'mouseReleased', center);
+    await delay(120);
+    const repeatedStub = await readAudioStub(cdp, sessionId);
+    const repeatedState = await readFullState(cdp, sessionId);
+    check(
+      'm3-audio: repeated gesture does not create a second context',
+      !!repeatedStub &&
+        repeatedStub.created === 1 &&
+        repeatedStub.resumeCalls === 1 &&
+        !!repeatedState &&
+        repeatedState.audio.state === 'running',
+      JSON.stringify({ stub: repeatedStub, audio: repeatedState?.audio }),
+    );
+    const pausePoint = await elementPoint(cdp, sessionId, '#touch-pause');
+    check('m3-audio: pause control point resolved', !!pausePoint);
+    if (!pausePoint) return {};
+    await touchTap(cdp, sessionId, pausePoint);
+    const paused = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused === true && s.audio.state === 'suspended',
+    );
+    const pausedUi = await readUi(cdp, sessionId);
+    const pausedStub = await readAudioStub(cdp, sessionId);
+    check(
+      'm3-audio: pause suspends audio and shows resume prompt',
+      !!paused &&
+        paused.lifecycle.modal === 'duel-pause' &&
+        paused.audio.running === false &&
+        paused.audio.needsResumePrompt === true &&
+        paused.audio.pendingResume === false &&
+        !!pausedStub &&
+        pausedStub.suspendCalls >= 1 &&
+        pausedUi?.styles.audioResumeHidden === false &&
+        !!pausedUi.rects.audioResume &&
+        pausedUi.rects.audioResume.visible &&
+        pausedUi.rects.audioResume.h >= 44 &&
+        !!pausedUi.rects.muteBtn &&
+        pausedUi.rects.muteBtn.visible &&
+        pausedUi.rects.muteBtn.h >= 44,
+      paused
+        ? JSON.stringify({
+            audio: paused.audio,
+            stub: pausedStub,
+            resume: pausedUi?.rects.audioResume,
+            mute: pausedUi?.rects.muteBtn,
+          })
+        : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('audio-resume-btn')?.click()");
+    const resumedAudio = await waitForState(cdp, sessionId, (s) => s.audio.state === 'running');
+    const resumedStub = await readAudioStub(cdp, sessionId);
+    const resumedUi = await readUi(cdp, sessionId);
+    check(
+      'm3-audio: gesture on prompt resumes audio and keeps pause',
+      !!resumedAudio &&
+        resumedAudio.paused === true &&
+        resumedAudio.audio.running === true &&
+        resumedAudio.audio.needsResumePrompt === false &&
+        !!resumedStub &&
+        resumedStub.resumeCalls === 2 &&
+        resumedUi?.styles.audioResumeHidden === true,
+      resumedAudio
+        ? JSON.stringify({ audio: resumedAudio.audio, stub: resumedStub, hidden: resumedUi?.styles.audioResumeHidden })
+        : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const unpaused = await waitForState(cdp, sessionId, (s) => s.paused === false);
+    check('m3-audio: resume button resumes play with audio running', !!unpaused && unpaused.audio.state === 'running');
+    await touchTap(cdp, sessionId, pausePoint);
+    const paused2 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused === true && s.audio.state === 'suspended',
+    );
+    await evaluate(
+      cdp,
+      sessionId,
+      "window.__audioStub.resumeMode = 'pending'; document.getElementById('audio-resume-btn')?.click()",
+    );
+    const pendingState = await waitForState(cdp, sessionId, (s) => s.audio.pendingResume === true, 1000);
+    const pendingUi = await readUi(cdp, sessionId);
+    check(
+      'm3-audio: pending resume exposes retry prompt without hanging UI',
+      !!paused2 &&
+        !!pendingState &&
+        pendingState.audio.running === false &&
+        pendingState.audio.needsResumePrompt === true &&
+        pendingState.audio.pendingResume === true &&
+        pendingUi?.styles.audioResumeHidden === false,
+      pendingState
+        ? JSON.stringify({ audio: pendingState.audio, hidden: pendingUi?.styles.audioResumeHidden })
+        : 'missing',
+    );
+    await delay(620);
+    const timedOut = await readFullState(cdp, sessionId);
+    const stubBeforeRetry = await readAudioStub(cdp, sessionId);
+    check(
+      'm3-audio: resume timeout clears pending and allows retry',
+      !!timedOut &&
+        timedOut.audio.pendingResume === false &&
+        timedOut.audio.state === 'suspended' &&
+        timedOut.audio.needsResumePrompt === true &&
+        !!stubBeforeRetry,
+      timedOut ? JSON.stringify({ audio: timedOut.audio, stub: stubBeforeRetry }) : 'missing',
+    );
+    await evaluate(
+      cdp,
+      sessionId,
+      "window.__audioStub.resumeMode = 'resolve'; document.getElementById('audio-resume-btn')?.click()",
+    );
+    const retried = await waitForState(cdp, sessionId, (s) => s.audio.state === 'running');
+    const stubAfterRetry = await readAudioStub(cdp, sessionId);
+    check(
+      'm3-audio: gesture retry succeeds after timeout',
+      !!retried &&
+        retried.audio.running === true &&
+        retried.audio.pendingResume === false &&
+        !!stubAfterRetry &&
+        stubAfterRetry.resumeCalls > (stubBeforeRetry?.resumeCalls ?? 0),
+      retried ? JSON.stringify({ audio: retried.audio, stub: stubAfterRetry }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const unpaused2 = await waitForState(cdp, sessionId, (s) => s.paused === false);
+    check('m3-audio: game resumes after retry pause', !!unpaused2 && unpaused2.audio.state === 'running');
+    await evaluate(cdp, sessionId, "window.__audioStub.setState('interrupted')");
+    const interrupted = await waitForState(cdp, sessionId, (s) => s.audio.state === 'interrupted');
+    const interruptedUi = await readUi(cdp, sessionId);
+    check(
+      'm3-audio: interrupted state surfaces prompt',
+      !!interrupted &&
+        interrupted.audio.running === false &&
+        interrupted.audio.needsResumePrompt === true &&
+        interruptedUi?.styles.audioResumeHidden === false,
+      interrupted
+        ? JSON.stringify({ audio: interrupted.audio, hidden: interruptedUi?.styles.audioResumeHidden })
+        : 'missing',
+    );
+    await dispatchMouse(cdp, sessionId, 'mousePressed', center);
+    await delay(20);
+    await dispatchMouse(cdp, sessionId, 'mouseReleased', center);
+    const recovered = await waitForState(cdp, sessionId, (s) => s.audio.state === 'running');
+    const recoveredUi = await readUi(cdp, sessionId);
+    check(
+      'm3-audio: gesture recovers from interrupted',
+      !!recovered &&
+        recovered.audio.running === true &&
+        recovered.audio.needsResumePrompt === false &&
+        recoveredUi?.styles.audioResumeHidden === true,
+      recovered
+        ? JSON.stringify({ audio: recovered.audio, hidden: recoveredUi?.styles.audioResumeHidden })
+        : 'missing',
+    );
+    const beforeHiddenStub = await readAudioStub(cdp, sessionId);
+    await setSyntheticHidden(cdp, sessionId, true);
+    const hiddenState = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.paused === true &&
+        s.lifecycle.pauseReason === 'hidden' &&
+        s.audio.state === 'suspended',
+    );
+    const hiddenStub = await readAudioStub(cdp, sessionId);
+    check(
+      'm3-audio: visibility hidden suspends audio and pauses game',
+      !!hiddenState &&
+        hiddenState.audio.running === false &&
+        hiddenState.audio.needsResumePrompt === true &&
+        !!hiddenStub &&
+        hiddenStub.suspendCalls > (beforeHiddenStub?.suspendCalls ?? 0),
+      hiddenState
+        ? JSON.stringify({ audio: hiddenState.audio, stub: hiddenStub, lifecycle: hiddenState.lifecycle })
+        : 'missing',
+    );
+    await setSyntheticHidden(cdp, sessionId, false);
+    await delay(180);
+    const visibleState = await readFullState(cdp, sessionId);
+    const visibleStub = await readAudioStub(cdp, sessionId);
+    check(
+      'm3-audio: visible does not auto-resume audio or game',
+      !!visibleState &&
+        visibleState.paused === true &&
+        visibleState.audio.state === 'suspended' &&
+        visibleState.audio.running === false &&
+        visibleState.audio.pendingResume === false &&
+        visibleState.audio.needsResumePrompt === true &&
+        !!visibleStub &&
+        visibleStub.resumeCalls === (hiddenStub?.resumeCalls ?? -1),
+      visibleState
+        ? JSON.stringify({ audio: visibleState.audio, paused: visibleState.paused, stub: visibleStub })
+        : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('audio-resume-btn')?.click()");
+    const visibleResumed = await waitForState(cdp, sessionId, (s) => s.audio.state === 'running');
+    check(
+      'm3-audio: gesture after visibility return resumes audio',
+      !!visibleResumed && visibleResumed.paused === true && visibleResumed.audio.running === true,
+      visibleResumed ? JSON.stringify(visibleResumed.audio) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    await waitForState(cdp, sessionId, (s) => s.paused === false);
+    const beforeHideStub = await readAudioStub(cdp, sessionId);
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('pagehide'))");
+    const pageHidden = await waitForState(cdp, sessionId, (s) => s.audio.state === 'suspended');
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('pageshow'))");
+    await delay(150);
+    const pageShown = await readFullState(cdp, sessionId);
+    const pageStub = await readAudioStub(cdp, sessionId);
+    check(
+      'm3-audio: pagehide suspends and pageshow does not auto-resume',
+      !!pageHidden &&
+        !!pageShown &&
+        pageShown.audio.state === 'suspended' &&
+        pageShown.audio.running === false &&
+        pageShown.audio.needsResumePrompt === true &&
+        !!pageStub &&
+        pageStub.resumeCalls === (beforeHideStub?.resumeCalls ?? -1),
+      pageShown ? JSON.stringify({ audio: pageShown.audio, stub: pageStub }) : 'missing',
+    );
+    await dispatchMouse(cdp, sessionId, 'mousePressed', center);
+    await delay(20);
+    await dispatchMouse(cdp, sessionId, 'mouseReleased', center);
+    const pageRecovered = await waitForState(cdp, sessionId, (s) => s.audio.state === 'running');
+    check('m3-audio: gesture after pageshow resumes audio', !!pageRecovered && pageRecovered.audio.running === true);
+    await touchTap(cdp, sessionId, pausePoint);
+    await waitForState(cdp, sessionId, (s) => s.paused === true);
+    await evaluate(cdp, sessionId, "document.getElementById('sound-mute-btn')?.click()");
+    const muted = await waitForState(cdp, sessionId, (s) => s.comfort.soundMuted === true);
+    const mutedUi = await readUi(cdp, sessionId);
+    const mutedStored = await tryEvaluate<string>(cdp, sessionId, "localStorage.getItem('galetide.duel.mute.v1')");
+    check(
+      'm3-audio: mute toggle persists, zeroes gain and updates UI',
+      !!muted &&
+        muted.audio.muted === true &&
+        muted.audio.effectiveVolume === 0 &&
+        muted.comfort.soundMuted === true &&
+        mutedStored === '1' &&
+        mutedUi?.styles.soundMutePressed === 'true' &&
+        mutedUi.styles.soundMuteText === 'UNMUTE' &&
+        mutedUi.styles.soundValText === 'MUTED' &&
+        mutedUi.styles.audioResumeHidden === true,
+      muted ? JSON.stringify({ audio: muted.audio, stored: mutedStored, styles: mutedUi?.styles }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, 'window.__m3ReloadMarker = 1');
+    await cdp.send('Page.reload', {}, sessionId, 10000);
+    const reloadDeadline = Date.now() + 12000;
+    let reloadedState: FullGameState | null = null;
+    while (Date.now() < reloadDeadline) {
+      const markerPresent = await tryEvaluate<boolean>(cdp, sessionId, 'window.__m3ReloadMarker === 1');
+      if (markerPresent === false) {
+        const candidate = await readFullState(cdp, sessionId);
+        if (candidate && candidate.phase === 'racing' && candidate.comfort.soundMuted === true) {
+          reloadedState = candidate;
+          break;
+        }
+      }
+      await delay(120);
+    }
+    const reloadedStub = await readAudioStub(cdp, sessionId);
+    const reloadedUi = await readUi(cdp, sessionId);
+    check(
+      'm3-audio: mute persists across reload and audio stays lazy',
+      !!reloadedState &&
+        reloadedState.comfort.soundMuted === true &&
+        reloadedState.audio.muted === true &&
+        reloadedState.audio.effectiveVolume === 0 &&
+        reloadedState.audio.state === 'idle' &&
+        reloadedState.audio.ready === false &&
+        !!reloadedStub &&
+        reloadedStub.created === 0 &&
+        reloadedUi?.styles.soundMutePressed === 'true' &&
+        reloadedUi.styles.soundMuteText === 'UNMUTE' &&
+        reloadedUi.styles.soundValText === 'MUTED' &&
+        reloadedUi.styles.audioResumeHidden === true,
+      reloadedState
+        ? JSON.stringify({
+            audio: reloadedState.audio,
+            comfort: reloadedState.comfort,
+            stub: reloadedStub,
+            styles: reloadedUi?.styles,
+          })
+        : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('sound-mute-btn')?.click()");
+    const unmuted = await waitForState(cdp, sessionId, (s) => s.comfort.soundMuted === false);
+    const unmutedUi = await readUi(cdp, sessionId);
+    const unmutedStored = await tryEvaluate<string>(cdp, sessionId, "localStorage.getItem('galetide.duel.mute.v1')");
+    check(
+      'm3-audio: unmute restores volume, UI and localStorage',
+      !!unmuted &&
+        unmuted.audio.muted === false &&
+        unmuted.audio.effectiveVolume > 0 &&
+        unmuted.comfort.soundMuted === false &&
+        unmutedStored === '0' &&
+        unmutedUi?.styles.soundMutePressed === 'false' &&
+        unmutedUi.styles.soundMuteText === 'MUTE' &&
+        unmutedUi.styles.soundValText === '55',
+      unmuted ? JSON.stringify({ audio: unmuted.audio, stored: unmutedStored, styles: unmutedUi?.styles }) : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'm3-share') {
+    const racing = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'racing' && s.ghost.samples >= 3,
+      6000,
+    );
+    check(
+      'm3-share: racing with ghost samples',
+      !!racing,
+      racing ? `samples=${racing.ghost.samples}` : 'missing',
+    );
+    if (!racing) return {};
+    const opened = await evaluate<{ disabled: boolean; status: string; ready: boolean; url: string }>(
+      cdp,
+      sessionId,
+      `(() => {
+        window.__galetideDebug.openResult('win');
+        const s = window.__galetideDebug.snapshot();
+        return {
+          disabled: document.getElementById('share-btn').disabled,
+          status: document.getElementById('share-status').textContent,
+          ready: s.share.ready,
+          url: s.share.url,
+        };
+      })()`,
+    );
+    check(
+      'm3-share: link precomputes before button enables',
+      !!opened && opened.disabled === true && opened.ready === false && opened.status === 'Preparing link…',
+      JSON.stringify(opened),
+    );
+    const ready = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'over' && s.share.ready && s.share.url.length > 0,
+      5000,
+    );
+    check(
+      'm3-share: prepared URL has seed, result and ghost under preferred cap',
+      !!ready &&
+        ready.share.ghostIncluded === true &&
+        ready.share.url.length <= 2000 &&
+        ready.share.url.includes(`seed=${SEED}`) &&
+        ready.share.url.includes('#v=2&r=w') &&
+        ready.share.url.includes('&g=v2'),
+      ready
+        ? JSON.stringify({ len: ready.share.url.length, ghost: ready.share.ghostIncluded, url: ready.share.url })
+        : 'missing',
+    );
+    if (!ready) return {};
+    const shareUrl = ready.share.url;
+    const resultUi = await readUi(cdp, sessionId);
+    check(
+      'm3-share: result share button enabled and touch-sized',
+      resultUi?.styles.shareBtnDisabled === false &&
+        !!resultUi.rects.shareBtn &&
+        resultUi.rects.shareBtn.visible &&
+        resultUi.rects.shareBtn.w >= 44 &&
+        resultUi.rects.shareBtn.h >= 44 &&
+        resultUi.rects.postcardBtn?.visible === true,
+      JSON.stringify({ disabled: resultUi?.styles.shareBtnDisabled, shareBtn: resultUi?.rects.shareBtn }),
+    );
+    const shareClick1 = await clickElement(cdp, sessionId, '#share-btn');
+    const sharedText = await waitForText(cdp, sessionId, 'share-status', (t) => t === 'Shared.');
+    const shareStub1 = await readShareStub(cdp, sessionId);
+    check(
+      'm3-share: Web Share called in trusted gesture with prepared URL',
+      shareClick1 === true &&
+        sharedText === 'Shared.' &&
+        !!shareStub1 &&
+        shareStub1.shareCalls.length === 1 &&
+        shareStub1.shareCalls[0]?.url === shareUrl &&
+        shareStub1.shareCalls[0]?.files === 0 &&
+        shareStub1.shareCalls[0]?.active === true &&
+        shareStub1.shareCalls[0]?.trustedEvent === true &&
+        shareStub1.clipboardCalls.length === 0,
+      JSON.stringify({ click: shareClick1, text: sharedText, stub: shareStub1 }),
+    );
+    await evaluate(cdp, sessionId, "window.__shareStub.shareMode = 'pending'");
+    await clickElement(cdp, sessionId, '#share-btn');
+    await clickElement(cdp, sessionId, '#share-btn');
+    const pendingStub = await readShareStub(cdp, sessionId);
+    const pendingUi = await readUi(cdp, sessionId);
+    await evaluate(
+      cdp,
+      sessionId,
+      "(() => { const p = window.__shareStub.pendingResolvers.shift(); if (p) p.resolve(); })()",
+    );
+    await delay(80);
+    const settledStub = await readShareStub(cdp, sessionId);
+    check(
+      'm3-share: double-tap is ignored while Web Share is pending',
+      !!pendingStub &&
+        pendingStub.shareCalls.length === 2 &&
+        pendingUi?.styles.shareStatusText === 'Shared.' &&
+        !!settledStub &&
+        settledStub.shareCalls.length === 2,
+      JSON.stringify({ pending: pendingStub, settled: settledStub, status: pendingUi?.styles.shareStatusText }),
+    );
+    await evaluate(cdp, sessionId, "window.__shareStub.shareMode = 'abort'");
+    await clickElement(cdp, sessionId, '#share-btn');
+    const abortText = await waitForText(cdp, sessionId, 'share-status', (t) => t === 'Share cancelled.');
+    const abortStub = await readShareStub(cdp, sessionId);
+    const abortState = await readFullState(cdp, sessionId);
+    check(
+      'm3-share: AbortError cancels without clipboard fallback',
+      abortText === 'Share cancelled.' &&
+        !!abortStub &&
+        abortStub.shareCalls.length === 3 &&
+        abortStub.shareCalls[2]?.active === true &&
+        abortStub.clipboardCalls.length === 0 &&
+        abortState?.share.fallbackVisible === false,
+      JSON.stringify({ text: abortText, stub: abortStub }),
+    );
+    await evaluate(
+      cdp,
+      sessionId,
+      "window.__shareStub.shareMode = 'reject'; window.__shareStub.clipboardMode = 'resolve'",
+    );
+    await clickElement(cdp, sessionId, '#share-btn');
+    const copiedText = await waitForText(cdp, sessionId, 'share-status', (t) => t.startsWith('Link copied ('));
+    const copiedStub = await readShareStub(cdp, sessionId);
+    const copiedUi = await readUi(cdp, sessionId);
+    check(
+      'm3-share: Web Share rejection falls back to clipboard',
+      copiedText.includes(`Link copied (${shareUrl.length} chars, with ghost)`) &&
+        !copiedText.includes(shareUrl) &&
+        !!copiedStub &&
+        copiedStub.shareCalls.length === 4 &&
+        copiedStub.clipboardCalls.length === 1 &&
+        copiedStub.clipboardCalls[0] === shareUrl &&
+        copiedStub.clipboardActive[0] === true &&
+        copiedUi?.styles.shareUrlHidden === true &&
+        copiedUi.styles.shareUrlValue === '',
+      JSON.stringify({ text: copiedText, stub: copiedStub, hidden: copiedUi?.styles.shareUrlHidden }),
+    );
+    await evaluate(
+      cdp,
+      sessionId,
+      `(() => {
+        Object.defineProperty(navigator, 'share', { configurable: true, writable: true, value: undefined });
+        window.__shareStub.clipboardMode = 'reject';
+        document.execCommand = () => false;
+      })()`,
+    );
+    await clickElement(cdp, sessionId, '#share-btn');
+    const fallbackText = await waitForText(
+      cdp,
+      sessionId,
+      'share-status',
+      (t) => t === 'Copy failed — select the link below.',
+    );
+    const fallbackState = await waitForState(cdp, sessionId, (s) => s.share.fallbackVisible === true, 2500);
+    const fallbackUi = await readUi(cdp, sessionId);
+    const fallbackStub = await readShareStub(cdp, sessionId);
+    const sel = fallbackUi?.styles.shareUrlSelection as
+      | { start: number; end: number; active: boolean; length: number }
+      | null
+      | undefined;
+    check(
+      'm3-share: failed copy exposes focused, selected, readonly URL',
+      fallbackText === 'Copy failed — select the link below.' &&
+        !fallbackText.includes(shareUrl) &&
+        fallbackText.length < 80 &&
+        !!fallbackState &&
+        fallbackState.share.fallbackVisible === true &&
+        fallbackUi?.styles.shareUrlHidden === false &&
+        fallbackUi.styles.shareUrlValue === shareUrl &&
+        fallbackUi.styles.shareUrlReadonly === true &&
+        !!sel &&
+        sel.active === true &&
+        sel.start === 0 &&
+        sel.end === shareUrl.length &&
+        sel.length === shareUrl.length &&
+        !!fallbackUi.rects.shareUrl &&
+        fallbackUi.rects.shareUrl.visible &&
+        fallbackUi.rects.shareUrl.w >= 44 &&
+        fallbackUi.rects.shareUrl.h >= 44 &&
+        rectInsideViewport(fallbackUi.rects.shareUrl, fallbackUi.viewport),
+      JSON.stringify({
+        text: fallbackText,
+        valueMatches: fallbackUi?.styles.shareUrlValue === shareUrl,
+        sel,
+        rect: fallbackUi?.rects.shareUrl,
+        vp: fallbackUi?.viewport,
+      }),
+    );
+    check(
+      'm3-share: selectable fallback keeps status URL-free and clipboard attempted once',
+      !!fallbackStub &&
+        fallbackStub.clipboardCalls.length === 2 &&
+        fallbackStub.clipboardCalls[1] === shareUrl &&
+        fallbackStub.shareCalls.length === 4,
+      JSON.stringify(fallbackStub),
+    );
+    return {};
+  }
+
+  if (scenario === 'm3-poster') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('m3-poster: reached racing phase', !!racing);
+    if (!racing) return {};
+    const opened = await evaluate<boolean>(
+      cdp,
+      sessionId,
+      "window.__galetideDebug?.openResult?.('win') === true",
+    );
+    check('m3-poster: debug seam opens result', opened === true, String(opened));
+    if (opened !== true) return {};
+    const prepared = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'over' && s.share.posterReady === true && s.share.posterBusy === false && s.share.ready === true,
+      6000,
+    );
+    check('m3-poster: poster blob precomputed before click', !!prepared, prepared ? JSON.stringify(prepared.share) : 'missing');
+    if (!prepared) return {};
+    const preparedUi = await readUi(cdp, sessionId);
+    check(
+      'm3-poster: postcard button enabled after precompute',
+      preparedUi?.styles.postcardBtnDisabled === false &&
+        !!preparedUi.rects.postcardBtn &&
+        preparedUi.rects.postcardBtn.visible &&
+        preparedUi.rects.postcardBtn.w >= 44 &&
+        preparedUi.rects.postcardBtn.h >= 44,
+      JSON.stringify({ disabled: preparedUi?.styles.postcardBtnDisabled, rect: preparedUi?.rects.postcardBtn }),
+    );
+    const fileName = `galetide-last-broadside-${SEED}.png`;
+    const waitPosterImage = async (): Promise<boolean> => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        const info = await tryEvaluate<{ complete: boolean; w: number; h: number }>(
+          cdp,
+          sessionId,
+          `(() => {
+            const img = document.getElementById('poster-img');
+            return img ? { complete: img.complete, w: img.naturalWidth, h: img.naturalHeight } : null;
+          })()`,
+        );
+        if (info?.complete && info.w === 1200 && info.h === 630) return true;
+        await delay(50);
+      }
+      return false;
+    };
+    await evaluate(
+      cdp,
+      sessionId,
+      `(() => {
+        window.__shareStub.canShareFiles = true;
+        window.__shareStub.shareMode = 'resolve';
+      })()`,
+    );
+    const postcardClick1 = await clickElement(cdp, sessionId, '#postcard-btn');
+    const sharedText = await waitForText(cdp, sessionId, 'share-status', (t) => t === 'Poster shared.');
+    const shareStub = await readShareStub(cdp, sessionId);
+    const afterShareUi = await readUi(cdp, sessionId);
+    const shareCall = shareStub?.shareCalls[0];
+    check(
+      'm3-poster: Web Share files uses cached PNG in trusted gesture',
+      postcardClick1 === true &&
+        sharedText === 'Poster shared.' &&
+        !!shareStub &&
+        shareStub.canShareCalls.length === 1 &&
+        shareStub.canShareCalls[0]?.files === 1 &&
+        shareStub.canShareCalls[0]?.active === true &&
+        shareStub.shareCalls.length === 1 &&
+        shareCall?.files === 1 &&
+        shareCall.fileInfo[0]?.name === fileName &&
+        shareCall.fileInfo[0]?.type === 'image/png' &&
+        (shareCall.fileInfo[0]?.size ?? 0) > 0 &&
+        shareCall.url === undefined &&
+        shareCall.active === true &&
+        shareCall.trustedEvent === true &&
+        afterShareUi?.styles.posterModalHidden === true,
+      JSON.stringify({ click: postcardClick1, text: sharedText, stub: shareStub, modalHidden: afterShareUi?.styles.posterModalHidden }),
+    );
+    const urlStub0 = await readUrlStub(cdp, sessionId);
+    check(
+      'm3-poster: Web Share files path creates no object URL',
+      !!urlStub0 && urlStub0.created.length === 0,
+      JSON.stringify(urlStub0),
+    );
+    await evaluate(cdp, sessionId, "window.__shareStub.shareMode = 'pending'");
+    await clickElement(cdp, sessionId, '#postcard-btn');
+    await clickElement(cdp, sessionId, '#postcard-btn');
+    const posterPendingStub = await readShareStub(cdp, sessionId);
+    await evaluate(
+      cdp,
+      sessionId,
+      "(() => { const p = window.__shareStub.pendingResolvers.shift(); if (p) p.resolve(); })()",
+    );
+    await delay(80);
+    const posterSettledStub = await readShareStub(cdp, sessionId);
+    check(
+      'm3-poster: double-tap is ignored while poster Web Share is pending',
+      !!posterPendingStub &&
+        posterPendingStub.shareCalls.length === 2 &&
+        !!posterSettledStub &&
+        posterSettledStub.shareCalls.length === 2 &&
+        posterSettledStub.canShareCalls.length === 2,
+      JSON.stringify({ pending: posterPendingStub, settled: posterSettledStub }),
+    );
+    await evaluate(cdp, sessionId, "window.__shareStub.shareMode = 'resolve'; window.__shareStub.canShareFiles = false");
+    await clickElement(cdp, sessionId, '#postcard-btn');
+    const modalState = await waitForState(cdp, sessionId, (s) => s.share.posterModal === true, 3000);
+    const imgReady1 = await waitPosterImage();
+    check('m3-poster: poster image decodes at 1200x630', imgReady1);
+    const modalText = await waitForText(
+      cdp,
+      sessionId,
+      'poster-status',
+      (t) => t === 'Poster ready — long-press the image to save.',
+    );
+    const urlStub1 = await readUrlStub(cdp, sessionId);
+    const modalUi = await readUi(cdp, sessionId);
+    const modalCreated = urlStub1?.created[0] ?? '';
+    const modalBlob = urlStub1?.blobs[0];
+    check(
+      'm3-poster: fallback opens modal with blob img and download link',
+      !!modalState &&
+        modalState.share.posterModal === true &&
+        modalState.lifecycle.modal === 'poster-modal' &&
+        modalState.lifecycle.activeElement === 'poster-close' &&
+        modalState.lifecycle.inertCount > 0 &&
+        modalText === 'Poster ready — long-press the image to save.' &&
+        !!urlStub1 &&
+        urlStub1.created.length === 1 &&
+        urlStub1.revoked.length === 0 &&
+        modalBlob?.type === 'image/png' &&
+        (modalBlob?.size ?? 0) > 0 &&
+        modalUi?.styles.posterModalHidden === false &&
+        modalUi.styles.posterImgSrc === modalCreated &&
+        modalUi.styles.posterImgSrc.startsWith('blob:') &&
+        String(modalUi.styles.posterImgAlt).includes(fileName) &&
+        modalUi.styles.posterDownloadHref === modalCreated &&
+        modalUi.styles.posterDownloadName === fileName &&
+        modalUi.styles.posterStatusText === 'Poster ready — long-press the image to save.' &&
+        modalUi.styles.shareStatusText === '',
+      JSON.stringify({ state: modalState?.lifecycle, share: modalState?.share, urls: urlStub1, styles: modalUi?.styles }),
+    );
+    const modalFocus = await tryEvaluate<{
+      active: string | null;
+      modalInert: boolean;
+      resultInert: boolean;
+      sceneInert: boolean;
+      srInert: boolean;
+      contains: boolean;
+      ids: string[];
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const modal = document.getElementById('poster-modal');
+        const sel = 'button:not([disabled]):not([hidden]), a[href], input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])';
+        return {
+          active: document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null,
+          modalInert: modal ? modal.inert : null,
+          resultInert: document.getElementById('duel-result')?.inert === true,
+          sceneInert: document.getElementById('scene')?.inert === true,
+          srInert: !!document.getElementById('sr-status')?.closest('[inert]'),
+          contains: modal ? modal.contains(document.activeElement) : false,
+          ids: modal ? [...modal.querySelectorAll(sel)].filter((n) => !n.closest('[hidden]') && n.getClientRects().length > 0).map((n) => n.id || n.tagName) : [],
+        };
+      })()`,
+    );
+    check(
+      'm3-poster: poster modal traps focus and inerts backdrop',
+      !!modalFocus &&
+        modalFocus.active === 'poster-close' &&
+        modalFocus.modalInert === false &&
+        modalFocus.resultInert === true &&
+        modalFocus.sceneInert === true &&
+        modalFocus.srInert === false &&
+        modalFocus.contains === true &&
+        modalFocus.ids.join(',') === 'poster-close,poster-download',
+      JSON.stringify(modalFocus),
+    );
+    await pressTab(cdp, sessionId, true);
+    const shiftActive = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    check('m3-poster: Shift+Tab wraps from close to download', shiftActive === 'poster-download', String(shiftActive));
+    await pressTab(cdp, sessionId, false);
+    const tabActive = await tryEvaluate<string | null>(
+      cdp,
+      sessionId,
+      "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null",
+    );
+    check('m3-poster: Tab wraps from download back to close', tabActive === 'poster-close', String(tabActive));
+    check(
+      'm3-poster: modal image, actions and text fit viewport/touch targets',
+      !!modalUi &&
+        rectInsideViewport(modalUi.rects.posterModal, modalUi.viewport) &&
+        rectInsideViewport(modalUi.rects.posterPanel, modalUi.viewport) &&
+        !!modalUi.rects.posterImg &&
+        modalUi.rects.posterImg.visible &&
+        modalUi.rects.posterImg.w > 0 &&
+        modalUi.rects.posterImg.h >= 80 &&
+        !!modalUi.rects.posterClose &&
+        modalUi.rects.posterClose.visible &&
+        modalUi.rects.posterClose.w >= 44 &&
+        modalUi.rects.posterClose.h >= 44 &&
+        !!modalUi.rects.posterDownload &&
+        modalUi.rects.posterDownload.visible &&
+        modalUi.rects.posterDownload.w >= 44 &&
+        modalUi.rects.posterDownload.h >= 44,
+      JSON.stringify({
+        modal: modalUi?.rects.posterModal,
+        panel: modalUi?.rects.posterPanel,
+        img: modalUi?.rects.posterImg,
+        close: modalUi?.rects.posterClose,
+        download: modalUi?.rects.posterDownload,
+        vp: modalUi?.viewport,
+      }),
+    );
+    if (modalUi) checkFontsMin(check, 'm3-poster-modal', modalUi, ['posterDesc', 'posterStatus']);
+    await delay(2300);
+    const urlStubWait = await readUrlStub(cdp, sessionId);
+    const modalStill = await readFullState(cdp, sessionId);
+    check(
+      'm3-poster: object URL stays alive past old 2s revoke window',
+      !!urlStubWait &&
+        urlStubWait.created.length === 1 &&
+        urlStubWait.revoked.length === 0 &&
+        modalStill?.share.posterModal === true,
+      JSON.stringify({
+        created: urlStubWait?.created.length,
+        revoked: urlStubWait?.revoked.length,
+        modal: modalStill?.share.posterModal,
+      }),
+    );
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const afterEscape = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.share.posterModal === false &&
+        s.lifecycle.modal === 'duel-result' &&
+        s.lifecycle.activeElement === 'postcard-btn',
+      2500,
+    );
+    const escapeUi = await readUi(cdp, sessionId);
+    const escapeUrlStub = await readUrlStub(cdp, sessionId);
+    check(
+      'm3-poster: Escape closes poster modal, revokes URL and keeps game unpaused',
+      !!afterEscape &&
+        afterEscape.paused === false &&
+        afterEscape.share.posterModal === false &&
+        afterEscape.lifecycle.modal === 'duel-result' &&
+        afterEscape.lifecycle.activeElement === 'postcard-btn' &&
+        escapeUi?.styles.posterModalHidden === true &&
+        escapeUi.styles.posterImgSrc === '' &&
+        escapeUi.styles.posterStatusText === '' &&
+        !!escapeUrlStub &&
+        escapeUrlStub.revoked.includes(modalCreated),
+      JSON.stringify({
+        state: afterEscape?.lifecycle,
+        paused: afterEscape?.paused,
+        ui: escapeUi?.styles,
+        revoked: escapeUrlStub?.revoked,
+      }),
+    );
+    await clickElement(cdp, sessionId, '#postcard-btn');
+    const modal2 = await waitForState(cdp, sessionId, (s) => s.share.posterModal === true, 2500);
+    await waitPosterImage();
+    const urlStub2 = await readUrlStub(cdp, sessionId);
+    const secondUrl = urlStub2?.created[1] ?? '';
+    await clickElement(cdp, sessionId, '#poster-close');
+    const afterClose = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.share.posterModal === false &&
+        s.lifecycle.modal === 'duel-result' &&
+        s.lifecycle.activeElement === 'postcard-btn',
+      2500,
+    );
+    const urlStub3 = await readUrlStub(cdp, sessionId);
+    check(
+      'm3-poster: close button closes modal and revokes its blob URL',
+      !!modal2 &&
+        secondUrl !== '' &&
+        secondUrl !== modalCreated &&
+        !!afterClose &&
+        afterClose.paused === false &&
+        afterClose.share.posterModal === false &&
+        afterClose.lifecycle.modal === 'duel-result' &&
+        afterClose.lifecycle.activeElement === 'postcard-btn' &&
+        !!urlStub3 &&
+        urlStub3.created.length === 2 &&
+        urlStub3.revoked.includes(secondUrl),
+      JSON.stringify({ secondUrl, created: urlStub3?.created.length, revoked: urlStub3?.revoked }),
+    );
+    await clickElement(cdp, sessionId, '#postcard-btn');
+    const modal3 = await waitForState(cdp, sessionId, (s) => s.share.posterModal === true, 2500);
+    await waitPosterImage();
+    const urlStub4 = await readUrlStub(cdp, sessionId);
+    const thirdUrl = urlStub4?.created[2] ?? '';
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('pagehide'))");
+    const afterPagehide = await waitForState(cdp, sessionId, (s) => s.share.posterModal === false, 2000);
+    const pagehideUi = await readUi(cdp, sessionId);
+    const urlStub5 = await readUrlStub(cdp, sessionId);
+    check(
+      'm3-poster: pagehide closes modal and revokes blob URL',
+      !!modal3 &&
+        thirdUrl !== '' &&
+        !!afterPagehide &&
+        afterPagehide.share.posterModal === false &&
+        pagehideUi?.styles.posterModalHidden === true &&
+        pagehideUi.styles.posterImgSrc === '' &&
+        !!urlStub5 &&
+        urlStub5.created.length === 3 &&
+        urlStub5.revoked.includes(thirdUrl),
+      JSON.stringify({
+        thirdUrl,
+        modal: afterPagehide?.share.posterModal,
+        ui: pagehideUi?.styles,
+        revoked: urlStub5?.revoked,
+      }),
+    );
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('pageshow'))");
+    await evaluate(
+      cdp,
+      sessionId,
+      `(() => {
+        window.__m3PosterTimers = [];
+        const realSetTimeout = window.setTimeout;
+        window.__m3RealSetTimeout = realSetTimeout;
+        window.setTimeout = function (fn, ms) {
+          if (ms === 60000) {
+            window.__m3PosterTimers.push(ms);
+            return realSetTimeout.call(window, fn, 150);
+          }
+          return realSetTimeout.apply(window, arguments);
+        };
+      })()`,
+    );
+    await clickElement(cdp, sessionId, '#postcard-btn');
+    const modal4 = await waitForState(cdp, sessionId, (s) => s.share.posterModal === true, 2500);
+    await waitPosterImage();
+    const urlStub6 = await readUrlStub(cdp, sessionId);
+    const fourthUrl = urlStub6?.created[3] ?? '';
+    const afterAutoRevoke = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.share.posterModal === false && s.lifecycle.modal === 'duel-result',
+      2500,
+    );
+    const autoUi = await readUi(cdp, sessionId);
+    const autoTimers = await tryEvaluate<number[]>(cdp, sessionId, 'window.__m3PosterTimers');
+    const urlStub7 = await readUrlStub(cdp, sessionId);
+    await evaluate(cdp, sessionId, 'window.setTimeout = window.__m3RealSetTimeout');
+    check(
+      'm3-poster: 60s revoke timer closes modal and releases URL (accelerated)',
+      !!modal4 &&
+        fourthUrl !== '' &&
+        Array.isArray(autoTimers) &&
+        autoTimers.length === 1 &&
+        autoTimers[0] === 60000 &&
+        !!afterAutoRevoke &&
+        afterAutoRevoke.share.posterModal === false &&
+        afterAutoRevoke.lifecycle.modal === 'duel-result' &&
+        autoUi?.styles.posterModalHidden === true &&
+        autoUi.styles.posterImgSrc === '' &&
+        !!urlStub7 &&
+        urlStub7.created.length === 4 &&
+        urlStub7.revoked.includes(fourthUrl),
+      JSON.stringify({
+        fourthUrl,
+        timers: autoTimers,
+        modal: afterAutoRevoke?.share.posterModal,
+        ui: autoUi?.styles,
+        revoked: urlStub7?.revoked,
+      }),
+    );
+    await clickElement(cdp, sessionId, '#postcard-btn');
+    const finalModal = await waitForState(cdp, sessionId, (s) => s.share.posterModal === true, 2500);
+    const imgReadyFinal = await waitPosterImage();
+    check(
+      'm3-poster: modal reopens for screenshot evidence',
+      !!finalModal && finalModal.share.posterModal === true && imgReadyFinal,
+    );
+    return {};
+  }
+
+  if (scenario === 'm3-poster-fail') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('m3-poster-fail: reached racing phase', !!racing);
+    if (!racing) return {};
+    const opened = await evaluate<boolean>(
+      cdp,
+      sessionId,
+      "window.__galetideDebug?.openResult?.('win') === true",
+    );
+    check('m3-poster-fail: debug seam opens result', opened === true, String(opened));
+    if (opened !== true) return {};
+    const preparedThrow = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'over' && s.share.posterBusy === false && s.share.posterReady === false,
+      4000,
+    );
+    const throwUi = await readUi(cdp, sessionId);
+    check(
+      'm3-poster-fail: toBlob throw leaves postcard clickable with no cached blob',
+      !!preparedThrow &&
+        preparedThrow.share.posterReady === false &&
+        preparedThrow.share.posterModal === false &&
+        throwUi?.styles.postcardBtnDisabled === false,
+      JSON.stringify({ share: preparedThrow?.share, disabled: throwUi?.styles.postcardBtnDisabled }),
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('postcard-btn')?.click()");
+    const throwText = await waitForText(
+      cdp,
+      sessionId,
+      'share-status',
+      (t) => t === 'Could not create poster in this browser.',
+    );
+    const throwState = await readFullState(cdp, sessionId);
+    const throwUi2 = await readUi(cdp, sessionId);
+    const throwUrls = await readUrlStub(cdp, sessionId);
+    check(
+      'm3-poster-fail: toBlob throw reports honest error without modal or URL',
+      throwText === 'Could not create poster in this browser.' &&
+        !!throwState &&
+        throwState.share.posterModal === false &&
+        throwUi2?.styles.posterModalHidden === true &&
+        throwUi2.styles.shareStatusText === 'Could not create poster in this browser.' &&
+        !!throwUrls &&
+        throwUrls.created.length === 0,
+      JSON.stringify({ text: throwText, modal: throwState?.share.posterModal, urls: throwUrls }),
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('duel-again')?.click()");
+    const racing2 = await waitForPhase(cdp, sessionId, 'racing');
+    check('m3-poster-fail: restart reaches racing', !!racing2);
+    if (!racing2) return {};
+    await evaluate(cdp, sessionId, "window.__posterStub.mode = 'null'");
+    const opened2 = await evaluate<boolean>(
+      cdp,
+      sessionId,
+      "window.__galetideDebug?.openResult?.('win') === true",
+    );
+    check('m3-poster-fail: debug seam opens second result', opened2 === true, String(opened2));
+    if (opened2 !== true) return {};
+    const preparedNull = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'over' && s.share.posterBusy === false && s.share.posterReady === false,
+      4000,
+    );
+    const nullUi = await readUi(cdp, sessionId);
+    check(
+      'm3-poster-fail: toBlob null leaves postcard clickable with no cached blob',
+      !!preparedNull &&
+        preparedNull.share.posterReady === false &&
+        preparedNull.share.posterModal === false &&
+        nullUi?.styles.postcardBtnDisabled === false,
+      JSON.stringify({ share: preparedNull?.share, disabled: nullUi?.styles.postcardBtnDisabled }),
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('postcard-btn')?.click()");
+    const nullText = await waitForText(
+      cdp,
+      sessionId,
+      'share-status',
+      (t) => t === 'Could not create poster in this browser.',
+    );
+    const nullState = await readFullState(cdp, sessionId);
+    const nullUi2 = await readUi(cdp, sessionId);
+    const nullUrls = await readUrlStub(cdp, sessionId);
+    check(
+      'm3-poster-fail: toBlob null reports honest error without false success',
+      nullText === 'Could not create poster in this browser.' &&
+        !!nullState &&
+        nullState.share.posterModal === false &&
+        nullUi2?.styles.posterModalHidden === true &&
+        nullUi2.styles.shareStatusText === 'Could not create poster in this browser.' &&
+        !!nullUrls &&
+        nullUrls.created.length === 0,
+      JSON.stringify({ text: nullText, modal: nullState?.share.posterModal, urls: nullUrls }),
+    );
+    return {};
+  }
+
+  if (scenario === 'm3-challenge') {
+    type BannerInfo = { text: string; hidden: boolean };
+    const readBanner = async (): Promise<BannerInfo | null> =>
+      (await tryEvaluate<BannerInfo>(
+        cdp,
+        sessionId,
+        `(() => {
+          const b = document.getElementById('challenge-banner');
+          return b ? { text: (b.textContent ?? '').trim(), hidden: b.hidden } : null;
+        })()`,
+      )) ?? null;
+    const waitChallenge = (
+      predicate: (s: FullGameState) => boolean,
+      timeoutMs = 12000,
+    ): Promise<FullGameState | null> =>
+      waitForState(cdp, sessionId, (s) => s.phase === 'racing' && predicate(s), timeoutMs);
+    const setHashAndWait = async (
+      hash: string,
+      predicate: (s: FullGameState) => boolean,
+    ): Promise<FullGameState | null> => {
+      await evaluate(
+        cdp,
+        sessionId,
+        `(() => { window.__m3HashMarker = 1; location.hash = ${JSON.stringify(hash)}; })()`,
+      );
+      const state = await waitChallenge(predicate, 12000);
+      const markerPresent = await tryEvaluate<boolean>(cdp, sessionId, 'window.__m3HashMarker === 1');
+      check(
+        `m3-challenge: hashchange reloads document (${hash.slice(0, 14)})`,
+        !!state && markerPresent === false,
+        `state=${!!state} marker=${String(markerPresent)}`,
+      );
+      return state;
+    };
+    const initial = await waitChallenge(
+      (s) => s.challenge.version === 2 && s.challenge.versionOk === true && s.challenge.hasGhost === true,
+    );
+    const initialBanner = await readBanner();
+    check(
+      'm3-challenge: old v2 ghost link decodes with result and ghost',
+      !!initial &&
+        initial.challenge.result?.outcome === 'win' &&
+        initial.challenge.result.time === 72.3 &&
+        initial.challenge.result.hull === 100 &&
+        initial.challenge.result.salvos === 5 &&
+        initial.challenge.result.hits === 3 &&
+        initial.challenge.versionOk === true &&
+        initial.challenge.version === 2 &&
+        initial.challenge.assisted === false &&
+        initial.challenge.ghostDropped === null &&
+        initial.challenge.hasGhost === true &&
+        initial.practiceMode === false &&
+        !!initialBanner &&
+        initialBanner.hidden === false &&
+        initialBanner.text.includes('GHOST CHALLENGE — WIN · 72.3s · 100 HULL') &&
+        initialBanner.text.includes('GHOST SHIP ABOARD'),
+      initial ? JSON.stringify({ challenge: initial.challenge, banner: initialBanner, practice: initial.practiceMode }) : 'missing',
+    );
+    const invalid = await setHashAndWait(
+      '#v=2&r=l30.0-40-2-1&g=not-a-ghost',
+      (s) => s.challenge.result?.outcome === 'lose' && s.challenge.ghostDropped === 'invalid',
+    );
+    const invalidBanner = await readBanner();
+    check(
+      'm3-challenge: invalid ghost keeps result and marks result-only',
+      !!invalid &&
+        invalid.challenge.versionOk === true &&
+        invalid.challenge.version === 2 &&
+        invalid.challenge.result?.time === 30 &&
+        invalid.challenge.result.hull === 40 &&
+        invalid.challenge.result.salvos === 2 &&
+        invalid.challenge.result.hits === 1 &&
+        invalid.challenge.hasGhost === false &&
+        invalid.challenge.ghostDropped === 'invalid' &&
+        !!invalidBanner &&
+        invalidBanner.hidden === false &&
+        invalidBanner.text.includes('GHOST CHALLENGE — LOSS · 30.0s · 40 HULL') &&
+        invalidBanner.text.includes('RESULT ONLY'),
+      invalid ? JSON.stringify({ challenge: invalid.challenge, banner: invalidBanner }) : 'missing',
+    );
+    const hugeGhost = 'A'.repeat(4100);
+    const oversized = await setHashAndWait(
+      `#v=2&r=w10.0-90-1-1&g=${hugeGhost}`,
+      (s) => s.challenge.result?.time === 10 && s.challenge.ghostDropped === 'length',
+    );
+    const oversizedBanner = await readBanner();
+    check(
+      'm3-challenge: oversized ghost keeps result and drops ghost',
+      !!oversized &&
+        oversized.challenge.versionOk === true &&
+        oversized.challenge.result?.outcome === 'win' &&
+        oversized.challenge.result.hull === 90 &&
+        oversized.challenge.result.salvos === 1 &&
+        oversized.challenge.result.hits === 1 &&
+        oversized.challenge.hasGhost === false &&
+        oversized.challenge.ghostDropped === 'length' &&
+        !!oversizedBanner &&
+        oversizedBanner.hidden === false &&
+        oversizedBanner.text.includes('GHOST CHALLENGE — WIN · 10.0s · 90 HULL') &&
+        oversizedBanner.text.includes('RESULT ONLY'),
+      oversized ? JSON.stringify({ challenge: oversized.challenge, banner: oversizedBanner }) : 'missing',
+    );
+    const v1 = await setHashAndWait(
+      '#v=1&r=w72.3-100-5-3',
+      (s) =>
+        s.challenge.version === 1 &&
+        s.challenge.versionOk === true &&
+        s.challenge.result?.outcome === 'win' &&
+        s.challenge.ghostDropped === null,
+    );
+    const v1Banner = await readBanner();
+    check(
+      'm3-challenge: legacy v1 result-only link stays compatible',
+      !!v1 &&
+        v1.challenge.versionOk === true &&
+        v1.challenge.result?.time === 72.3 &&
+        v1.challenge.result.hull === 100 &&
+        v1.challenge.hasGhost === false &&
+        v1.challenge.ghostDropped === null &&
+        !!v1Banner &&
+        v1Banner.hidden === false &&
+        v1Banner.text.includes('GHOST CHALLENGE — WIN · 72.3s · 100 HULL') &&
+        !v1Banner.text.includes('GHOST SHIP ABOARD') &&
+        !v1Banner.text.includes('RESULT ONLY'),
+      v1 ? JSON.stringify({ challenge: v1.challenge, banner: v1Banner }) : 'missing',
+    );
+    const garbage = await setHashAndWait(
+      '#garbage',
+      (s) => s.challenge.result === null && s.challenge.versionOk === false && s.challenge.hasGhost === false,
+    );
+    const garbageBanner = await readBanner();
+    check(
+      'm3-challenge: garbage hash clears incoming challenge',
+      !!garbage &&
+        garbage.challenge.result === null &&
+        garbage.challenge.version === null &&
+        garbage.challenge.versionOk === false &&
+        garbage.challenge.hasGhost === false &&
+        garbage.challenge.ghostDropped === null &&
+        garbage.practiceMode === false &&
+        garbage.seed === Number(SEED) &&
+        !!garbageBanner &&
+        garbageBanner.hidden === true,
+      garbage ? JSON.stringify({ challenge: garbage.challenge, banner: garbageBanner, practice: garbage.practiceMode }) : 'missing',
+    );
+    await evaluate(
+      cdp,
+      sessionId,
+      `(() => {
+        window.__m3NavMarker = 1;
+        location.href = location.pathname + '?debug=1&desktop=1#garbage';
+      })()`,
+    );
+    const noSeedGarbage = await waitChallenge(
+      (s) => s.practiceMode === true && s.challenge.result === null && s.challenge.versionOk === false,
+      15000,
+    );
+    const noSeedGarbageMarker = await tryEvaluate<boolean>(cdp, sessionId, 'window.__m3NavMarker === 1');
+    const noSeedGarbageBanner = await readBanner();
+    check(
+      'm3-challenge: garbage hash without seed is not a fixed challenge',
+      !!noSeedGarbage &&
+        noSeedGarbageMarker === false &&
+        noSeedGarbage.challenge.result === null &&
+        noSeedGarbage.challenge.versionOk === false &&
+        noSeedGarbage.practiceMode === true &&
+        !!noSeedGarbageBanner &&
+        noSeedGarbageBanner.hidden === true,
+      noSeedGarbage
+        ? JSON.stringify({
+            challenge: noSeedGarbage.challenge,
+            practice: noSeedGarbage.practiceMode,
+            banner: noSeedGarbageBanner,
+            marker: noSeedGarbageMarker,
+          })
+        : 'missing',
+    );
+    await evaluate(
+      cdp,
+      sessionId,
+      `(() => {
+        window.__m3NavMarker = 1;
+        location.href = location.pathname + '?debug=1&desktop=1#v=1&r=w72.3-100-5-3';
+      })()`,
+    );
+    const noSeedValid = await waitChallenge(
+      (s) =>
+        s.practiceMode === false &&
+        s.challenge.version === 1 &&
+        s.challenge.versionOk === true &&
+        s.challenge.result?.outcome === 'win',
+      15000,
+    );
+    const noSeedValidMarker = await tryEvaluate<boolean>(cdp, sessionId, 'window.__m3NavMarker === 1');
+    const noSeedValidBanner = await readBanner();
+    check(
+      'm3-challenge: valid challenge hash without seed stays fixed challenge',
+      !!noSeedValid &&
+        noSeedValidMarker === false &&
+        noSeedValid.challenge.result?.time === 72.3 &&
+        noSeedValid.challenge.result.hull === 100 &&
+        noSeedValid.challenge.hasGhost === false &&
+        noSeedValid.practiceMode === false &&
+        !!noSeedValidBanner &&
+        noSeedValidBanner.hidden === false &&
+        noSeedValidBanner.text.includes('GHOST CHALLENGE — WIN · 72.3s · 100 HULL'),
+      noSeedValid
+        ? JSON.stringify({
+            challenge: noSeedValid.challenge,
+            practice: noSeedValid.practiceMode,
+            banner: noSeedValidBanner,
+            marker: noSeedValidMarker,
+          })
+        : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'm3-desktop') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('m3-desktop: reached racing phase', !!racing);
+    if (!racing) return {};
+    const layout = await readLayout(cdp, sessionId);
+    const ui0 = await readUi(cdp, sessionId);
+    check(
+      'm3-desktop: desktop touch overlay hidden and keyboard hints visible',
+      !!layout &&
+        (layout.root?.hidden === true || layout.root?.display === 'none') &&
+        !!ui0 &&
+        ui0.styles.controlsDisplay !== 'none' &&
+        ui0.rects.shareBtn?.visible !== true,
+      JSON.stringify({ root: layout?.root, controls: ui0?.styles.controlsDisplay }),
+    );
+    const audio0 = await readFullState(cdp, sessionId);
+    const stub0 = await readAudioStub(cdp, sessionId);
+    check(
+      'm3-desktop: audio starts lazy with no context',
+      !!audio0 &&
+        audio0.audio.state === 'idle' &&
+        audio0.audio.ready === false &&
+        !!stub0 &&
+        stub0.created === 0,
+      JSON.stringify({ audio: audio0?.audio, stub: stub0 }),
+    );
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const paused = await waitForState(cdp, sessionId, (s) => s.paused === true, 2000);
+    const pausedAudio = await readAudioStub(cdp, sessionId);
+    const pausedUi = await readUi(cdp, sessionId);
+    check(
+      'm3-desktop: keyboard pause creates context, suspends audio and shows prompt',
+      !!paused &&
+        paused.lifecycle.modal === 'duel-pause' &&
+        paused.audio.state === 'suspended' &&
+        paused.audio.ready === true &&
+        paused.audio.needsResumePrompt === true &&
+        !!pausedAudio &&
+        pausedAudio.created === 1 &&
+        pausedAudio.suspendCalls >= 1 &&
+        pausedUi?.styles.audioResumeHidden === false,
+      paused
+        ? JSON.stringify({
+            audio: paused.audio,
+            stub: pausedAudio,
+            hidden: pausedUi?.styles.audioResumeHidden,
+          })
+        : 'missing',
+    );
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const resumed = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused === false && s.audio.state === 'running',
+      2000,
+    );
+    const resumedAudio = await readAudioStub(cdp, sessionId);
+    const resumedUi = await readUi(cdp, sessionId);
+    check(
+      'm3-desktop: Escape resume gesture restores running audio',
+      !!resumed &&
+        resumed.audio.needsResumePrompt === false &&
+        !!resumedAudio &&
+        resumedAudio.created === 1 &&
+        resumedAudio.resumeCalls >= 2 &&
+        resumedUi?.styles.audioResumeHidden === true,
+      resumed ? JSON.stringify({ audio: resumed.audio, stub: resumedAudio }) : 'missing',
+    );
+    const ghostReady = await waitForState(cdp, sessionId, (s) => s.ghost.samples >= 2, 3000);
+    check(
+      'm3-desktop: ghost sampling active before result',
+      !!ghostReady,
+      ghostReady ? `samples=${ghostReady.ghost.samples}` : 'missing',
+    );
+    await evaluate(
+      cdp,
+      sessionId,
+      `(() => {
+        window.__shareStub.canShareFiles = true;
+        window.__galetideDebug.openResult('win');
+      })()`,
+    );
+    const over = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'over' && s.share.ready && s.share.url.length > 0 && s.share.posterReady === true,
+      6000,
+    );
+    check(
+      'm3-desktop: result prepares share URL and poster blob',
+      !!over &&
+        over.share.url.length <= 2000 &&
+        over.share.url.includes(`seed=${SEED}`) &&
+        over.share.url.includes('#v=2&r=w') &&
+        over.share.posterReady === true &&
+        over.share.posterModal === false,
+      over
+        ? JSON.stringify({ len: over.share.url.length, ghost: over.share.ghostIncluded, poster: over.share.posterReady })
+        : 'missing',
+    );
+    if (!over) return {};
+    const url = over.share.url;
+    const resultUi = await readUi(cdp, sessionId);
+    check(
+      'm3-desktop: result panel and share button fit desktop viewport',
+      !!resultUi &&
+        rectInsideViewport(resultUi.rects.resultPanel, resultUi.viewport) &&
+        !!resultUi.rects.shareBtn &&
+        resultUi.rects.shareBtn.visible &&
+        resultUi.rects.shareBtn.h >= 44 &&
+        resultUi.styles.shareBtnDisabled === false,
+      JSON.stringify({ panel: resultUi?.rects.resultPanel, share: resultUi?.rects.shareBtn, vp: resultUi?.viewport }),
+    );
+    const desktopShareClick = await clickElement(cdp, sessionId, '#share-btn');
+    const copyText = await waitForText(cdp, sessionId, 'share-status', (t) => t.startsWith('Link copied ('));
+    const copyStub = await readShareStub(cdp, sessionId);
+    const copyUi = await readUi(cdp, sessionId);
+    check(
+      'm3-desktop: trusted share click copies via clipboard despite Web Share stub',
+      desktopShareClick === true &&
+        copyText.includes(`Link copied (${url.length} chars`) &&
+        copyText.includes('with ghost') &&
+        !copyText.includes(url) &&
+        !!copyStub &&
+        copyStub.shareCalls.length === 0 &&
+        copyStub.canShareCalls.length === 0 &&
+        copyStub.clipboardCalls.length === 1 &&
+        copyStub.clipboardCalls[0] === url &&
+        copyStub.clipboardActive[0] === true &&
+        copyUi?.styles.shareUrlHidden === true,
+      JSON.stringify({ click: desktopShareClick, text: copyText, stub: copyStub, hidden: copyUi?.styles.shareUrlHidden }),
+    );
+    const desktopPosterClick = await clickElement(cdp, sessionId, '#postcard-btn');
+    const downloadText = await waitForText(
+      cdp,
+      sessionId,
+      'share-status',
+      (t) => t === 'Poster download started.',
+    );
+    const downloadState = await readFullState(cdp, sessionId);
+    const downloadUi = await readUi(cdp, sessionId);
+    const urlStub = await readUrlStub(cdp, sessionId);
+    const desktopPosterStub = await readShareStub(cdp, sessionId);
+    check(
+      'm3-desktop: postcard downloads PNG via anchor without Web Share or modal',
+      desktopPosterClick === true &&
+        downloadText === 'Poster download started.' &&
+        !!downloadState &&
+        downloadState.share.posterModal === false &&
+        downloadUi?.styles.posterModalHidden === true &&
+        !!urlStub &&
+        urlStub.created.length === 1 &&
+        urlStub.blobs[0]?.type === 'image/png' &&
+        (urlStub.blobs[0]?.size ?? 0) > 0 &&
+        urlStub.revoked.length === 0 &&
+        !!desktopPosterStub &&
+        desktopPosterStub.shareCalls.length === 0 &&
+        desktopPosterStub.canShareCalls.length === 0,
+      JSON.stringify({
+        text: downloadText,
+        state: downloadState?.share,
+        urls: urlStub,
+        styles: downloadUi?.styles,
+        stub: desktopPosterStub,
+      }),
     );
     return {};
   }
