@@ -8,7 +8,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 4173",
-    "check": "node --experimental-strip-types scripts/selfcheck.ts"
+    "check": "node --experimental-strip-types scripts/selfcheck.ts",
+    "check:mobile": "node --experimental-strip-types scripts/mobilecheck.ts",
+    "check:smoke": "node --experimental-strip-types scripts/browsersmoke.ts"
   },
   "dependencies": {
     "three": "0.187.0"

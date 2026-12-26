@@ -1,6 +1,7 @@
 import './styles.css';
 import { GameView, type DuelFxEventParams } from './render/scene.ts';
 import { GameAudio } from './audio.ts';
+import { isMobileGate, readDeviceGateProbe } from './deviceGate.ts';
 import { makeDuelWaveSet } from './sim/waves.ts';
 import {
   bearingTo,
@@ -176,6 +177,14 @@ const seed =
 const isDaily = !isRun && seed === todaySeed;
 const lowOverride = params.get('low') === '1';
 const coarsePointer = window.matchMedia('(pointer: coarse)').matches;
+const gateProbe = readDeviceGateProbe();
+const bundleSrc = (() => {
+  try {
+    return new URL(import.meta.url).pathname;
+  } catch {
+    return null;
+  }
+})();
 const lowCores =
   ((navigator as Navigator & { hardwareConcurrency?: number }).hardwareConcurrency ?? 8) <= 4;
 let qualityPref: DuelQualityPref = parseQualityPref(readStoredRaw(DUEL_QUALITY_KEY));
@@ -1869,6 +1878,15 @@ async function init(): Promise<void> {
         hitStop,
         stageStarts,
         sessionTime,
+        device: {
+          viewport: { width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio },
+          screen: { width: screen.width, height: screen.height },
+          maxTouchPoints: navigator.maxTouchPoints ?? 0,
+          coarsePointer,
+          lowCores,
+          gate: { mobile: isMobileGate(gateProbe), desktopOverride: gateProbe.desktopParam === '1' },
+          bundle: { src: bundleSrc },
+        },
       }),
       perf: () => ({
         calls: view.renderer.info.render.calls,
