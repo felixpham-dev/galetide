@@ -1,7 +1,7 @@
 import './styles.css';
 import { GameView, readViewportSize, type DuelFxEventParams } from './render/scene.ts';
 import { GameAudio } from './audio.ts';
-import { isMobileGate, readDeviceGateProbe } from './deviceGate.ts';
+import { redirectToFallback } from './deviceGate.ts';
 import { makeDuelWaveSet } from './sim/waves.ts';
 import {
   bearingTo,
@@ -227,7 +227,7 @@ document.body.classList.toggle('touch-input', touchCapable);
 const touchControls = new TouchControls();
 let touchRestartTimer: number | null = null;
 let suppressNextClickUntil = 0;
-const gateProbe = readDeviceGateProbe();
+const desktopOverride = params.get('desktop') === '1';
 const bundleSrc = (() => {
   try {
     return new URL(import.meta.url).pathname;
@@ -257,7 +257,15 @@ let practiceMode =
 let attemptCasual = !isRun && casualMode;
 
 const waves = makeDuelWaveSet(seed);
-const view = new GameView(el('canvas') as unknown as HTMLCanvasElement, waves, seed);
+let view: GameView;
+try {
+  view = new GameView(el('canvas') as unknown as HTMLCanvasElement, waves, seed);
+} catch {
+  redirectToFallback('webgl2');
+  const fallbackError = new Error('galetide boot fallback') as Error & { galetideFallback?: boolean };
+  fallbackError.galetideFallback = true;
+  throw fallbackError;
+}
 const highPostfxSupported = view.supportsHighPostfx();
 if (lowOverride) qualityPref = 'low';
 else qualityPref = clampQualityPref(qualityPref, { coarse: coarsePointer, canHigh: highPostfxSupported });
@@ -1184,7 +1192,8 @@ function chooseCasual(on: boolean): void {
 }
 
 function coachEnabled(): boolean {
-  if (isRun || isChallengeHashShape(location.hash) || seedParam) return false;
+  if (isChallengeHashShape(location.hash) || seedParam) return false;
+  if (isRun) return touchCapable && !onboarded && params.get('tips') !== '1';
   if (params.get('tips') === '1') return true;
   return practiceMode;
 }
@@ -1198,17 +1207,29 @@ function hideCoachLine(): void {
 
 function showCoachLine(stage: number): void {
   const bark = el('captainBark');
-  const lines = attemptCasual
-    ? [
-        'Auto-sail holds cruise — W boosts, S brakes. A/D steers.',
-        'When a gun panel says FIRE, press SPACE or click.',
-        'Hold SPACE or click, then release, to fire a double-shot.',
-      ]
-    : [
-        'W/S sets speed, A/D steers. Keep a broadside toward the enemy.',
-        'When a gun panel says FIRE, press SPACE or click.',
-        'Hold SPACE or click, then release, to fire a double-shot.',
-      ];
+  const lines = touchCapable
+    ? attemptCasual
+      ? [
+          'Hold ◀ / ▶ to steer; hold BOOST to speed up, BRAKE to slow.',
+          'When a gun panel says FIRE, tap FIRE.',
+          'Hold FIRE 0.45s, then release, to fire a double-shot.',
+        ]
+      : [
+          'Hold ◀ / ▶ to steer; drag THROTTLE to set speed.',
+          'When a gun panel says FIRE, tap FIRE.',
+          'Hold FIRE 0.45s, then release, to fire a double-shot.',
+        ]
+    : attemptCasual
+      ? [
+          'Auto-sail holds cruise — W boosts, S brakes. A/D steers.',
+          'When a gun panel says FIRE, press SPACE or click.',
+          'Hold SPACE or click, then release, to fire a double-shot.',
+        ]
+      : [
+          'W/S sets speed, A/D steers. Keep a broadside toward the enemy.',
+          'When a gun panel says FIRE, press SPACE or click.',
+          'Hold SPACE or click, then release, to fire a double-shot.',
+        ];
   bark.textContent = lines[stage] ?? '';
   bark.classList.add('coach');
   bark.hidden = false;
@@ -1217,7 +1238,7 @@ function showCoachLine(stage: number): void {
 }
 
 function updateCoach(): void {
-  if (isRun || phase !== 'racing' || paused || !coachOn) return;
+  if (phase !== 'racing' || paused || !coachOn) return;
   if (coachStage >= 3) return;
   if (salvos >= 3 || raceTime >= 45) {
     hideCoachLine();
@@ -2177,7 +2198,7 @@ function pauseGame(reason: AutoPauseReason): boolean {
   cancelTouchInput('pause');
   fireQueued = false;
   fireQueuedDouble = false;
-  if (!isRun) hideCoachLine();
+  hideCoachLine();
   audio.suspend();
   stopLoop();
   updatePauseUI();
@@ -2957,7 +2978,7 @@ async function init(): Promise<void> {
           coarsePointer,
           lowCores,
           highPostfxSupported: view.supportsHighPostfx(),
-          gate: { mobile: isMobileGate(gateProbe), desktopOverride: gateProbe.desktopParam === '1' },
+          gate: { desktopOverride },
           bundle: { src: bundleSrc },
         },
         touch: {
@@ -3358,4 +3379,6 @@ async function init(): Promise<void> {
   startLoop();
 }
 
-void init();
+void init().catch(() => {
+  redirectToFallback('init');
+});

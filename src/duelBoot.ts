@@ -1,8 +1,11 @@
-import { isMobileGate, readDeviceGateProbe } from './deviceGate.ts';
+import { redirectToFallback, webgl2Available } from './deviceGate.ts';
 
-// Entry gate: phones/tablets get the desktop-only notice instead of downloading/running the game.
-if (isMobileGate(readDeviceGateProbe())) {
-  location.replace('/mobile');
+// M5: phones/tablets enter the game directly; /mobile is a capability/boot fallback.
+if (!webgl2Available()) {
+  redirectToFallback('webgl2');
 } else {
-  void import('./duelMain.ts');
+  void import('./duelMain.ts').catch((error: unknown) => {
+    if ((error as { galetideFallback?: boolean } | null)?.galetideFallback === true) return;
+    redirectToFallback('load');
+  });
 }

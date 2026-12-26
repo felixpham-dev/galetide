@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import {
   TouchControls,
   TOUCH_DOUBLE_HOLD_MS,
@@ -4903,6 +4903,195 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     duelHtml.indexOf('id="context-overlay"') > duelHtml.indexOf('id="poster-modal"') &&
       runHtml.indexOf('id="context-overlay"') > runHtml.indexOf('id="poster-modal"'),
     'context overlay follows poster modal so it stacks on top',
+  );
+}
+
+// --- M5 mobile entry/fallback, PWA-lite and onboarding/help ---
+{
+  const readText = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+  const readBytes = (rel: string): Buffer => readFileSync(new URL(`../${rel}`, import.meta.url));
+  const duelHtml = readText('duel.html');
+  const runHtml = readText('run.html');
+  const mobileHtml = readText('mobile.html');
+  const indexHtml = readText('index.html');
+  const notFoundHtml = readText('public/404.html');
+  const headers = readText('public/_headers');
+  const duelMainSrc = readText('src/duelMain.ts');
+  const bootSrc = readText('src/duelBoot.ts');
+  const pages = [
+    ['duel.html', duelHtml],
+    ['run.html', runHtml],
+    ['mobile.html', mobileHtml],
+    ['index.html', indexHtml],
+    ['public/404.html', notFoundHtml],
+  ] as const;
+
+  type ManifestShape = {
+    name?: unknown;
+    short_name?: unknown;
+    start_url?: unknown;
+    scope?: unknown;
+    display?: unknown;
+    background_color?: unknown;
+    theme_color?: unknown;
+    icons?: { src?: unknown; sizes?: unknown; type?: unknown; purpose?: unknown }[];
+  };
+  let manifest: ManifestShape | null = null;
+  try {
+    manifest = JSON.parse(readText('public/manifest.webmanifest')) as ManifestShape;
+  } catch {
+    manifest = null;
+  }
+  ok(
+    !!manifest &&
+      manifest.name === 'GALETIDE — Broadside Duel' &&
+      manifest.short_name === 'GALETIDE' &&
+      manifest.start_url === '/duel' &&
+      manifest.scope === '/' &&
+      manifest.display === 'standalone' &&
+      manifest.background_color === '#0a1219' &&
+      manifest.theme_color === '#0a1219',
+    'M5 manifest is valid JSON with required PWA-lite fields',
+  );
+  const icons = manifest?.icons ?? [];
+  ok(
+    icons.length === 3 &&
+      JSON.stringify(icons[0]) === JSON.stringify({ src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' }) &&
+      JSON.stringify(icons[1]) === JSON.stringify({ src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' }) &&
+      JSON.stringify(icons[2]) === JSON.stringify({ src: '/icons/icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }),
+    'M5 manifest declares any 192/512 and dedicated maskable 512 icons',
+  );
+
+  const pngDims = (rel: string): [number, number] | null => {
+    try {
+      const b = readBytes(rel);
+      if (b.length < 24 || b.readUInt32BE(0) !== 0x89504e47 || b.readUInt32BE(4) !== 0x0d0a1a0a) return null;
+      if (b.toString('ascii', 12, 16) !== 'IHDR') return null;
+      return [b.readUInt32BE(16), b.readUInt32BE(20)];
+    } catch {
+      return null;
+    }
+  };
+  const iconFiles: [string, [number, number]][] = [
+    ['public/icons/icon-192.png', [192, 192]],
+    ['public/icons/icon-512.png', [512, 512]],
+    ['public/icons/icon-maskable-512.png', [512, 512]],
+    ['public/icons/apple-touch-icon-180.png', [180, 180]],
+  ];
+  for (const [file, dims] of iconFiles) {
+    const got = pngDims(file);
+    ok(!!got && got[0] === dims[0] && got[1] === dims[1], `M5 icon ${file} is a valid ${dims[0]}x${dims[1]} PNG`);
+  }
+
+  for (const [name, html] of pages) {
+    ok(
+      html.includes('<link rel="manifest" href="/manifest.webmanifest"') &&
+        html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-180.png"') &&
+        html.includes('<meta name="apple-mobile-web-app-capable" content="yes"') &&
+        html.includes('<meta name="mobile-web-app-capable" content="yes"') &&
+        html.includes('<meta name="apple-mobile-web-app-title" content="GALETIDE"') &&
+        html.includes('<meta name="apple-mobile-web-app-status-bar-style" content="black"'),
+      `M5 ${name} links manifest, apple-touch-icon and iOS/Android standalone meta`,
+    );
+    ok(
+      html.includes('name="theme-color" content="#0a1219"') && html.includes('viewport-fit=cover'),
+      `M5 ${name} has theme-color and viewport-fit=cover`,
+    );
+  }
+  ok(headers.includes('/manifest.webmanifest') && headers.includes('Content-Type: application/manifest+json; charset=utf-8'), 'M5 _headers serves manifest as application/manifest+json');
+  ok(headers.includes('! Content-Type'), 'M5 _headers removes upstream Content-Type for manifest');
+  ok(!readdirSync(new URL('../public', import.meta.url)).some((f) => /service.?worker|sw\.js/i.test(f)), 'M5 public/ has no service worker file');
+  ok(
+    !pages.some(([, html]) => /serviceWorker|service-worker\.js|sw\.js/i.test(html)) &&
+      !/serviceWorker/.test(duelMainSrc) &&
+      !/serviceWorker/.test(bootSrc),
+    'M5 no service worker registration in pages or boot/duel code',
+  );
+  ok(
+    bootSrc.includes('webgl2Available()') &&
+      bootSrc.includes("redirectToFallback('webgl2')") &&
+      bootSrc.includes("import('./duelMain.ts').catch") &&
+      bootSrc.includes('galetideFallback === true') &&
+      bootSrc.includes("redirectToFallback('load')") &&
+      duelMainSrc.includes('fallbackError.galetideFallback = true') &&
+      duelMainSrc.includes("redirectToFallback('init')"),
+    'M5 boot/init failure wiring maps webgl2/load/init and suppresses double redirect',
+  );
+  ok(
+    indexHtml.includes('http-equiv="refresh" content="0; url=/duel"') &&
+      indexHtml.includes("location.replace('/duel' + location.search + location.hash)") &&
+      indexHtml.includes('href="/duel"'),
+    'M5 index redirect preserves query and hash',
+  );
+  ok(
+    pages.every(
+      ([, html]) =>
+        !/(?:src|href)\s*=\s*["']https?:\/\//i.test(html) && !/url\(\s*["']?https?:\/\//i.test(html),
+    ),
+    'M5 pages reference no external http(s) script/link/image/url assets',
+  );
+
+  ok(
+    mobileHtml.includes('<title>GALETIDE — Can\'t Start</title>') &&
+      mobileHtml.includes('GALETIDE couldn\'t start') &&
+      mobileHtml.includes('id="retry-link"') &&
+      mobileHtml.includes('href="/duel"') &&
+      mobileHtml.includes('href="/run"') &&
+      mobileHtml.includes('id="fallback-reason"'),
+    'M5 /mobile fallback copy, reason slot, retry and /duel /run links present',
+  );
+  const externalScripts = [...mobileHtml.matchAll(/<script\b([^>]*)>/gi)].filter((m) => /\bsrc\s*=/.test(m[1] ?? ''));
+  const inlineScripts = [...mobileHtml.matchAll(/<script\b([^>]*)>/gi)].filter((m) => !/\bsrc\s*=/.test(m[1] ?? ''));
+  ok(externalScripts.length === 0 && inlineScripts.length === 1, 'M5 /mobile has zero external scripts and one inline retry script');
+  ok(!/<canvas/i.test(mobileHtml) && !mobileHtml.includes('/assets/'), 'M5 /mobile fallback has no canvas or game asset reference');
+  ok(
+    /location\.origin/.test(mobileHtml) &&
+      mobileHtml.includes("'/duel'") &&
+      mobileHtml.includes("'/run'") &&
+      mobileHtml.includes("u.protocol === 'http:'") &&
+      mobileHtml.includes("'https:'") &&
+      mobileHtml.includes('!u.username') &&
+      mobileHtml.includes('!u.password') &&
+      mobileHtml.includes('decodeURIComponent(rawPath)') &&
+      mobileHtml.includes('target.length <= 4500') &&
+      mobileHtml.includes(".length <= 4000") &&
+      /textContent/.test(mobileHtml) &&
+      !/innerHTML/.test(mobileHtml),
+    'M5 /mobile inline script sanitizes retry to same-origin /duel or /run and uses textContent only',
+  );
+
+  const helpTouchHooks = [
+    '<strong>PAUSE</strong> — top-right button · <strong>CAM</strong> cycle · <strong>⟲</strong> chase · <strong>RESTART</strong> twice to confirm',
+    'Tap SAIL AGAIN above to sail again.',
+  ];
+  ok(helpTouchHooks.every((hook) => duelHtml.includes(hook)), 'M5 duel.html touch help copy updated');
+  ok(helpTouchHooks.every((hook) => runHtml.includes(hook)), 'M5 run.html touch help copy updated');
+  ok(
+    duelHtml.includes('W/S or ↑/↓ throttle · A/D or ←/→ steer') && runHtml.includes('W/S or ↑/↓ throttle · A/D or ←/→ steer'),
+    'M5 keyboard/mouse pause help preserved',
+  );
+  ok(
+    duelMainSrc.includes('Hold ◀ / ▶ to steer; drag THROTTLE to set speed.') &&
+      duelMainSrc.includes('Hold ◀ / ▶ to steer; hold BOOST to speed up, BRAKE to slow.') &&
+      duelMainSrc.includes('When a gun panel says FIRE, tap FIRE.') &&
+      duelMainSrc.includes('Hold FIRE 0.45s, then release, to fire a double-shot.'),
+    'M5 coach has touch copy for standard/casual stages',
+  );
+  ok(
+    duelMainSrc.includes('W/S sets speed, A/D steers. Keep a broadside toward the enemy.') &&
+      duelMainSrc.includes('When a gun panel says FIRE, press SPACE or click.') &&
+      duelMainSrc.includes('Hold SPACE or click, then release, to fire a double-shot.'),
+    'M5 keyboard coach lines preserved verbatim',
+  );
+  ok(
+    duelMainSrc.includes("if (isRun) return touchCapable && !onboarded && params.get('tips') !== '1';") &&
+      duelMainSrc.includes("if (params.get('tips') === '1') return true;"),
+    'M5 run coach is touch first-run only and tips cannot enable desktop /run coach',
+  );
+  ok(
+    !duelMainSrc.includes('if (!isRun) hideCoachLine();') &&
+      /pauseGame[\s\S]{0,1200}hideCoachLine\(\);/.test(duelMainSrc),
+    'M5 pause hides coach line on both duel and run',
   );
 }
 

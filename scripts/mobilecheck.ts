@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
-import { isMobileGate, type DeviceGateProbe } from '../src/deviceGate.ts';
+import {
+  DEFAULT_RETRY_PATH,
+  FALLBACK_HASH_MAX_LENGTH,
+  FALLBACK_RETRY_MAX_LENGTH,
+  buildFallbackUrl,
+  parseFallbackReason,
+  sanitizeRetryTarget,
+} from '../src/deviceGate.ts';
 
 let checks = 0;
 
@@ -8,147 +15,160 @@ function ok(cond: boolean, msg: string): void {
   assert.ok(cond, msg);
 }
 
-const DESKTOP_UA =
-  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
+const ORIGIN = 'https://galetide.pages.dev';
+const CHALLENGE_HASH = '#v=2&r=w72.3-100-5-3&g=AbC9_xYz-1234567890&a=1';
 
-const DESKTOP: DeviceGateProbe = {
-  desktopParam: null,
-  userAgent: DESKTOP_UA,
-  coarseNoHover: false,
-  maxTouchPoints: 0,
-  screenWidth: 1920,
-  screenHeight: 1080,
-};
-
-function probe(overrides: Partial<DeviceGateProbe> = {}): DeviceGateProbe {
-  return { ...DESKTOP, ...overrides };
+// --- fallback reason whitelist ---
+for (const reason of ['webgl2', 'load', 'init'] as const) {
+  ok(parseFallbackReason(reason) === reason, `valid fallback reason accepted: ${reason}`);
 }
-
-// --- baseline desktop ---
-ok(isMobileGate(DESKTOP) === false, 'neutral desktop UA/pointer/touch/screen must not gate');
-ok(isMobileGate(probe({ userAgent: '' })) === false, 'empty UA with neutral signals must not gate');
-ok(
-  isMobileGate(probe({ screenWidth: 390, screenHeight: 844 })) === false,
-  'small screen without touch/coarse/UA must not gate',
-);
-
-// --- ?desktop=1 exact bypass ---
-const MOBILE_ALL = probe({
-  userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Mobile Safari/537.36',
-  coarseNoHover: true,
-  maxTouchPoints: 5,
-  screenWidth: 390,
-  screenHeight: 844,
-});
-ok(isMobileGate({ ...MOBILE_ALL, desktopParam: '1' }) === false, '?desktop=1 must override every mobile signal');
-for (const value of ['0', '', 'true', 'yes', '01', ' 1', '1 ', 'Desktop', '2']) {
-  ok(
-    isMobileGate({ ...MOBILE_ALL, desktopParam: value }) === true,
-    `desktopParam=${JSON.stringify(value)} must not bypass mobile gate`,
-  );
+for (const raw of ['', 'WEBGL2', 'webgl', 'unknown', '0', ' null', 'init ', '../webgl2', null, undefined]) {
+  ok(parseFallbackReason(raw) === null, `invalid fallback reason rejected: ${JSON.stringify(raw)}`);
 }
+ok(DEFAULT_RETRY_PATH === '/duel', 'default retry target is /duel');
 
-// --- UA regex tokens (case-insensitive, substring) ---
-const UA_TOKENS = [
-  'Android',
-  'iPhone',
-  'iPad',
-  'iPod',
-  'Mobile',
-  'Windows Phone',
-  'IEMobile',
-  'Opera Mini',
+// --- retry target sanitizer: safe same-origin game paths ---
+const SAFE_RETRY_TARGETS: [string, string][] = [
+  ['/duel', '/duel'],
+  ['/run', '/run'],
+  ['/duel/', '/duel'],
+  ['/run/?low=1', '/run?low=1'],
+  ['/duel?seed=20261215', '/duel?seed=20261215'],
+  ['/duel?debug=1&seed=20261215&low=1&practice=0&desktop=1', '/duel?debug=1&seed=20261215&low=1&practice=0&desktop=1'],
+  ['/run?debug=1&desktop=1', '/run?debug=1&desktop=1'],
+  [`/duel?seed=20261215${CHALLENGE_HASH}`, `/duel?seed=20261215${CHALLENGE_HASH}`],
+  ['/duel?seed=1#r=w72.3-100-5-3', '/duel?seed=1#r=w72.3-100-5-3'],
+  ['/duel?seed=1&x=%E2%9A%93', '/duel?seed=1&x=%E2%9A%93'],
 ];
-for (const token of UA_TOKENS) {
-  ok(
-    isMobileGate(probe({ userAgent: `Mozilla/5.0 (${token}) Safari/537.36` })) === true,
-    `UA token ${token} must gate`,
-  );
+for (const [raw, expected] of SAFE_RETRY_TARGETS) {
+  ok(sanitizeRetryTarget(raw, ORIGIN) === expected, `safe retry target preserved: ${raw}`);
 }
-for (const token of ['ANDROID', 'iphone', 'IPAD', 'windows phone', 'opera mini']) {
-  ok(
-    isMobileGate(probe({ userAgent: `Test ${token} Test` })) === true,
-    `UA token ${token} must match case-insensitively`,
-  );
-}
-for (const ua of ['SomethingMobile', 'AndroidTV', 'IEMobileX']) {
-  ok(isMobileGate(probe({ userAgent: ua })) === true, `unanchored UA substring ${ua} must gate`);
-}
-for (const ua of [
+ok(sanitizeRetryTarget('/duel/./?seed=1', ORIGIN) === '/duel?seed=1', 'dot segment normalized before whitelist');
+ok(
+  sanitizeRetryTarget('/duel?seed=1&next=' + encodeURIComponent('https://evil.example'), ORIGIN)?.startsWith('/duel?seed=1') === true,
+  'query params cannot redirect the retry path',
+);
+
+// --- retry target sanitizer: rejects open redirects, other paths, controls, oversize ---
+const UNSAFE_RETRY_TARGETS: (string | null | undefined)[] = [
+  null,
+  undefined,
   '',
-  DESKTOP_UA,
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/152.0.0.0 Safari/537.36',
-  'WindowsPhone',
-  'Opera',
-  'Kindle',
-  'Silk',
-]) {
-  ok(isMobileGate(probe({ userAgent: ua })) === false, `non-mobile UA must not gate: ${JSON.stringify(ua)}`);
+  '///evil.example/duel',
+  '//evil.example/duel',
+  '/\\evil.example/duel',
+  '\\\\evil.example/duel',
+  'https://evil.example/duel',
+  'http://galetide.pages.dev/duel',
+  `${ORIGIN}/duel`,
+  'javascript:alert(1)',
+  'data:text/html,<script>alert(1)</script>',
+  '/mobile',
+  '/mobile?reason=webgl2',
+  '/mobile?retry=%2Fduel',
+  '/',
+  '/other',
+  '/duelx',
+  '/runx?debug=1',
+  '/../duel',
+  '/duel/../mobile',
+  '/duel/..%2fmobile',
+  '/duel/%2e%2e/run?seed=1',
+  '/duel/%2E%2E/run?seed=1',
+  '/duel/..%2frun?seed=1',
+  '/duel/%2e%2e%2frun?seed=1',
+  '/duel/%5c..%5crun',
+  '/duel/%zz?seed=1',
+  '/%2f%2fevil.example/duel',
+  '/duel?seed=1\nHost: evil',
+  '/duel?seed=1\r\nX: y',
+  '/duel?seed=1\u0000x',
+  '/duel?seed=1\u007fx',
+  '/duel?seed=1#<img src=x onerror=alert(1)>',
+  'duel?seed=1',
+  '?seed=1',
+  `/${'a'.repeat(FALLBACK_RETRY_MAX_LENGTH)}`,
+];
+for (const raw of UNSAFE_RETRY_TARGETS) {
+  ok(sanitizeRetryTarget(raw, ORIGIN) === null, `unsafe retry target rejected: ${JSON.stringify(raw)}`);
 }
 
-// --- coarse + no-hover media query ---
+// --- boundary length ---
+const base = '/duel?seed=1';
+const maxQuery = '?' + 'q'.repeat(FALLBACK_RETRY_MAX_LENGTH - base.length - 1);
+ok(sanitizeRetryTarget(base + maxQuery, ORIGIN) === base + maxQuery, 'retry target at max length accepted');
 ok(
-  isMobileGate(probe({ coarseNoHover: true })) === true,
-  'coarse/no-hover must gate even with desktop UA, no touch, large screen',
+  sanitizeRetryTarget(base + maxQuery + 'x', ORIGIN) === null,
+  'retry target over max length rejected',
+);
+ok(FALLBACK_RETRY_MAX_LENGTH === 4500, 'retry max length constant is 4500');
+const maxHashBody = 'h'.repeat(FALLBACK_HASH_MAX_LENGTH);
+ok(
+  sanitizeRetryTarget(base + '#' + maxHashBody, ORIGIN) === base + '#' + maxHashBody,
+  'retry hash at max 4000 chars accepted',
 );
 ok(
-  isMobileGate(probe({ coarseNoHover: true, maxTouchPoints: 0, screenWidth: 2560, screenHeight: 1440 })) === true,
-  'coarse/no-hover must not require touch points',
+  sanitizeRetryTarget(base + '#' + maxHashBody + 'x', ORIGIN) === null,
+  'retry hash over 4000 chars rejected',
 );
+ok(FALLBACK_HASH_MAX_LENGTH === 4000, 'retry hash max length constant is 4000');
 ok(
-  isMobileGate(probe({ userAgent: 'Android', coarseNoHover: false, maxTouchPoints: 0, screenWidth: 2560, screenHeight: 1440 })) ===
-    true,
-  'mobile UA must win over false media query, zero touch and large screen',
-);
-
-// --- touch + min screen fallback ---
-const touch = { maxTouchPoints: 1 };
-ok(isMobileGate(probe({ ...touch, screenWidth: 820, screenHeight: 1000 })) === true, 'touch + 820x1000 must gate');
-ok(isMobileGate(probe({ ...touch, screenWidth: 1000, screenHeight: 820 })) === true, 'touch + 1000x820 must gate');
-ok(isMobileGate(probe({ ...touch, screenWidth: 820, screenHeight: 820 })) === true, 'touch + 820x820 must gate');
-ok(isMobileGate(probe({ ...touch, screenWidth: 819, screenHeight: 1000 })) === true, 'touch + 819x1000 must gate');
-ok(isMobileGate(probe({ ...touch, screenWidth: 821, screenHeight: 1000 })) === false, 'touch + 821x1000 must not gate');
-ok(isMobileGate(probe({ ...touch, screenWidth: 1000, screenHeight: 821 })) === false, 'touch + 1000x821 must not gate');
-ok(isMobileGate(probe({ ...touch, screenWidth: 0, screenHeight: 1000 })) === true, 'touch + zero screen dimension must gate');
-ok(
-  isMobileGate(probe({ ...touch, screenWidth: 1024, screenHeight: 768 })) === true,
-  'touch + 1024x768 (min 768) must gate',
-);
-ok(
-  isMobileGate(probe({ ...touch, screenWidth: 1366, screenHeight: 1024 })) === false,
-  'touch + 1366x1024 must not gate',
-);
-ok(
-  isMobileGate(probe({ maxTouchPoints: 2, screenWidth: 1366, screenHeight: 1024 })) === false,
-  'multiple touch points still need min screen <= 820',
-);
-ok(
-  isMobileGate(probe({ maxTouchPoints: 0, screenWidth: 390, screenHeight: 844 })) === false,
-  'small screen without touch points must not gate',
-);
-ok(isMobileGate(probe({ maxTouchPoints: -1, screenWidth: 390, screenHeight: 844 })) === false, 'negative touch must not gate');
-ok(isMobileGate(probe({ maxTouchPoints: Number.NaN, screenWidth: 390, screenHeight: 844 })) === false, 'NaN touch must not gate');
-ok(
-  isMobileGate(probe({ maxTouchPoints: 1, screenWidth: Number.NaN, screenHeight: 1000 })) === false,
-  'NaN screen dimension must not gate',
+  sanitizeRetryTarget('/duel?q=' + 'é'.repeat(1000), ORIGIN) === null,
+  'percent-encoding expansion beyond max length rejected',
 );
 
-// --- precedence ---
+// --- build fallback URL ---
+const built = buildFallbackUrl(
+  { pathname: '/duel', search: '?seed=20261215&desktop=1', hash: CHALLENGE_HASH },
+  'webgl2',
+  ORIGIN,
+);
+{
+  const u = new URL(built, ORIGIN);
+  ok(u.pathname === '/mobile', 'buildFallbackUrl points at /mobile');
+  ok(u.searchParams.get('reason') === 'webgl2', 'buildFallbackUrl sets reason');
+  ok(u.searchParams.get('retry') === `/duel?seed=20261215&desktop=1${CHALLENGE_HASH}`, 'buildFallbackUrl round-trips seed + desktop + challenge hash');
+  ok(built.startsWith('/mobile?reason=webgl2&retry='), 'buildFallbackUrl encodes retry in query');
+  ok(!/[\r\n]/.test(built), 'buildFallbackUrl has no raw control chars');
+}
+for (const reason of ['load', 'init'] as const) {
+  const url = buildFallbackUrl({ pathname: '/run', search: '?low=1', hash: '' }, reason, ORIGIN);
+  const u = new URL(url, ORIGIN);
+  ok(u.searchParams.get('reason') === reason && u.searchParams.get('retry') === '/run?low=1', `buildFallbackUrl reason ${reason} preserves /run`);
+}
 ok(
-  isMobileGate(
-    probe({ desktopParam: null, userAgent: 'iPhone', coarseNoHover: true, maxTouchPoints: 5, screenWidth: 390, screenHeight: 844 }),
-  ) === true,
-  'all mobile signals without bypass must gate',
+  buildFallbackUrl({ pathname: '/mobile', search: '?reason=webgl2', hash: '' }, 'webgl2', ORIGIN) === '/mobile?reason=webgl2',
+  'fallback build from /mobile never adds a retry loop',
 );
 ok(
-  isMobileGate(probe({ desktopParam: '0', userAgent: 'Android', coarseNoHover: false, screenWidth: 2560, screenHeight: 1440 })) ===
-    true,
-  'desktopParam=0 must not override a mobile UA',
+  buildFallbackUrl({ pathname: '/other', search: '', hash: '' }, 'init', ORIGIN) === '/mobile?reason=init',
+  'fallback build from unknown path omits unsafe retry',
 );
 ok(
-  isMobileGate(probe({ desktopParam: '1', userAgent: 'iPhone', coarseNoHover: true, maxTouchPoints: 5 })) === false,
-  'bypass must win even when all predicates are true',
+  buildFallbackUrl({ pathname: '/duel', search: `?seed=1&x=${'z'.repeat(FALLBACK_RETRY_MAX_LENGTH)}`, hash: '' }, 'load', ORIGIN) ===
+    '/mobile?reason=load',
+  'oversized original URL omits retry instead of failing',
 );
+{
+  const u = new URL(buildFallbackUrl({ pathname: '/duel', search: '', hash: '#h' }, 'load', ORIGIN), ORIGIN);
+  ok(u.searchParams.get('retry') === '/duel#h', 'fallback build keeps hash-only fragment safely encoded');
+}
+{
+  const url = buildFallbackUrl({ pathname: '/run/', search: '?debug=1', hash: '#x=1' }, 'load', ORIGIN);
+  const u = new URL(url, ORIGIN);
+  ok(u.searchParams.get('retry') === '/run?debug=1#x=1', 'fallback build normalizes trailing slash and keeps hash');
+}
+// retry is decoded safely by URLSearchParams and re-parsed by sanitizeRetryTarget.
+{
+  const url = buildFallbackUrl({ pathname: '/duel', search: '?seed=42', hash: CHALLENGE_HASH }, 'init', ORIGIN);
+  const raw = new URL(url, ORIGIN).searchParams.get('retry');
+  ok(sanitizeRetryTarget(raw, ORIGIN) === `/duel?seed=42${CHALLENGE_HASH}`, 'built retry survives sanitize round-trip');
+}
+// Every safe target also survives a fallback URL round-trip.
+for (const [raw, expected] of SAFE_RETRY_TARGETS.slice(0, 6)) {
+  const url = buildFallbackUrl({ pathname: expected.split('?')[0] ?? '/duel', search: expected.includes('?') ? `?${expected.split('?')[1]}` : '', hash: '' }, 'webgl2', ORIGIN);
+  const parsed = new URL(url, ORIGIN);
+  ok(sanitizeRetryTarget(parsed.searchParams.get('retry'), ORIGIN) === expected, `safe target round-trip: ${raw}`);
+}
 
 console.log(`mobilecheck: ${checks} assertions passed`);
