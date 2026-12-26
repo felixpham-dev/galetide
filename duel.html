@@ -132,6 +132,7 @@
     </div>
 
     <div id="countdown" class="duel-countdown" hidden>READY</div>
+    <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
 
     <div id="duel-pause" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="pause-title">
       <div class="panel" tabindex="-1">
@@ -179,17 +180,26 @@
           </div>
         </div>
         <div id="pause-controls" class="pause-controls">
-          <p><strong>STANDARD</strong> — W/S or ↑/↓ throttle · A/D or ←/→ steer</p>
-          <p class="control-casual"><strong>CASUAL</strong> — auto-sail cruise; W boost · S brake · release = cruise</p>
-          <p><strong>SPACE / click</strong> — broadside · Hold 0.45s, release — double-shot</p>
-          <p><strong>Q/E</strong> look · <strong>C</strong> view (Chase/Wide/Tactical) · <strong>V</strong> recenter · <strong>Z/X</strong> zoom</p>
-          <p><strong>R</strong> restart · <strong>ESC</strong> pause · Mouse / left click fires only; it does not steer or aim.</p>
+          <div class="help-keyboard">
+            <p><strong>STANDARD</strong> — W/S or ↑/↓ throttle · A/D or ←/→ steer</p>
+            <p class="control-casual"><strong>CASUAL</strong> — auto-sail cruise; W boost · S brake · release = cruise</p>
+            <p><strong>SPACE / click</strong> — broadside · Hold 0.45s, release — double-shot</p>
+            <p><strong>Q/E</strong> look · <strong>C</strong> view (Chase/Wide/Tactical) · <strong>V</strong> recenter · <strong>Z/X</strong> zoom</p>
+            <p><strong>R</strong> restart · <strong>ESC</strong> pause · Mouse / left click fires only; it does not steer or aim.</p>
+          </div>
+          <div class="help-touch" hidden>
+            <p><strong>STEER</strong> — hold ◀ / ▶ · both = straight</p>
+            <p><strong>THROTTLE</strong> — drag slider (Standard) or hold BOOST / BRAKE (Casual)</p>
+            <p><strong>FIRE</strong> — tap broadside · hold 0.45s, release — double-shot</p>
+            <p><strong>CAM</strong> cycle · <strong>⟲</strong> chase · <strong>RESTART</strong> twice to confirm</p>
+            <p>Rotate to landscape to play · your fight auto-pauses if you leave or turn upright.</p>
+          </div>
         </div>
       </div>
     </div>
 
     <div id="run-refit" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="refit-title">
-      <div class="panel refit-panel">
+      <div class="panel refit-panel" tabindex="-1">
         <p class="sub">INTERMISSION</p>
         <h2 id="refit-title">REFIT &amp; REPAIR</h2>
         <p id="refit-hull" class="refit-hull">HULL 100 / 100</p>
@@ -227,7 +237,20 @@
           WANT TO TRY ANOTHER MODE?
           <a id="duel-run-link" href="/run">STORM RUN · 3 FIGHTS ›</a>
         </p>
-        <p class="status">R — instant rematch</p>
+        <p class="status help-keyboard">R — instant rematch</p>
+        <p class="status help-touch" hidden>Tap the button above to sail again.</p>
+      </div>
+    </div>
+
+    <div id="rotate-overlay" class="overlay rotate-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="rotate-title" aria-describedby="rotate-desc">
+      <div class="panel rotate-panel" tabindex="-1">
+        <svg class="panel-icon rotate-icon" aria-hidden="true"><use href="#i-compass" /></svg>
+        <p class="sub">LANDSCAPE PLAY</p>
+        <h2 id="rotate-title">ROTATE DEVICE</h2>
+        <p id="rotate-desc" class="rotate-desc">Turn your device sideways for both thumbs. Your fight is paused.</p>
+        <div class="actions">
+          <button id="rotate-pause-btn" class="secondary" type="button">PAUSE MENU</button>
+        </div>
       </div>
     </div>
 

@@ -1,5 +1,5 @@
 import './styles.css';
-import { GameView, type DuelFxEventParams } from './render/scene.ts';
+import { GameView, readViewportSize, type DuelFxEventParams } from './render/scene.ts';
 import { GameAudio } from './audio.ts';
 import { isMobileGate, readDeviceGateProbe } from './deviceGate.ts';
 import { makeDuelWaveSet } from './sim/waves.ts';
@@ -36,6 +36,14 @@ import {
 import { dailySeed } from './sim/rng.ts';
 import { GHOST_HZ, encodeGhost, ghostAt, type Ghost, type GhostSample } from './sim/ghost.ts';
 import { TOUCH_RESTART_CONFIRM_MS, TouchControls, type TouchControl } from './sim/touchControls.ts';
+import {
+  canResume,
+  isActivePhase,
+  isPortraitViewport,
+  shouldAutoPause,
+  shouldShowRotateOverlay,
+  type AutoPauseReason,
+} from './sim/viewportPolicy.ts';
 import {
   DUEL_DAILY_CASUAL_KEY,
   DUEL_DAILY_KEY,
@@ -172,6 +180,9 @@ const ids = {
   touchCamera: 'touch-camera',
   touchCameraReset: 'touch-camera-reset',
   touchRestart: 'touch-restart',
+  srStatus: 'sr-status',
+  rotateOverlay: 'rotate-overlay',
+  rotatePauseBtn: 'rotate-pause-btn',
 } as const;
 function el(id: keyof typeof ids): HTMLElement {
   const found = document.getElementById(ids[id]);
@@ -193,8 +204,10 @@ const isDaily = !isRun && seed === todaySeed;
 const lowOverride = params.get('low') === '1';
 const coarsePointer = window.matchMedia('(pointer: coarse)').matches;
 const touchCapable = coarsePointer || (navigator.maxTouchPoints ?? 0) > 0;
+document.body.classList.toggle('touch-input', touchCapable);
 const touchControls = new TouchControls();
 let touchRestartTimer: number | null = null;
+let suppressNextClickUntil = 0;
 const gateProbe = readDeviceGateProbe();
 const bundleSrc = (() => {
   try {
@@ -273,6 +286,8 @@ let phase: 'countdown' | 'racing' | 'sinking' | 'over' | 'refit' = 'countdown';
 let countdown = 1.5;
 let countdownTotal = 1.5;
 let paused = false;
+let pauseReason: AutoPauseReason | null = null;
+let lastAutoPauseReason: AutoPauseReason | null = null;
 let throttleTarget = 0.5;
 let fireQueued = false;
 let fireQueuedDouble = false;
@@ -871,6 +886,88 @@ function cancelTouchInput(reason: string): void {
   syncTouchUi();
 }
 
+let activeModal: HTMLElement | null = null;
+let previousFocus: HTMLElement | null = null;
+
+function srAnnounce(text: string): void {
+  const node = el('srStatus');
+  if (node.textContent === text) node.textContent = '';
+  node.textContent = text;
+}
+
+function syncTouchCopy(): void {
+  for (const node of document.querySelectorAll<HTMLElement>('.help-touch')) node.hidden = !touchCapable;
+  for (const node of document.querySelectorAll<HTMLElement>('.help-keyboard')) node.hidden = touchCapable;
+}
+
+const MODAL_FOCUS_SELECTOR =
+  'button:not([disabled]):not([hidden]), a[href], input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])';
+
+function modalFocusables(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(MODAL_FOCUS_SELECTOR)].filter(
+    (node) => !node.closest('[hidden]') && node.getClientRects().length > 0,
+  );
+}
+
+function syncModalState(): void {
+  const overlays = [...document.querySelectorAll<HTMLElement>('.overlay')];
+  const top =
+    overlays.filter((o) => !o.hidden && getComputedStyle(o).display !== 'none').pop() ?? null;
+  if (top === activeModal) return;
+  if (!activeModal && top) {
+    const current = document.activeElement;
+    previousFocus = current instanceof HTMLElement && current !== document.body ? current : null;
+  }
+  activeModal = top;
+  for (const child of Array.from(document.body.children)) {
+    if (!(child instanceof HTMLElement)) continue;
+    child.inert = top !== null && child !== top && child.id !== ids.srStatus;
+  }
+  if (top) {
+    const target = modalFocusables(top)[0] ?? top.querySelector<HTMLElement>('.panel');
+    target?.focus({ preventScroll: true });
+  } else if (
+    previousFocus &&
+    previousFocus.isConnected &&
+    !previousFocus.closest('[hidden]') &&
+    !previousFocus.closest('[inert]')
+  ) {
+    const restore = previousFocus;
+    previousFocus = null;
+    restore.focus({ preventScroll: true });
+  } else {
+    previousFocus = null;
+    const current = document.activeElement;
+    if (current instanceof HTMLElement && current !== document.body && !current.closest('[inert]')) {
+      current.blur();
+    }
+  }
+}
+
+function syncOverlayVisibility(): void {
+  const size = readViewportSize();
+  const rotate = el('rotateOverlay');
+  const pause = el('pause');
+  const rotateWasVisible = !rotate.hidden;
+  const pauseWasVisible = !pause.hidden;
+  const rotateVisible = shouldShowRotateOverlay(
+    touchCapable,
+    size.width,
+    size.height,
+    phase,
+    paused,
+    pauseReason,
+  );
+  rotate.hidden = !rotateVisible;
+  const pauseVisible = paused && !rotateVisible;
+  pause.hidden = !pauseVisible;
+  if (rotateVisible && !rotateWasVisible) {
+    srAnnounce('Rotate device to landscape to play. Game paused.');
+  } else if (pauseVisible && !pauseWasVisible) {
+    srAnnounce('Game paused. Tap Resume to continue.');
+  }
+}
+
 function cancelHold(): void {
   const source = holdSource;
   const pointerId = holdPointerId;
@@ -921,6 +1018,7 @@ function startStage(initial = false): void {
   countdown = initial ? 0.9 : 0.35;
   countdownTotal = countdown;
   paused = false;
+  pauseReason = null;
   throttleTarget = 0.5;
   fireQueued = false;
   fireQueuedDouble = false;
@@ -977,6 +1075,7 @@ function startStage(initial = false): void {
   el('result').dataset.outcome = '';
   el('runRefit').hidden = true;
   el('pause').hidden = true;
+  el('rotateOverlay').hidden = true;
   el('arrow').hidden = true;
   el('marker').hidden = true;
   el('countdown').hidden = false;
@@ -1009,6 +1108,7 @@ function startStage(initial = false): void {
   updateChallengeBanner();
   updatePauseUI();
   updateHud();
+  syncOrientationState();
   (document.activeElement as HTMLElement | null)?.blur?.();
 }
 
@@ -1158,9 +1258,13 @@ function handleEvents(events: DuelEvents): void {
 
 function showResult(): void {
   const win = duel.outcome === 'win';
+  paused = false;
+  pauseReason = null;
   flushPendingQuality();
   cancelHold();
   cancelTouchInput('overlay');
+  el('pause').hidden = true;
+  el('rotateOverlay').hidden = true;
   sinkAudioPending = false;
   fireQueued = false;
   fireQueuedDouble = false;
@@ -1541,8 +1645,7 @@ function updateHud(): void {
       arrow.classList.toggle('ready', ready);
       arrow.classList.toggle('inarc', inArc && !ready);
       arrow.classList.toggle('farrange', !inRange);
-      const w = window.innerWidth;
-      const h = window.innerHeight;
+      const { width: w, height: h } = readViewportSize();
       let ax: number;
       let ay: number;
       if (!proj.infront) {
@@ -1585,24 +1688,72 @@ function trySkipTransition(): boolean {
   return false;
 }
 
-function togglePause(): void {
-  if (phase !== 'racing' && phase !== 'countdown' && phase !== 'sinking') return;
-  paused = !paused;
-  el('pause').hidden = !paused;
+function pauseGame(reason: AutoPauseReason): boolean {
   if (paused) {
-    flushPendingQuality();
-    keys.clear();
-    cancelHold();
-    cancelTouchInput('pause');
-    fireQueued = false;
-    fireQueuedDouble = false;
-    if (!isRun) hideCoachLine();
-    updatePauseUI();
-    el('resumeBtn').focus();
-  } else {
-    qualityWarmupUntil = performance.now() + 500;
-    (document.activeElement as HTMLElement | null)?.blur?.();
+    // Backgrounding can fire blur before visibilitychange; keep the stronger hidden reason.
+    if (reason === 'hidden' && pauseReason !== null && pauseReason !== 'user' && pauseReason !== 'hidden') {
+      pauseReason = 'hidden';
+      lastAutoPauseReason = 'hidden';
+    }
+    return false;
   }
+  if (!shouldAutoPause(phase, paused)) return false;
+  paused = true;
+  pauseReason = reason;
+  if (reason !== 'user') lastAutoPauseReason = reason;
+  flushPendingQuality();
+  keys.clear();
+  cancelHold();
+  cancelTouchInput('pause');
+  fireQueued = false;
+  fireQueuedDouble = false;
+  if (!isRun) hideCoachLine();
+  updatePauseUI();
+  syncOverlayVisibility();
+  return true;
+}
+
+function resumeGame(): boolean {
+  if (!paused) return false;
+  const size = readViewportSize();
+  if (!canResume(touchCapable, size.width, size.height, phase)) {
+    if (pauseReason === 'user') pauseReason = 'rotate';
+    syncOverlayVisibility();
+    srAnnounce('Rotate device to landscape to resume.');
+    return false;
+  }
+  paused = false;
+  pauseReason = null;
+  syncOverlayVisibility();
+  qualityWarmupUntil = performance.now() + 500;
+  const current = document.activeElement;
+  if (current instanceof HTMLElement) current.blur();
+  srAnnounce('Resumed.');
+  return true;
+}
+
+function syncOrientationState(): void {
+  const size = readViewportSize();
+  if (
+    touchCapable &&
+    isPortraitViewport(size.width, size.height) &&
+    isActivePhase(phase) &&
+    !paused
+  ) {
+    pauseGame('rotate');
+    return;
+  }
+  syncOverlayVisibility();
+}
+
+function togglePause(): void {
+  if (paused) {
+    resumeGame();
+    return;
+  }
+  if (!isActivePhase(phase)) return;
+  if (!el('rotateOverlay').hidden) return;
+  pauseGame('user');
 }
 
 function startHold(source: 'key' | 'pointer' | 'touch', pointerId?: number): boolean {
@@ -1661,6 +1812,25 @@ function bindInput(): void {
   const isControl = (code: string) =>
     ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(code);
   window.addEventListener('keydown', (e) => {
+    if (e.code === 'Tab' && activeModal) {
+      e.preventDefault();
+      const items = modalFocusables(activeModal);
+      if (items.length === 0) {
+        activeModal.querySelector<HTMLElement>('.panel')?.focus();
+        return;
+      }
+      const current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const at = current ? items.indexOf(current) : -1;
+      const next = e.shiftKey
+        ? at <= 0
+          ? items.length - 1
+          : at - 1
+        : at < 0 || at >= items.length - 1
+          ? 0
+          : at + 1;
+      items[next].focus();
+      return;
+    }
     const target = e.target as Element | null;
     const interactive = !!(target?.closest?.(
       'button, a, input, select, textarea, [contenteditable="true"]',
@@ -1744,6 +1914,7 @@ function bindInput(): void {
     cancelTouchInput('blur');
     fireQueued = false;
     fireQueuedDouble = false;
+    pauseGame(document.hidden ? 'hidden' : 'blur');
   });
   window.addEventListener('orientationchange', () => {
     keys.clear();
@@ -1751,7 +1922,15 @@ function bindInput(): void {
     cancelTouchInput('orientation');
     fireQueued = false;
     fireQueuedDouble = false;
+    syncOrientationState();
+    // iOS updates layout dimensions after orientationchange; re-check once settled.
+    window.setTimeout(() => syncOrientationState(), 250);
   });
+  window.matchMedia('(orientation: portrait)').addEventListener?.('change', () => {
+    syncOrientationState();
+  });
+  window.addEventListener('resize', () => syncOrientationState());
+  window.visualViewport?.addEventListener('resize', () => syncOrientationState());
 
   window.addEventListener('pointerdown', (e) => {
     audio.start();
@@ -1790,12 +1969,19 @@ function bindInput(): void {
     audio.start();
     togglePause();
   });
+  el('rotatePauseBtn').addEventListener('click', () => {
+    audio.start();
+    if (!paused || el('rotateOverlay').hidden) return;
+    pauseReason = 'user';
+    syncOverlayVisibility();
+  });
   el('skipPracticeBtn').addEventListener('click', () => {
     if (!practiceMode || isRun) return;
     audio.start();
     audio.uiConfirm();
     finishPractice();
     paused = false;
+    pauseReason = null;
     el('pause').hidden = true;
     startStage(false);
   });
@@ -1890,7 +2076,7 @@ function updateTouchThrottleFromX(clientX: number): void {
 }
 
 function handleTouchRestart(): void {
-  if (paused || phase === 'refit') return;
+  if (paused || phase === 'refit' || !el('rotateOverlay').hidden) return;
   if (!touchControls.requestRestart(performance.now())) {
     syncTouchUi();
     clearTouchRestartTimer();
@@ -1918,6 +2104,17 @@ function bindTouchControls(): void {
 
   root.addEventListener('contextmenu', (e) => e.preventDefault());
   el('canvas').addEventListener('contextmenu', (e) => e.preventDefault());
+  window.addEventListener('pointerdown', () => { suppressNextClickUntil = 0; }, true);
+  window.addEventListener('pointercancel', () => { suppressNextClickUntil = 0; }, true);
+  window.addEventListener('keydown', () => { suppressNextClickUntil = 0; }, true);
+  document.addEventListener('click', (e) => {
+    if (suppressNextClickUntil === 0) return;
+    const active = performance.now() <= suppressNextClickUntil;
+    suppressNextClickUntil = 0;
+    if (!active) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
   root.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest('.touch-btn, .touch-throttle-slider')) {
@@ -1936,6 +2133,7 @@ function bindTouchControls(): void {
     if (actionBtn) {
       e.preventDefault();
       e.stopPropagation();
+      suppressNextClickUntil = performance.now() + 600;
       actionBtn.blur();
       if (actionBtn.id === ids.touchPause) {
         togglePause();
@@ -2042,6 +2240,14 @@ async function init(): Promise<void> {
   applyComfort();
   audio.setVolume(soundVolume / 100);
   updatePauseUI();
+  syncTouchCopy();
+  const modalObserver = new MutationObserver((records) => {
+    if (records.some((record) => record.target instanceof Element && record.target.classList.contains('overlay'))) {
+      syncModalState();
+    }
+  });
+  modalObserver.observe(document.body, { attributes: true, attributeFilter: ['hidden'], subtree: true });
+  syncModalState();
   bindInput();
   bindTouchControls();
   restart(true);
@@ -2050,6 +2256,9 @@ async function init(): Promise<void> {
     (window as unknown as { __galetideDebug?: unknown }).__galetideDebug = {
       snapshot: () => {
         const touch = touchControls.snapshot();
+        const layoutInfo = view.getLayoutInfo();
+        const viewport = readViewportSize();
+        const vv = window.visualViewport;
         return {
         mode: isRun ? 'run' : 'duel',
         seed,
@@ -2145,6 +2354,38 @@ async function init(): Promise<void> {
             getComputedStyle(el('touchControls')).display !== 'none',
           ...touch,
         },
+        layout: {
+          orientation: viewport.width >= viewport.height ? 'landscape' : 'portrait',
+          portrait: isPortraitViewport(viewport.width, viewport.height),
+          width: viewport.width,
+          height: viewport.height,
+          source: viewport.source,
+          visualViewport: vv ? { width: vv.width, height: vv.height, scale: vv.scale } : null,
+          canvas: layoutInfo.canvas,
+          renderer: layoutInfo.renderer,
+          cameraAspect: layoutInfo.cameraAspect,
+          resizeCount: layoutInfo.resizeCount,
+        },
+        lifecycle: {
+          autoPaused: paused && pauseReason !== null && pauseReason !== 'user',
+          pauseReason,
+          lastAutoPauseReason,
+          rotateOverlay:
+            !el('rotateOverlay').hidden && getComputedStyle(el('rotateOverlay')).display !== 'none',
+          resumePrompt:
+            paused &&
+            isActivePhase(phase) &&
+            el('rotateOverlay').hidden &&
+            pauseReason !== null &&
+            pauseReason !== 'user' &&
+            canResume(touchCapable, viewport.width, viewport.height, phase),
+          modal: activeModal?.id ?? null,
+          inertCount: document.querySelectorAll('[inert]').length,
+          activeElement:
+            document.activeElement instanceof HTMLElement
+              ? document.activeElement.id || document.activeElement.tagName
+              : null,
+        },
         };
       },
       perf: () => ({
@@ -2217,8 +2458,28 @@ async function init(): Promise<void> {
         if (!practiceMode || isRun) return false;
         finishPractice();
         paused = false;
+        pauseReason = null;
         el('pause').hidden = true;
         startStage(false);
+        return true;
+      },
+      openResult: (outcome: 'win' | 'lose' = 'win') => {
+        if (isRun || (phase !== 'racing' && phase !== 'countdown')) return false;
+        duel.outcome = outcome === 'lose' ? 'lose' : 'win';
+        if (outcome === 'lose') duel.player.dead = true;
+        else duel.enemy.dead = true;
+        phase = 'over';
+        showResult();
+        return true;
+      },
+      openRefit: (hull = 70) => {
+        if (!isRun || (phase !== 'racing' && phase !== 'countdown')) return false;
+        if (runStage >= RUN_LENGTH - 1) return false;
+        duel.outcome = 'win';
+        duel.enemy.dead = true;
+        duel.player.hull = Math.max(1, Math.min(100, hull));
+        phase = 'over';
+        showResult();
         return true;
       },
     };
@@ -2233,9 +2494,11 @@ async function init(): Promise<void> {
       fireQueued = false;
       fireQueuedDouble = false;
       hideCoachLine();
+      pauseGame('hidden');
     } else {
       last = performance.now();
       qualityWarmupUntil = last + 800;
+      syncOrientationState();
     }
   });
   osMotionQuery.addEventListener('change', () => {

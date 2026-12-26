@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   TouchControls,
   TOUCH_DOUBLE_HOLD_MS,
   TOUCH_RESTART_CONFIRM_MS,
   controlRole,
 } from '../src/sim/touchControls.ts';
+import {
+  RESIZE_DEBOUNCE_MS,
+  isPortraitViewport,
+  isActivePhase,
+  shouldAutoPause,
+  shouldRotateLock,
+  shouldShowRotateOverlay,
+  canResume,
+} from '../src/sim/viewportPolicy.ts';
 import { mulberry32, hashSeed, dailySeed } from '../src/sim/rng.ts';
 import {
   makeDuelWaveSet,
@@ -4022,6 +4032,81 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(!bad.claim(1, 'bogus' as 'fire', 0), 'unknown control rejected');
   ok(controlRole('nope' as 'fire') === 'menu', 'controlRole falls back to menu for unknown control');
   ok(bad.steer() === 0 && bad.throttle() === null, 'scalar touch accessors neutral when idle');
+}
+
+// --- viewport / orientation / lifecycle policy ---
+{
+  ok(RESIZE_DEBOUNCE_MS === 120, 'resize debounce constant is 120ms');
+  ok(isPortraitViewport(390, 844) && isPortraitViewport(768, 1024), 'portrait viewports detected');
+  ok(!isPortraitViewport(844, 390) && !isPortraitViewport(1024, 768), 'landscape viewports not portrait');
+  ok(!isPortraitViewport(500, 500), 'square viewport is not portrait');
+  ok(
+    !isPortraitViewport(0, 844) &&
+      !isPortraitViewport(390, 0) &&
+      !isPortraitViewport(-390, 844) &&
+      !isPortraitViewport(Number.NaN, 844) &&
+      !isPortraitViewport(390, Number.POSITIVE_INFINITY),
+    'invalid viewport dimensions are not portrait',
+  );
+  ok(
+    isActivePhase('countdown') && isActivePhase('racing') && isActivePhase('sinking'),
+    'active gameplay phases',
+  );
+  ok(
+    !isActivePhase('over') && !isActivePhase('refit') && !isActivePhase('') && !isActivePhase('bogus'),
+    'non-active phases rejected',
+  );
+  ok(shouldAutoPause('racing', false) && shouldAutoPause('countdown', false) && shouldAutoPause('sinking', false), 'auto pause active and unpaused');
+  ok(!shouldAutoPause('racing', true) && !shouldAutoPause('over', false) && !shouldAutoPause('refit', false), 'auto pause skipped when paused or inactive');
+
+  ok(shouldRotateLock(true, 390, 844, 'racing'), 'touch portrait active locks rotation');
+  ok(shouldRotateLock(true, 320, 568, 'countdown') && shouldRotateLock(true, 768, 1024, 'sinking'), 'touch portrait locks in all active phases');
+  ok(!shouldRotateLock(true, 844, 390, 'racing'), 'touch landscape does not lock');
+  ok(!shouldRotateLock(true, 390, 844, 'over') && !shouldRotateLock(true, 390, 844, 'refit'), 'inactive phases do not lock');
+  ok(!shouldRotateLock(false, 390, 844, 'racing'), 'desktop portrait never locks');
+  ok(!shouldRotateLock(true, 390, 844, 'bogus'), 'unknown phase never locks');
+  ok(!shouldRotateLock(true, 500, 500, 'racing'), 'square touch viewport does not lock');
+
+  ok(shouldShowRotateOverlay(true, 390, 844, 'racing', true, 'rotate'), 'rotate overlay shown when auto-paused by rotation');
+  ok(shouldShowRotateOverlay(true, 390, 844, 'racing', true, 'hidden'), 'rotate overlay shown when auto-paused hidden in portrait');
+  ok(shouldShowRotateOverlay(true, 390, 844, 'countdown', true, 'blur'), 'rotate overlay shown for blur auto-pause in portrait');
+  ok(!shouldShowRotateOverlay(true, 390, 844, 'racing', true, 'user'), 'portrait user pause menu is not covered by rotate overlay');
+  ok(!shouldShowRotateOverlay(true, 390, 844, 'racing', false, 'rotate'), 'rotate overlay hidden when unpaused');
+  ok(!shouldShowRotateOverlay(true, 390, 844, 'racing', true, null), 'rotate overlay hidden when no pause reason');
+  ok(!shouldShowRotateOverlay(true, 844, 390, 'racing', true, 'rotate'), 'rotate overlay hidden in landscape');
+  ok(!shouldShowRotateOverlay(false, 390, 844, 'racing', true, 'rotate'), 'rotate overlay hidden on desktop');
+  ok(!shouldShowRotateOverlay(true, 390, 844, 'over', true, 'rotate'), 'rotate overlay hidden when not active');
+
+  ok(canResume(true, 844, 390, 'racing'), 'touch landscape can resume');
+  ok(!canResume(true, 390, 844, 'racing'), 'touch portrait active cannot resume');
+  ok(!canResume(true, 390, 844, 'countdown') && !canResume(true, 390, 844, 'sinking'), 'touch portrait cannot resume during countdown/sinking');
+  ok(canResume(false, 390, 844, 'racing'), 'desktop can resume even in portrait');
+  ok(canResume(true, 390, 844, 'over') && canResume(true, 390, 844, 'refit'), 'inactive phases allow resume');
+  ok(canResume(true, 500, 500, 'racing'), 'square viewport allows resume');
+}
+
+// --- mobile HTML parity (duel/run) ---
+{
+  const duelHtml = readFileSync(new URL('../duel.html', import.meta.url), 'utf8');
+  const runHtml = readFileSync(new URL('../run.html', import.meta.url), 'utf8');
+  const hooks = [
+    'id="sr-status"',
+    'id="rotate-overlay"',
+    'id="rotate-pause-btn"',
+    'class="help-keyboard"',
+    'class="help-touch"',
+    'id="run-refit"',
+    'class="panel refit-panel" tabindex="-1"',
+    'class="status help-touch"',
+  ];
+  ok(hooks.every((hook) => duelHtml.includes(hook)), 'duel.html contains M2 hooks');
+  ok(hooks.every((hook) => runHtml.includes(hook)), 'run.html contains M2 hooks');
+  ok(
+    ['role="dialog"', 'aria-modal="true"', 'aria-labelledby="rotate-title"', 'aria-describedby="rotate-desc"'].every(
+      (attr) => duelHtml.includes(attr) && runHtml.includes(attr),
+    ),
+    'duel.html and run.html rotate overlay has dialog aria attributes',
+  );
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

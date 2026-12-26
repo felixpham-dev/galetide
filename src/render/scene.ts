@@ -4,6 +4,7 @@ import { ARENA_RADIUS, bearingTo, type BroadsideSide, type DuelState, type Enemy
 import { qualityDpr, type DuelQualityTier } from '../sim/duelSettings.ts';
 import { LIGHTNING_RADIUS, LIGHTNING_TELEGRAPH, type Reef } from '../sim/hazards.ts';
 import { mulberry32 } from '../sim/rng.ts';
+import { RESIZE_DEBOUNCE_MS } from '../sim/viewportPolicy.ts';
 import {
   sampleStormField,
   STORM_FX_WIND_BASE,
@@ -249,6 +250,30 @@ function smooth01(t: number): number {
   return t * t * (3 - 2 * t);
 }
 
+export function readViewportSize(): {
+  width: number;
+  height: number;
+  source: 'visualViewport' | 'window';
+} {
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+  // Pinch-zoom scales visualViewport; keep layout px so renderer/camera match DOM HUD.
+  if (
+    vv &&
+    Math.abs(vv.scale - 1) < 0.01 &&
+    Number.isFinite(vv.width) &&
+    Number.isFinite(vv.height) &&
+    vv.width > 0 &&
+    vv.height > 0
+  ) {
+    return { width: vv.width, height: vv.height, source: 'visualViewport' };
+  }
+  return {
+    width: typeof window !== 'undefined' ? window.innerWidth : 1,
+    height: typeof window !== 'undefined' ? window.innerHeight : 1,
+    source: 'window',
+  };
+}
+
 export class GameView {
   readonly renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
@@ -361,6 +386,11 @@ export class GameView {
   private duelQualityTier: DuelQualityTier = 'high';
   private duelReduceMotion = false;
   private duelShakeScale = 1;
+  private resizeTimer: number | null = null;
+  private lastResizeWidth = 0;
+  private lastResizeHeight = 0;
+  private lastResizeDpr = 0;
+  private resizeCount = 0;
 
   constructor(canvas: HTMLCanvasElement, waves: WaveSet, visualSeed = 1) {
     this.waves = waves;
@@ -372,8 +402,12 @@ export class GameView {
       antialias: true,
       powerPreference: 'high-performance',
     });
+    const initialSize = readViewportSize();
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setSize(initialSize.width, initialSize.height);
+    this.lastResizeWidth = initialSize.width;
+    this.lastResizeHeight = initialSize.height;
+    this.lastResizeDpr = this.renderer.getPixelRatio();
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -384,7 +418,7 @@ export class GameView {
 
     this.camera = new THREE.PerspectiveCamera(
       62,
-      window.innerWidth / window.innerHeight,
+      initialSize.width / initialSize.height,
       0.3,
       5000,
     );
@@ -422,7 +456,51 @@ export class GameView {
       fog: false,
     });
 
-    window.addEventListener('resize', () => this.onResize());
+    window.addEventListener('resize', this.scheduleResize);
+    window.addEventListener('orientationchange', this.scheduleResize);
+    window.visualViewport?.addEventListener('resize', this.scheduleResize);
+  }
+
+  private readonly scheduleResize = (): void => {
+    if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
+    this.resizeTimer = window.setTimeout(() => {
+      this.resizeTimer = null;
+      this.onResize();
+    }, RESIZE_DEBOUNCE_MS);
+  };
+
+  getLayoutInfo(): {
+    canvas: { width: number; height: number; clientWidth: number; clientHeight: number };
+    renderer: { width: number; height: number; pixelRatio: number };
+    cameraAspect: number;
+    resizeCount: number;
+  } {
+    const canvas = this.renderer.domElement;
+    return {
+      canvas: {
+        width: canvas.width,
+        height: canvas.height,
+        clientWidth: canvas.clientWidth,
+        clientHeight: canvas.clientHeight,
+      },
+      renderer: {
+        width: canvas.width,
+        height: canvas.height,
+        pixelRatio: this.renderer.getPixelRatio(),
+      },
+      cameraAspect: this.camera.aspect,
+      resizeCount: this.resizeCount,
+    };
+  }
+
+  dispose(): void {
+    if (this.resizeTimer !== null) {
+      window.clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
+    window.removeEventListener('resize', this.scheduleResize);
+    window.removeEventListener('orientationchange', this.scheduleResize);
+    window.visualViewport?.removeEventListener('resize', this.scheduleResize);
   }
 
   private duelTierDpr(tier: DuelQualityTier): number {
@@ -436,8 +514,14 @@ export class GameView {
 
   private applyDuelQuality(): void {
     const dpr = this.duelTierDpr(this.duelQualityTier);
+    const size = readViewportSize();
     this.renderer.setPixelRatio(dpr);
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setSize(size.width, size.height);
+    this.camera.aspect = size.width / size.height;
+    this.camera.updateProjectionMatrix();
+    this.lastResizeWidth = size.width;
+    this.lastResizeHeight = size.height;
+    this.lastResizeDpr = dpr;
     const low = this.duelQualityTier === 'low';
     if (low !== this.duelLow) {
       this.duelLow = low;
@@ -461,7 +545,7 @@ export class GameView {
     }
     if (this.postfx) {
       this.postfx.setEnabled(wantPost);
-      this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
+      this.postfx.setSize(size.width, size.height, this.renderer.getPixelRatio());
     }
     this.syncPlumeSoft();
   }
@@ -629,12 +713,25 @@ export class GameView {
   }
 
   private onResize(): void {
-    this.camera.aspect = window.innerWidth / window.innerHeight;
+    const size = readViewportSize();
+    const dpr = this.duelTierDpr(this.duelQualityTier);
+    if (
+      Math.abs(size.width - this.lastResizeWidth) < 0.5 &&
+      Math.abs(size.height - this.lastResizeHeight) < 0.5 &&
+      dpr === this.lastResizeDpr
+    ) {
+      return;
+    }
+    this.resizeCount++;
+    this.lastResizeWidth = size.width;
+    this.lastResizeHeight = size.height;
+    this.lastResizeDpr = dpr;
+    this.camera.aspect = size.width / size.height;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(this.duelTierDpr(this.duelQualityTier));
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(size.width, size.height);
     if (this.postfx) {
-      this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderer.getPixelRatio());
+      this.postfx.setSize(size.width, size.height, this.renderer.getPixelRatio());
     }
     this.syncPlumeSoft();
   }
@@ -1333,8 +1430,9 @@ export class GameView {
     const local = this.tmpVec.set(x, y, z).applyMatrix4(this.camera.matrixWorldInverse);
     const infront = local.z < 0;
     const ndc = this.tmpVec2.set(x, y, z).project(this.camera);
-    const px = (ndc.x * 0.5 + 0.5) * window.innerWidth;
-    const py = (-ndc.y * 0.5 + 0.5) * window.innerHeight;
+    const size = readViewportSize();
+    const px = (ndc.x * 0.5 + 0.5) * size.width;
+    const py = (-ndc.y * 0.5 + 0.5) * size.height;
     const visible = infront && Math.abs(ndc.x) <= 0.95 && Math.abs(ndc.y) <= 0.95;
     return { x: px, y: py, visible, infront };
   }
