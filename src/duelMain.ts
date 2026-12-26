@@ -35,6 +35,7 @@ import {
 } from './sim/ladder.ts';
 import { dailySeed } from './sim/rng.ts';
 import { GHOST_HZ, encodeGhost, ghostAt, type Ghost, type GhostSample } from './sim/ghost.ts';
+import { TOUCH_RESTART_CONFIRM_MS, TouchControls, type TouchControl } from './sim/touchControls.ts';
 import {
   DUEL_DAILY_CASUAL_KEY,
   DUEL_DAILY_KEY,
@@ -157,6 +158,20 @@ const ids = {
   shakeFull: 'shake-full',
   soundRange: 'sound-range',
   soundVal: 'sound-val',
+  touchControls: 'touch-controls',
+  touchSteerLeft: 'touch-steer-left',
+  touchSteerRight: 'touch-steer-right',
+  touchThrottle: 'touch-throttle',
+  touchThrottleFill: 'touch-throttle-fill',
+  touchThrottleLabel: 'touch-throttle-label',
+  touchCasualControls: 'touch-casual-controls',
+  touchBoost: 'touch-boost',
+  touchBrake: 'touch-brake',
+  touchFire: 'touch-fire',
+  touchPause: 'touch-pause',
+  touchCamera: 'touch-camera',
+  touchCameraReset: 'touch-camera-reset',
+  touchRestart: 'touch-restart',
 } as const;
 function el(id: keyof typeof ids): HTMLElement {
   const found = document.getElementById(ids[id]);
@@ -177,6 +192,9 @@ const seed =
 const isDaily = !isRun && seed === todaySeed;
 const lowOverride = params.get('low') === '1';
 const coarsePointer = window.matchMedia('(pointer: coarse)').matches;
+const touchCapable = coarsePointer || (navigator.maxTouchPoints ?? 0) > 0;
+const touchControls = new TouchControls();
+let touchRestartTimer: number | null = null;
 const gateProbe = readDeviceGateProbe();
 const bundleSrc = (() => {
   try {
@@ -261,7 +279,7 @@ let fireQueuedDouble = false;
 let fireHeld = false;
 let fireHoldStart = 0;
 let fireChargeReadySent = false;
-let holdSource: 'key' | 'pointer' | null = null;
+let holdSource: 'key' | 'pointer' | 'touch' | null = null;
 let holdPointerId: number | null = null;
 let sinkTimer = 0;
 let sinkAudioPending = false;
@@ -820,12 +838,53 @@ function updateRunHud(): void {
   el('runBest').textContent = `BEST ${runBest}/${RUN_LENGTH} · STREAK ${runStreak}`;
 }
 
+function clearTouchRestartTimer(): void {
+  if (touchRestartTimer !== null) {
+    clearTimeout(touchRestartTimer);
+    touchRestartTimer = null;
+  }
+}
+
+function syncTouchUi(): void {
+  if (!touchCapable) return;
+  const snap = touchControls.snapshot();
+  const held = new Set(snap.controls);
+  el('touchSteerLeft').classList.toggle('active', held.has('steer-left'));
+  el('touchSteerRight').classList.toggle('active', held.has('steer-right'));
+  el('touchBoost').classList.toggle('active', held.has('boost'));
+  el('touchBrake').classList.toggle('active', held.has('brake'));
+  el('touchFire').classList.toggle('active', held.has('fire'));
+  const standard = snap.scheme === 'standard';
+  el('touchThrottle').hidden = !standard;
+  el('touchCasualControls').hidden = standard;
+  const restart = el('touchRestart');
+  restart.textContent = snap.restartArmed ? 'CONFIRM?' : 'RESTART';
+  restart.setAttribute('aria-label', snap.restartArmed ? 'Confirm restart' : 'Restart');
+  const pct = Math.round(Math.max(0, Math.min(1, snap.throttle ?? 0.5)) * 100);
+  el('touchThrottleFill').style.width = `${pct}%`;
+  el('touchThrottleLabel').textContent = `${pct}%`;
+}
+
+function cancelTouchInput(reason: string): void {
+  touchControls.cancelAll(reason);
+  clearTouchRestartTimer();
+  syncTouchUi();
+}
+
 function cancelHold(): void {
+  const source = holdSource;
+  const pointerId = holdPointerId;
   holdSource = null;
   holdPointerId = null;
   fireHeld = false;
   fireHoldStart = 0;
   fireChargeReadySent = false;
+  if (source === 'key') touchControls.cancelExternalFire('key');
+  else if (source === 'pointer') touchControls.cancelExternalFire('mouse');
+  else if (source === 'touch' && pointerId !== null) {
+    touchControls.cancel(pointerId);
+    syncTouchUi();
+  }
 }
 
 let frameAcc = 0;
@@ -866,6 +925,10 @@ function startStage(initial = false): void {
   fireQueued = false;
   fireQueuedDouble = false;
   cancelHold();
+  clearTouchRestartTimer();
+  touchControls.reset();
+  touchControls.setScheme(duel.playerCasual ? 'casual' : 'standard');
+  syncTouchUi();
   sinkTimer = 0;
   sinkAudioPending = false;
   raceTime = 0;
@@ -1097,6 +1160,7 @@ function showResult(): void {
   const win = duel.outcome === 'win';
   flushPendingQuality();
   cancelHold();
+  cancelTouchInput('overlay');
   sinkAudioPending = false;
   fireQueued = false;
   fireQueuedDouble = false;
@@ -1529,6 +1593,7 @@ function togglePause(): void {
     flushPendingQuality();
     keys.clear();
     cancelHold();
+    cancelTouchInput('pause');
     fireQueued = false;
     fireQueuedDouble = false;
     if (!isRun) hideCoachLine();
@@ -1540,23 +1605,31 @@ function togglePause(): void {
   }
 }
 
-function startHold(source: 'key' | 'pointer', pointerId?: number): void {
-  if (phase !== 'racing' || paused || holdSource !== null) return;
+function startHold(source: 'key' | 'pointer' | 'touch', pointerId?: number): boolean {
+  if (phase !== 'racing' || paused || holdSource !== null) return false;
+  const now = performance.now();
+  if (source === 'key' || source === 'pointer') {
+    if (!touchControls.startExternalFire(source === 'key' ? 'key' : 'mouse', now)) return false;
+  }
   holdSource = source;
-  holdPointerId = source === 'pointer' ? (pointerId ?? null) : null;
+  holdPointerId = source === 'key' ? null : (pointerId ?? null);
   fireHeld = true;
-  fireHoldStart = performance.now();
+  fireHoldStart = now;
   fireChargeReadySent = false;
+  return true;
 }
 
-function releaseFire(durationMs: number, source: 'key' | 'pointer', pointerId?: number): void {
+function releaseFire(durationMs: number, source: 'key' | 'pointer' | 'touch', pointerId?: number): void {
   if (!fireHeld) return;
   if (holdSource !== source) return;
-  if (source === 'pointer' && holdPointerId !== (pointerId ?? null)) return;
+  if ((source === 'pointer' || source === 'touch') && holdPointerId !== (pointerId ?? null)) return;
   holdSource = null;
   holdPointerId = null;
   fireHeld = false;
   fireChargeReadySent = false;
+  const now = performance.now();
+  if (source === 'key') touchControls.releaseExternalFire('key', now);
+  else if (source === 'pointer') touchControls.releaseExternalFire('mouse', now);
   if (phase === 'racing' && !paused) {
     const doubleShot = durationMs >= DOUBLE_HOLD_TIME * 1000;
     fireQueued = true;
@@ -1668,6 +1741,14 @@ function bindInput(): void {
   window.addEventListener('blur', () => {
     keys.clear();
     cancelHold();
+    cancelTouchInput('blur');
+    fireQueued = false;
+    fireQueuedDouble = false;
+  });
+  window.addEventListener('orientationchange', () => {
+    keys.clear();
+    cancelHold();
+    cancelTouchInput('orientation');
     fireQueued = false;
     fireQueuedDouble = false;
   });
@@ -1676,13 +1757,14 @@ function bindInput(): void {
     audio.start();
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
-    if (target && target.closest('button, a, .overlay, input, select, textarea, label')) return;
+    if (target && target.closest('button, a, .overlay, input, select, textarea, label, .touch-controls')) return;
     if (trySkipTransition()) {
       e.preventDefault();
       return;
     }
+    if (e.pointerType !== 'mouse') return;
     if (phase !== 'racing' || paused) return;
-    startHold('pointer', e.pointerId);
+    if (!startHold('pointer', e.pointerId)) return;
     try {
       (e.target as Element | null)?.setPointerCapture?.(e.pointerId);
     } catch {
@@ -1789,17 +1871,186 @@ function bindInput(): void {
   });
 }
 
+function isTouchControl(value: string | undefined): value is TouchControl {
+  return (
+    value === 'steer-left' ||
+    value === 'steer-right' ||
+    value === 'throttle' ||
+    value === 'boost' ||
+    value === 'brake' ||
+    value === 'fire'
+  );
+}
+
+function updateTouchThrottleFromX(clientX: number): void {
+  const rect = el('touchThrottle').getBoundingClientRect();
+  if (rect.width <= 0) return;
+  touchControls.setThrottle((clientX - rect.left) / rect.width);
+  syncTouchUi();
+}
+
+function handleTouchRestart(): void {
+  if (paused || phase === 'refit') return;
+  if (!touchControls.requestRestart(performance.now())) {
+    syncTouchUi();
+    clearTouchRestartTimer();
+    touchRestartTimer = window.setTimeout(() => {
+      touchRestartTimer = null;
+      if (touchControls.cancelRestart()) syncTouchUi();
+    }, TOUCH_RESTART_CONFIRM_MS + 1);
+    return;
+  }
+  clearTouchRestartTimer();
+  cancelHold();
+  cancelTouchInput('restart');
+  if (isRun) {
+    if (phase === 'countdown' || phase === 'racing') startStage(phase === 'countdown');
+    else if (phase === 'over') restart();
+  } else {
+    restart();
+  }
+}
+
+function bindTouchControls(): void {
+  const root = el('touchControls');
+  root.hidden = !touchCapable;
+  if (!touchCapable) return;
+
+  root.addEventListener('contextmenu', (e) => e.preventDefault());
+  el('canvas').addEventListener('contextmenu', (e) => e.preventDefault());
+  root.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.touch-btn, .touch-throttle-slider')) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  });
+
+  root.addEventListener('pointerdown', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    audio.start();
+
+    const actionBtn = target.closest<HTMLElement>('.touch-top-btn');
+    if (actionBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      actionBtn.blur();
+      if (actionBtn.id === ids.touchPause) {
+        togglePause();
+      } else if (actionBtn.id === ids.touchCamera) {
+        if (phase === 'racing' && !paused) {
+          touchControls.pulseCamera();
+          cycleCamera();
+          syncTouchUi();
+        }
+      } else if (actionBtn.id === ids.touchCameraReset) {
+        if (phase === 'racing' && !paused) {
+          camMode = 'chase';
+          camLook = 0;
+          camZoom = 1;
+          view.setDuelCamera(camMode, camLook, camZoom);
+          showToast('CAMERA: CHASE');
+        }
+      } else if (actionBtn.id === ids.touchRestart) {
+        handleTouchRestart();
+      }
+      return;
+    }
+
+    if (target.closest('#touch-throttle')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!touchControls.claim(e.pointerId, 'throttle', performance.now())) return;
+      try {
+        el('touchThrottle').setPointerCapture?.(e.pointerId);
+      } catch {
+        // Capture is best-effort; pointercancel/lostpointercapture still cancel.
+      }
+      updateTouchThrottleFromX(e.clientX);
+      return;
+    }
+
+    const controlEl = target.closest<HTMLElement>('[data-touch-control]');
+    const control = controlEl?.dataset.touchControl;
+    if (!controlEl || !isTouchControl(control) || control === 'throttle') return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (control === 'fire') {
+      if (phase !== 'racing' || paused) return;
+      if (!touchControls.claim(e.pointerId, 'fire', performance.now())) return;
+      if (!startHold('touch', e.pointerId)) {
+        touchControls.cancel(e.pointerId);
+        syncTouchUi();
+        return;
+      }
+      try {
+        controlEl.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Capture is best-effort; pointercancel/lostpointercapture still cancel.
+      }
+      syncTouchUi();
+      return;
+    }
+
+    if (!touchControls.claim(e.pointerId, control, performance.now())) return;
+    try {
+      controlEl.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Capture is best-effort; pointercancel/lostpointercapture still cancel.
+    }
+    syncTouchUi();
+  });
+
+  root.addEventListener('pointermove', (e) => {
+    if (touchControls.controlOf(e.pointerId) !== 'throttle') return;
+    e.preventDefault();
+    e.stopPropagation();
+    updateTouchThrottleFromX(e.clientX);
+  });
+
+  root.addEventListener('pointerup', (e) => {
+    const control = touchControls.controlOf(e.pointerId);
+    if (control === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const released = touchControls.release(e.pointerId, performance.now());
+    if (released?.control === 'fire') releaseFire(released.durationMs, 'touch', e.pointerId);
+    syncTouchUi();
+  });
+
+  const cancelPointer = (e: PointerEvent): void => {
+    const control = touchControls.controlOf(e.pointerId);
+    if (control === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    touchControls.cancel(e.pointerId);
+    if (control === 'fire' && holdSource === 'touch' && holdPointerId === e.pointerId) {
+      cancelHold();
+    } else {
+      syncTouchUi();
+    }
+  };
+  root.addEventListener('pointercancel', cancelPointer);
+  root.addEventListener('lostpointercapture', cancelPointer, true);
+}
+
 async function init(): Promise<void> {
   await loadIncomingChallenge();
   applyComfort();
   audio.setVolume(soundVolume / 100);
   updatePauseUI();
   bindInput();
+  bindTouchControls();
   restart(true);
 
   if (params.get('debug') === '1') {
     (window as unknown as { __galetideDebug?: unknown }).__galetideDebug = {
-      snapshot: () => ({
+      snapshot: () => {
+        const touch = touchControls.snapshot();
+        return {
         mode: isRun ? 'run' : 'duel',
         seed,
         isDaily,
@@ -1887,7 +2138,15 @@ async function init(): Promise<void> {
           gate: { mobile: isMobileGate(gateProbe), desktopOverride: gateProbe.desktopParam === '1' },
           bundle: { src: bundleSrc },
         },
-      }),
+        touch: {
+          overlay:
+            touchCapable &&
+            !el('touchControls').hidden &&
+            getComputedStyle(el('touchControls')).display !== 'none',
+          ...touch,
+        },
+        };
+      },
       perf: () => ({
         calls: view.renderer.info.render.calls,
         triangles: view.renderer.info.render.triangles,
@@ -1918,6 +2177,16 @@ async function init(): Promise<void> {
       setHull: (ph: number, eh: number) => {
         duel.player.hull = ph;
         duel.enemy.hull = eh;
+      },
+      setShips: (px: number, pz: number, pyaw: number, ex: number, ez: number, eyaw: number) => {
+        if (![px, pz, pyaw, ex, ez, eyaw].every(Number.isFinite)) return false;
+        duel.player.x = px;
+        duel.player.z = pz;
+        duel.player.yaw = pyaw;
+        duel.enemy.x = ex;
+        duel.enemy.z = ez;
+        duel.enemy.yaw = eyaw;
+        return true;
       },
       setReloads: (pp: number, ps: number, ep: number, es: number) => {
         duel.player.reloadPort = pp;
@@ -1960,6 +2229,7 @@ async function init(): Promise<void> {
     if (document.hidden) {
       keys.clear();
       cancelHold();
+      cancelTouchInput('hidden');
       fireQueued = false;
       fireQueuedDouble = false;
       hideCoachLine();
@@ -2024,22 +2294,28 @@ async function init(): Promise<void> {
           if (phase === 'countdown') {
             handleEvents(stepDuel(duel, { throttle: 0, rudder: 0, fire: false, frozen: true }, DUEL_FIXED_DT));
           } else if (phase === 'racing') {
-            const up = keys.has('KeyW') || keys.has('ArrowUp');
-            const down = keys.has('KeyS') || keys.has('ArrowDown');
+            const touchThrottle = touchControls.throttle();
+            const keyUp = keys.has('KeyW') || keys.has('ArrowUp');
+            const keyDown = keys.has('KeyS') || keys.has('ArrowDown');
             if (duel.playerCasual) {
+              const up = keyUp || touchThrottle === 1;
+              const down = keyDown || touchThrottle === 0;
               const goal = down ? 0 : up ? 1 : 0.5;
               const rate = goal > throttleTarget ? 4.0 : 5.0;
               const delta = goal - throttleTarget;
               const step = rate * DUEL_FIXED_DT;
               throttleTarget += Math.abs(delta) <= step ? delta : Math.sign(delta) * step;
               throttleTarget = Math.max(0, Math.min(1, throttleTarget));
+            } else if (touchThrottle !== null && !keyUp && !keyDown) {
+              throttleTarget = Math.max(0, Math.min(1, touchThrottle));
             } else {
-              if (up) throttleTarget = Math.min(1, throttleTarget + 1.4 * DUEL_FIXED_DT);
-              if (down) throttleTarget = Math.max(0, throttleTarget - 1.8 * DUEL_FIXED_DT);
+              if (keyUp) throttleTarget = Math.min(1, throttleTarget + 1.4 * DUEL_FIXED_DT);
+              if (keyDown) throttleTarget = Math.max(0, throttleTarget - 1.8 * DUEL_FIXED_DT);
             }
-            let rudder = 0;
+            let rudder: number = touchControls.steer();
             if (keys.has('KeyA') || keys.has('ArrowLeft')) rudder += 1;
             if (keys.has('KeyD') || keys.has('ArrowRight')) rudder -= 1;
+            rudder = Math.max(-1, Math.min(1, rudder));
             const fire = fireQueued;
             const doubleShot = fireQueuedDouble;
             fireQueued = false;

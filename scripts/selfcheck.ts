@@ -1,4 +1,10 @@
 import assert from 'node:assert/strict';
+import {
+  TouchControls,
+  TOUCH_DOUBLE_HOLD_MS,
+  TOUCH_RESTART_CONFIRM_MS,
+  controlRole,
+} from '../src/sim/touchControls.ts';
 import { mulberry32, hashSeed, dailySeed } from '../src/sim/rng.ts';
 import {
   makeDuelWaveSet,
@@ -108,6 +114,7 @@ import {
   BALL_DAMAGE,
   DOUBLE_GUNS,
   DOUBLE_DAMAGE,
+  DOUBLE_HOLD_TIME,
   DOUBLE_RELOAD,
   LOW_HULL_TEMPEST,
   LOW_HULL_RELOAD_MULT,
@@ -3868,6 +3875,153 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     setQualityPreference(pref, 'auto', 20000) === null && pref.tier === 'medium' && pref.cooldownUntil === 20000,
     'switching back to auto keeps current tier',
   );
+}
+
+// --- touch controls ---
+{
+  ok(TOUCH_DOUBLE_HOLD_MS === DOUBLE_HOLD_TIME * 1000, 'touch double-hold threshold matches DOUBLE_HOLD_TIME');
+  ok(TOUCH_RESTART_CONFIRM_MS === 1500, 'touch restart confirm window is 1500ms');
+  ok(controlRole('steer-left') === 'steer' && controlRole('steer-right') === 'steer', 'both steer buttons share steer role');
+  ok(controlRole('throttle') === 'throttle' && controlRole('boost') === 'throttle' && controlRole('brake') === 'throttle', 'throttle controls share throttle role');
+  ok(controlRole('fire') === 'fire', 'fire control role');
+
+  const tc = new TouchControls();
+  let s = tc.snapshot();
+  ok(s.scheme === 'standard' && s.steer === 0 && s.throttle === null && !s.fireHeld && s.pointers === 0, 'touch initial snapshot neutral');
+  ok(tc.claim(1, 'steer-left', 100), 'claim steer-left');
+  ok(tc.snapshot().steer === 1 && tc.controlOf(1) === 'steer-left', 'steer-left gives +1');
+  ok(tc.claim(2, 'steer-right', 100), 'claim steer-right simultaneously with other pointer');
+  ok(tc.snapshot().steer === 0 && tc.snapshot().pointers === 2, 'both steer buttons cancel to neutral');
+  ok(!tc.claim(3, 'steer-left', 100), 'duplicate steer-left control rejected');
+  ok(!tc.claim(1, 'fire', 100), 'one pointer one role enforced');
+  ok(tc.release(2, 180)?.control === 'steer-right' && tc.snapshot().steer === 1, 'releasing right restores left steer');
+  ok(tc.release(1, 190)?.fireShot === 'none' && tc.snapshot().steer === 0, 'releasing steer returns neutral');
+  ok(tc.release(99, 200) === null, 'unclaimed pointerup ignored');
+
+  ok(tc.setThrottle(0.4) === 0.4 && tc.snapshot().throttle === 0.4, 'standard throttle set');
+  ok(tc.setThrottle(1.7) === 1 && tc.setThrottle(-2) === 0, 'standard throttle clamps to [0,1]');
+  ok(
+    tc.setThrottle(0.4) === 0.4 &&
+      tc.setThrottle(Number.NaN) === 0.4 &&
+      tc.snapshot().throttle === 0.4,
+    'standard throttle ignores non-finite and keeps previous',
+  );
+  ok(tc.claim(4, 'throttle', 0), 'standard throttle pointer claimed');
+  ok(!tc.claim(5, 'throttle', 0), 'second throttle pointer rejected');
+  ok(!tc.claim(5, 'boost', 0) && !tc.claim(5, 'brake', 0), 'casual controls rejected in standard scheme');
+  tc.setThrottle(0.8);
+  tc.release(4, 50);
+  ok(tc.snapshot().throttle === 0.8, 'standard throttle persists after release');
+  ok(tc.claim(4, 'throttle', 60) && tc.release(4, 70) !== null, 'standard throttle can be reclaimed');
+
+  tc.setScheme('casual');
+  ok(tc.snapshot().scheme === 'casual' && tc.snapshot().throttle === null, 'casual throttle neutral until button held');
+  ok(tc.claim(10, 'boost', 0) && tc.snapshot().throttle === 1, 'casual boost gives throttle 1');
+  ok(!tc.claim(11, 'brake', 0), 'casual boost/brake share throttle role');
+  ok(!tc.claim(12, 'throttle', 0), 'standard slider rejected in casual scheme');
+  tc.release(10, 100);
+  ok(tc.snapshot().throttle === null, 'casual boost release returns cruise');
+  ok(tc.claim(11, 'brake', 120) && tc.snapshot().throttle === 0, 'casual brake gives throttle 0');
+  tc.release(11, 150);
+  ok(tc.snapshot().throttle === null, 'casual brake release returns cruise');
+  tc.setScheme('standard');
+  ok(tc.snapshot().throttle === 0.8, 'standard throttle value survives scheme round-trip');
+
+  const sc = new TouchControls();
+  sc.setScheme('casual');
+  ok(sc.claim(1, 'boost', 0) && sc.claim(2, 'steer-left', 0) && sc.claim(3, 'fire', 0), 'casual multi-role pointer claims');
+  sc.setScheme('standard');
+  ok(sc.controlOf(1) === null && sc.controlOf(2) === 'steer-left' && sc.controlOf(3) === 'fire', 'scheme switch drops throttle-role pointers only');
+
+  const fc = new TouchControls();
+  ok(fc.claim(1, 'fire', 1000), 'touch fire claim');
+  const tap = fc.release(1, 1449);
+  ok(tap?.fireShot === 'single' && tap.durationMs === 449 && !fc.snapshot().fireHeld, '449ms hold releases single');
+  ok(fc.claim(2, 'fire', 2000), 'second fire pointer claim after release');
+  const hold = fc.release(2, 2450);
+  ok(hold?.fireShot === 'double' && hold.durationMs === 450, '450ms hold boundary releases double');
+  ok(fc.claim(3, 'fire', 3000), 'fire claim before cancel');
+  ok(!fc.claim(4, 'fire', 3010), 'second simultaneous fire pointer rejected');
+  ok(fc.cancel(3) && fc.snapshot().fireHeld === false && fc.snapshot().fireOwner === null, 'fire cancel drops hold without shot');
+  ok(fc.release(3, 3500) === null, 'release after cancel ignored (no queued shot)');
+  ok(fc.claim(5, 'fire', 4000) && fc.release(5, 3900)?.fireShot === 'single', 'negative hold duration clamps to single');
+  ok(!fc.claim(Number.NaN, 'fire', 0) && fc.claim(6, 'steer-left', Number.NaN), 'invalid pointer id rejected, non-finite clock sanitized');
+  ok(fc.snapshot().steer === 1, 'steer claim with non-finite clock still works');
+  fc.release(6, 0);
+  ok(fc.claim(7, 'fire', Number.NaN) && fc.snapshot().holdStartedAt === 0, 'fire claim with non-finite clock starts at 0');
+  ok(fc.release(7, 450)?.fireShot === 'double', 'non-finite clock sanitized to 0 for duration');
+
+  ok(fc.startExternalFire('key', 6000), 'keyboard fire owns hold');
+  s = fc.snapshot();
+  ok(s.fireHeld && s.fireOwner === 'key' && s.holdStartedAt === 6000, 'snapshot reports keyboard fire owner');
+  ok(!fc.claim(8, 'fire', 6010), 'touch fire ignored while keyboard owns fire');
+  ok(!fc.startExternalFire('mouse', 6020), 'second source mouse not promoted while key owns fire');
+  ok(fc.releaseExternalFire('mouse', 6100) === null, 'non-owner release ignored');
+  ok(!fc.release(8, 6100), 'unclaimed touch pointer not promoted on key release');
+  const keyRel = fc.releaseExternalFire('key', 6450);
+  ok(keyRel?.fireShot === 'double' && keyRel.durationMs === 450 && !fc.snapshot().fireHeld, 'keyboard release resolves exactly once');
+  ok(fc.startExternalFire('mouse', 7000) && !fc.claim(9, 'fire', 7010), 'mouse fire blocks touch fire');
+  ok(fc.cancelExternalFire('mouse') && !fc.snapshot().fireHeld, 'mouse fire cancel clears owner');
+  ok(fc.claim(9, 'fire', 8000) && !fc.startExternalFire('key', 8010), 'keyboard source rejected while touch owns fire');
+  fc.release(9, 8100);
+
+  const cc = new TouchControls();
+  cc.setScheme('casual');
+  cc.setThrottle(0.25);
+  cc.claim(1, 'steer-left', 10);
+  cc.claim(2, 'boost', 10);
+  cc.claim(3, 'fire', 10);
+  ok(cc.snapshot().steer === 1 && cc.snapshot().throttle === 1 && cc.snapshot().fireHeld, 'three simultaneous controls active');
+  ok(cc.cancelAll('pause') === 3, 'cancelAll reports cleared touch pointers');
+  s = cc.snapshot();
+  ok(s.steer === 0 && s.throttle === null && !s.fireHeld && s.pointers === 0 && s.controls.length === 0, 'cancelAll clears all touch state');
+  ok(cc.cancelAll('pause') === 0 && cc.release(3, 20) === null, 'cancelAll is idempotent and queues no shot');
+  cc.startExternalFire('key', 30);
+  ok(cc.cancelAll('blur') === 1 && !cc.snapshot().fireHeld, 'cancelAll also drops external fire owner');
+  cc.setScheme('standard');
+  cc.setThrottle(0.6);
+  cc.claim(4, 'steer-left', 40);
+  cc.claim(5, 'fire', 40);
+  ok(cc.cancelAll('hidden') === 2 && cc.snapshot().steer === 0 && !cc.snapshot().fireHeld, 'cancelAll clears pointers');
+  ok(cc.snapshot().throttle === 0.6, 'cancelAll preserves persistent standard throttle');
+  ok(cc.claim(4, 'steer-left', 50) && cc.snapshot().steer === 1, 'controls reclaimable after cancelAll');
+  cc.cancelAll('reset');
+  ok(cc.snapshot().steer === 0, 'reclaimable controls stay cleared after second cancelAll');
+
+  const rc = new TouchControls();
+  rc.setScheme('casual');
+  rc.setThrottle(0.9);
+  rc.claim(1, 'boost', 0);
+  rc.startExternalFire('key', 0);
+  rc.requestRestart(0);
+  rc.reset();
+  s = rc.snapshot();
+  ok(s.controls.length === 0 && !s.fireHeld && !s.restartArmed && s.throttle === null, 'reset clears pointers, external fire, restart arm and throttle');
+  rc.setScheme('standard');
+  ok(rc.snapshot().throttle === null, 'reset clears persistent standard throttle');
+
+  const ac = new TouchControls();
+  ok(!ac.requestRestart(1000) && ac.snapshot().restartArmed, 'first restart tap arms confirmation');
+  ok(!ac.requestRestart(2501) && ac.snapshot().restartArmed, 'restart arm expires after 1500ms and re-arms');
+  ok(ac.requestRestart(4001) && !ac.snapshot().restartArmed, 'restart confirms at 1500ms boundary');
+  ok(!ac.requestRestart(5000) && ac.snapshot().restartArmed, 'restart re-arms after a confirmed attempt');
+  ok(ac.cancelRestart() && !ac.snapshot().restartArmed && !ac.cancelRestart(), 'cancelRestart clears once');
+  ac.requestRestart(6000);
+  ok(ac.cancelAll('pause') === 0 && !ac.snapshot().restartArmed, 'cancelAll clears restart arm');
+  ok(!ac.requestRestart(7000) && ac.requestRestart(7100) && !ac.snapshot().restartArmed, 'cancel-free arm/confirm sequence');
+
+  const cam = new TouchControls();
+  ok(cam.pulseCamera() === 1 && cam.pulseCamera() === 2 && cam.snapshot().cameraCycle === 2, 'camera pulse counter');
+  ok(cam.isHeld('fire') === false && cam.isHeld('steer-left') === false, 'isHeld false when idle');
+  cam.claim(1, 'steer-left', 0);
+  ok(cam.isHeld('steer-left') === true && cam.snapshot().controls[0] === 'steer-left', 'isHeld reflects active control');
+
+  const bad = new TouchControls();
+  bad.setScheme('bogus' as 'standard');
+  ok(bad.snapshot().scheme === 'standard', 'invalid scheme ignored');
+  ok(!bad.claim(1, 'bogus' as 'fire', 0), 'unknown control rejected');
+  ok(controlRole('nope' as 'fire') === 'menu', 'controlRole falls back to menu for unknown control');
+  ok(bad.steer() === 0 && bad.throttle() === null, 'scalar touch accessors neutral when idle');
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);
