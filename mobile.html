@@ -4,8 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#0a1219" />
-    <meta name="description" content="GALETIDE is a desktop-only storm-ocean duel. A phone version is planned." />
-    <title>GALETIDE — Desktop Only</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-180.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="GALETIDE" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta
+      name="description"
+      content="GALETIDE couldn't start. This page explains how to get the storm-ocean game running again."
+    />
+    <title>GALETIDE — Can't Start</title>
     <style>
       :root { color-scheme: dark; }
       * { box-sizing: border-box; }
@@ -14,7 +23,8 @@
         min-height: 100dvh;
         display: grid;
         place-items: center;
-        padding: 24px;
+        padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right))
+          max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
         font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
         background:
           radial-gradient(ellipse at 50% 0%, rgba(111, 227, 242, 0.12), transparent 55%),
@@ -43,13 +53,47 @@
       h1 {
         margin: 16px 0 10px;
         font-size: 28px;
-        letter-spacing: 0.08em;
+        letter-spacing: 0.06em;
       }
       p {
         margin: 0 0 12px;
         font-size: 15px;
         line-height: 1.55;
         color: #a8c1cc;
+      }
+      #fallback-reason {
+        color: #e8f2f8;
+        min-height: 48px;
+      }
+      .actions {
+        display: grid;
+        gap: 10px;
+        margin: 20px 0 8px;
+      }
+      .actions a {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 46px;
+        padding: 10px 16px;
+        border-radius: 10px;
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-decoration: none;
+      }
+      .actions a.primary {
+        color: #0a1219;
+        background: linear-gradient(180deg, #ffd166, #ff9a3d);
+      }
+      .actions a.secondary {
+        color: #cfe3ec;
+        border: 1px solid rgba(111, 227, 242, 0.35);
+        background: rgba(9, 22, 32, 0.8);
+      }
+      .actions a:focus-visible {
+        outline: 2px solid #6fe3f2;
+        outline-offset: 3px;
       }
       .hint {
         margin-top: 18px;
@@ -62,14 +106,67 @@
   </head>
   <body>
     <main>
-      <span class="badge">DESKTOP ONLY</span>
-      <h1>Open GALETIDE on a computer</h1>
-      <p>
-        Broadside Duel controls need a keyboard and mouse (or trackpad), so the game is not
-        available on phones or tablets yet.
+      <span class="badge">FALLBACK</span>
+      <h1>GALETIDE couldn't start</h1>
+      <p id="fallback-reason">This browser couldn't start the game. GALETIDE needs WebGL2.</p>
+      <div class="actions">
+        <a id="retry-link" class="primary" href="/duel">Try again</a>
+        <a class="secondary" href="/duel">Broadside Duel</a>
+        <a class="secondary" href="/run">Storm Run</a>
+      </div>
+      <p class="hint">
+        If it keeps failing: update your browser, enable hardware acceleration, or try a recent
+        Chrome / Safari. On a phone or tablet, turn to landscape for the full touch controls.
       </p>
-      <p>Please come back on a desktop browser.</p>
-      <p class="hint">A phone version is planned for later.</p>
     </main>
+    <script>
+      (() => {
+        const params = new URLSearchParams(location.search);
+        const reason = params.get('reason');
+        const slot = document.getElementById('fallback-reason');
+        if (slot) {
+          slot.textContent =
+            reason === 'webgl2'
+              ? "WebGL2 isn't available. Update your browser or enable hardware acceleration, then try again."
+              : reason === 'load'
+                ? "The game files couldn't load. Check your connection, then try again."
+                : reason === 'init'
+                  ? "The game couldn't start. Try again, or open it with ?low=1 for the lighter renderer."
+                  : "This browser couldn't start the game. GALETIDE needs WebGL2.";
+        }
+        const retry = params.get('retry');
+        const link = document.getElementById('retry-link');
+        if (
+          retry &&
+          link &&
+          retry.length <= 4500 &&
+          retry.startsWith('/') &&
+          !retry.startsWith('//') &&
+          !/[\u0000-\u001f\u007f\s<>"'`\\]/.test(retry)
+        ) {
+          try {
+            const rawPath = retry.split(/[?#]/)[0] || '';
+            const decodedPath = decodeURIComponent(rawPath);
+            const u = new URL(retry, location.origin);
+            const path = u.pathname.replace(/\/+$/, '');
+            if (
+              !rawPath.split('/').includes('..') &&
+              !decodedPath.split('/').includes('..') &&
+              !decodedPath.includes('\\') &&
+              u.origin === location.origin &&
+              (u.protocol === 'http:' || u.protocol === 'https:') &&
+              !u.username &&
+              !u.password &&
+              (path === '/duel' || path === '/run')
+            ) {
+              const target = path + u.search + u.hash;
+              if (target.length <= 4500 && u.hash.replace(/^#/, '').length <= 4000) link.href = target;
+            }
+          } catch (e) {
+            // Keep the default /duel retry link.
+          }
+        }
+      })();
+    </script>
   </body>
 </html>

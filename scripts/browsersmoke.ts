@@ -12,13 +12,17 @@ const DEFAULT_OUT = join(REPO_ROOT, 'docs/captures/mobile/smoke');
 const SEED = '20261215';
 const PHONE_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
+const IPHONE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 const DESKTOP_UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-const MOBILE_TITLE = 'GALETIDE — Desktop Only';
+const MOBILE_TITLE = "GALETIDE — Can't Start";
+const MOBILE_H1 = "GALETIDE couldn't start";
 
 type ProfileName =
   | 'phone'
   | 'phone-landscape'
+  | 'phone-ios'
   | 'phone-small'
   | 'phone-430'
   | 'phone-568'
@@ -26,7 +30,7 @@ type ProfileName =
   | 'tablet'
   | 'tablet-landscape'
   | 'desktop';
-type LaneKind = 'gate' | 'game' | 'notice';
+type LaneKind = 'game' | 'notice' | 'fallback';
 type M1Scenario =
   | 'layout'
   | 'duel-touch'
@@ -57,7 +61,15 @@ type M1Scenario =
   | 'm4-loop'
   | 'm4-context'
   | 'm4-memory'
-  | 'm4-desktop';
+  | 'm4-desktop'
+  | 'm5-mobile-entry'
+  | 'm5-tablet-entry'
+  | 'm5-phone-challenge'
+  | 'm5-fallback-webgl2'
+  | 'm5-fallback-init'
+  | 'm5-onboarding-help'
+  | 'm5-run-touch-help'
+  | 'm5-pwa-mobile';
 
 interface LaneSpec {
   name: string;
@@ -69,6 +81,9 @@ interface LaneSpec {
   desktopOverride?: boolean;
   scenario?: M1Scenario;
   preScript?: string;
+  expectedQuery?: string[];
+  fallbackReason?: 'webgl2' | 'load' | 'init';
+  expectGameChunk?: boolean;
 }
 
 const AUDIO_STUB_SCRIPT = `(() => {
@@ -294,23 +309,39 @@ const NO_HDR_SCRIPT = `(() => {
     };
   } catch {}
 })()`;
+const NO_WEBGL2_SCRIPT = `(() => {
+  try {
+    const orig = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+      if (type === 'webgl2' || (typeof type === 'string' && type.startsWith('webgl2'))) return null;
+      return orig.call(this, type, ...rest);
+    };
+  } catch {}
+})()`;
+const MUTATION_OBSERVER_FAIL_SCRIPT = `(() => {
+  try {
+    window.MutationObserver = function () {
+      throw new Error('m5 injected init failure');
+    };
+  } catch {}
+})()`;
 
 const LANES: LaneSpec[] = [
   {
-    name: 'phone-duel-gate',
-    kind: 'gate',
+    name: 'phone-duel-entry',
+    kind: 'game',
     profile: 'phone',
-    path: '/duel',
-    expectPath: '/mobile',
-    screenshot: 'm0-phone-duel-mobile.png',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm0-phone-duel-entry.png',
   },
   {
-    name: 'phone-run-gate',
-    kind: 'gate',
+    name: 'phone-run-entry',
+    kind: 'game',
     profile: 'phone',
-    path: '/run',
-    expectPath: '/mobile',
-    screenshot: 'm0-phone-run-mobile.png',
+    path: `/run?debug=1&seed=${SEED}`,
+    expectPath: '/run',
+    screenshot: 'm0-phone-run-entry.png',
   },
   {
     name: 'phone-desktop-override',
@@ -660,6 +691,94 @@ const LANES: LaneSpec[] = [
     screenshot: 'm4-desktop-1280x720.png',
     scenario: 'm4-desktop',
   },
+  {
+    name: 'm5-mobile-entry',
+    kind: 'game',
+    profile: 'phone-ios',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm5-mobile-entry-844x390.png',
+    scenario: 'm5-mobile-entry',
+  },
+  {
+    name: 'm5-root-entry',
+    kind: 'game',
+    profile: 'phone-ios',
+    path: `/?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm5-root-entry-844x390.png',
+    scenario: 'm5-mobile-entry',
+  },
+  {
+    name: 'm5-tablet-entry',
+    kind: 'game',
+    profile: 'tablet-landscape',
+    path: `/run?debug=1&seed=${SEED}`,
+    expectPath: '/run',
+    screenshot: 'm5-tablet-entry-1024x768.png',
+    scenario: 'm5-tablet-entry',
+  },
+  {
+    name: 'm5-phone-challenge',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&seed=${SEED}#v=2&r=w72.3-100-5-3&g=v2z.g4.NcZZCkBQAIbRP7sgQ4ZwM2TIlGtDVmpRipTvPB1JciXnvnQ-nv3jk4CEJCIxSUhKMpKTgpTEkIrUpCEt6UhPBjKSicxkISvZyE4sOb68`,
+    expectPath: '/duel',
+    screenshot: 'm5-phone-challenge-844x390.png',
+    scenario: 'm5-phone-challenge',
+  },
+  {
+    name: 'm5-fallback-webgl2',
+    kind: 'fallback',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}&low=1#v=2&r=w72.3-100-5-3`,
+    expectPath: '/mobile',
+    screenshot: 'm5-fallback-webgl2-844x390.png',
+    fallbackReason: 'webgl2',
+    preScript: NO_WEBGL2_SCRIPT,
+    scenario: 'm5-fallback-webgl2',
+  },
+  {
+    name: 'm5-fallback-init',
+    kind: 'fallback',
+    profile: 'phone-landscape',
+    path: '/run?debug=1&low=1',
+    expectPath: '/mobile',
+    screenshot: 'm5-fallback-init-844x390.png',
+    fallbackReason: 'init',
+    expectGameChunk: true,
+    preScript: MUTATION_OBSERVER_FAIL_SCRIPT,
+    scenario: 'm5-fallback-init',
+  },
+  {
+    name: 'm5-onboarding-help',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: '/duel?debug=1',
+    expectPath: '/duel',
+    screenshot: 'm5-onboarding-help-844x390.png',
+    expectedQuery: ['debug=1'],
+    scenario: 'm5-onboarding-help',
+  },
+  {
+    name: 'm5-run-touch-help',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: '/run?debug=1',
+    expectPath: '/run',
+    screenshot: 'm5-run-touch-help-844x390.png',
+    expectedQuery: ['debug=1'],
+    scenario: 'm5-run-touch-help',
+  },
+  {
+    name: 'm5-pwa-mobile',
+    kind: 'notice',
+    profile: 'phone',
+    path: '/mobile',
+    expectPath: '/mobile',
+    screenshot: 'm5-pwa-mobile-390x844.png',
+    scenario: 'm5-pwa-mobile',
+  },
 ];
 
 interface ProfileConfig {
@@ -679,6 +798,7 @@ function profileConfig(profile: ProfileName): ProfileConfig {
     const configs: Record<Exclude<ProfileName, 'desktop'>, { width: number; height: number; dpr: number; landscape: boolean }> = {
       phone: { width: 390, height: 844, dpr: 3, landscape: false },
       'phone-landscape': { width: 844, height: 390, dpr: 3, landscape: true },
+      'phone-ios': { width: 844, height: 390, dpr: 3, landscape: true },
       'phone-small': { width: 320, height: 568, dpr: 2, landscape: false },
       'phone-430': { width: 430, height: 932, dpr: 3, landscape: false },
       'phone-568': { width: 568, height: 320, dpr: 2, landscape: true },
@@ -688,13 +808,13 @@ function profileConfig(profile: ProfileName): ProfileConfig {
     };
     const phone = configs[profile];
     return {
-      ua: PHONE_UA,
+      ua: profile === 'phone-ios' ? IPHONE_UA : PHONE_UA,
       width: phone.width,
       height: phone.height,
       dpr: phone.dpr,
       mobile: true,
       touch: 5,
-      platform: 'Linux armv8l',
+      platform: profile === 'phone-ios' ? 'iPhone' : 'Linux armv8l',
       orientation: phone.landscape
         ? { type: 'landscapePrimary', angle: 90 }
         : { type: 'portraitPrimary', angle: 0 },
@@ -805,8 +925,13 @@ interface PageState {
   title: string;
   hasScene: boolean;
   scriptCount: number;
+  externalScripts: number;
+  inlineScripts: number;
   hasDebug: boolean;
   h1: string | null;
+  fallbackReason: string | null;
+  retryHref: string | null;
+  fallbackLinks: string[];
 }
 
 interface DebugQuality {
@@ -824,7 +949,7 @@ interface DebugDevice {
   maxTouchPoints: number;
   coarsePointer: boolean;
   lowCores: boolean;
-  gate: { mobile: boolean; desktopOverride: boolean };
+  gate: { desktopOverride: boolean };
   bundle: { src: string | null };
 }
 
@@ -1028,6 +1153,8 @@ function mimeFor(filePath: string): string {
   if (ext === '.css') return 'text/css; charset=utf-8';
   if (ext === '.html') return 'text/html; charset=utf-8';
   if (ext === '.json') return 'application/json; charset=utf-8';
+  if (ext === '.webmanifest') return 'application/manifest+json; charset=utf-8';
+  if (ext === '.png') return 'image/png';
   if (ext === '.svg') return 'image/svg+xml';
   return 'application/octet-stream';
 }
@@ -1112,6 +1239,21 @@ async function startStaticServer(distDir: string): Promise<StaticServer> {
         const rel = pathname.slice('/assets/'.length);
         const filePath = resolve(assetsRoot, rel);
         if (!filePath.startsWith(assetsRoot + sep)) {
+          await send404();
+          return;
+        }
+        try {
+          const body = await readFile(filePath);
+          send(200, body, mimeFor(filePath));
+        } catch {
+          await send404();
+        }
+        return;
+      }
+      if (pathname === '/manifest.webmanifest' || pathname.startsWith('/icons/')) {
+        const root = resolve(distDir);
+        const filePath = resolve(root, pathname.slice(1));
+        if (!filePath.startsWith(root + sep)) {
           await send404();
           return;
         }
@@ -1557,11 +1699,16 @@ class LaneCollector {
 
 // --- evaluation & emulation ------------------------------------------------
 
-async function evaluate<T>(cdp: CdpClient, sessionId: string, expression: string): Promise<T | undefined> {
+async function evaluate<T>(
+  cdp: CdpClient,
+  sessionId: string,
+  expression: string,
+  awaitPromise = false,
+): Promise<T | undefined> {
   const res = await cdp.send<{
     result?: { value?: unknown };
     exceptionDetails?: { text?: string; exception?: { description?: string } };
-  }>('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: false }, sessionId, 5000);
+  }>('Runtime.evaluate', { expression, returnByValue: true, awaitPromise }, sessionId, 5000);
   if (res.exceptionDetails) {
     throw new Error(
       `evaluate failed: ${res.exceptionDetails.text ?? ''} ${res.exceptionDetails.exception?.description ?? ''}`.trim(),
@@ -1626,8 +1773,13 @@ const PAGE_STATE_EXPR = `(() => {
     title: document.title,
     hasScene: document.getElementById('scene') !== null,
     scriptCount: document.scripts.length,
+    externalScripts: document.querySelectorAll('script[src]').length,
+    inlineScripts: [...document.scripts].filter((s) => !s.getAttribute('src')).length,
     hasDebug: typeof window.__galetideDebug !== 'undefined',
     h1: h1 ? h1.textContent : null,
+    fallbackReason: document.getElementById('fallback-reason')?.textContent ?? null,
+    retryHref: document.getElementById('retry-link')?.getAttribute('href') ?? null,
+    fallbackLinks: [...document.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') ?? ''),
   };
 })()`;
 
@@ -1769,6 +1921,9 @@ interface FullGameState {
   paused: boolean;
   outcome: string | null;
   practiceMode: boolean;
+  onboarded: boolean;
+  attemptCasual: boolean;
+  coach: { on: boolean; stage: number; active: boolean };
   t: number;
   sessionTime: number;
   mode: string;
@@ -1834,7 +1989,7 @@ interface FullGameState {
     highPostfxSupported: boolean;
     viewport: { width: number; height: number; dpr: number };
     maxTouchPoints: number;
-    gate: { mobile: boolean; desktopOverride: boolean };
+    gate: { desktopOverride: boolean };
   };
 }
 
@@ -1853,6 +2008,9 @@ const FULL_STATE_EXPR = `(() => {
     paused: s.paused,
     outcome: s.outcome,
     practiceMode: s.practiceMode,
+    onboarded: s.onboarded,
+    attemptCasual: s.attemptCasual,
+    coach: s.coach,
     t: s.t,
     sessionTime: s.sessionTime,
     mode: s.mode,
@@ -5097,7 +5255,7 @@ async function runScenario(
         !!resultStyles.resultHelpTouch &&
           resultStyles.resultHelpTouch.display !== 'none' &&
           resultStyles.resultHelpTouch.hidden === false &&
-          resultStyles.resultHelpTouch.text.includes('Tap the button above') &&
+          resultStyles.resultHelpTouch.text === 'Tap SAIL AGAIN above to sail again.' &&
           !!resultStyles.resultHelpKeyboard &&
           (resultStyles.resultHelpKeyboard.display === 'none' ||
             resultStyles.resultHelpKeyboard.hidden === true),
@@ -7679,6 +7837,707 @@ async function runScenario(
     return {};
   }
 
+  if (scenario === 'm5-mobile-entry') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing', 15000);
+    check('m5-mobile-entry: reached racing phase', !!racing, racing ? `t=${racing.t}` : 'timeout');
+    if (!racing) return {};
+    const search = await tryEvaluate<string>(cdp, sessionId, 'location.search');
+    const ua = await tryEvaluate<string>(cdp, sessionId, 'navigator.userAgent');
+    check(
+      'm5-mobile-entry: iPhone UA enters /duel directly with touch overlay and mobile tier',
+      racing.mode === 'duel' &&
+        racing.touch.overlay === true &&
+        racing.touch.scheme === 'casual' &&
+        racing.device.coarsePointer === true &&
+        racing.device.gate.desktopOverride === false &&
+        ['low', 'medium'].includes(racing.quality.tier) &&
+        racing.quality.postfx === false &&
+        typeof ua === 'string' &&
+        ua.includes('iPhone') &&
+        typeof search === 'string' &&
+        search.includes('seed=') &&
+        !search.includes('desktop=1'),
+      JSON.stringify({
+        mode: racing.mode,
+        touch: racing.touch.overlay,
+        scheme: racing.touch.scheme,
+        device: racing.device,
+        quality: { tier: racing.quality.tier, postfx: racing.quality.postfx },
+        search,
+        ua,
+      }),
+    );
+    check(
+      'm5-mobile-entry: game loop advancing without ?desktop=1',
+      racing.loop.running === true && racing.loop.rendered > 0,
+      JSON.stringify(racing.loop),
+    );
+    checkLayout(check, 'm5-mobile-entry', await readLayout(cdp, sessionId), 'casual');
+    return {};
+  }
+
+  if (scenario === 'm5-tablet-entry') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing', 15000);
+    check('m5-tablet-entry: reached racing phase', !!racing, racing ? `t=${racing.t}` : 'timeout');
+    if (!racing) return {};
+    const search = await tryEvaluate<string>(cdp, sessionId, 'location.search');
+    const ua = await tryEvaluate<string>(cdp, sessionId, 'navigator.userAgent');
+    check(
+      'm5-tablet-entry: tablet coarse enters /run directly with touch overlay and mobile tier',
+      racing.mode === 'run' &&
+        racing.touch.overlay === true &&
+        racing.touch.scheme === 'standard' &&
+        racing.device.coarsePointer === true &&
+        racing.device.maxTouchPoints >= 1 &&
+        racing.device.gate.desktopOverride === false &&
+        ['low', 'medium'].includes(racing.quality.tier) &&
+        racing.quality.postfx === false &&
+        racing.loop.running === true &&
+        racing.loop.rendered > 0 &&
+        typeof ua === 'string' &&
+        ua.includes('Android') &&
+        typeof search === 'string' &&
+        search.includes('seed=') &&
+        !search.includes('desktop=1'),
+      JSON.stringify({
+        mode: racing.mode,
+        touch: racing.touch.overlay,
+        scheme: racing.touch.scheme,
+        device: racing.device,
+        quality: { tier: racing.quality.tier, postfx: racing.quality.postfx },
+        loop: racing.loop,
+        search,
+        ua,
+      }),
+    );
+    checkLayout(check, 'm5-tablet-entry', await readLayout(cdp, sessionId), 'standard');
+    return {};
+  }
+
+  if (scenario === 'm5-phone-challenge') {
+    const state = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.phase === 'racing' &&
+        s.challenge.version === 2 &&
+        s.challenge.versionOk === true &&
+        s.challenge.hasGhost === true,
+      15000,
+    );
+    const banner = await tryEvaluate<{ text: string; hidden: boolean } | null>(
+      cdp,
+      sessionId,
+      `(() => {
+        const b = document.getElementById('challenge-banner');
+        return b ? { text: (b.textContent ?? '').trim(), hidden: b.hidden } : null;
+      })()`,
+    );
+    const locationInfo = await tryEvaluate<{ path: string; search: string; hash: string }>(
+      cdp,
+      sessionId,
+      '({ path: location.pathname, search: location.search, hash: location.hash })',
+    );
+    check(
+      'm5-phone-challenge: phone opens challenge link directly without desktop override',
+      !!state &&
+        state.challenge.result?.outcome === 'win' &&
+        state.challenge.result.time === 72.3 &&
+        state.challenge.result.hull === 100 &&
+        state.challenge.result.salvos === 5 &&
+        state.challenge.result.hits === 3 &&
+        state.challenge.versionOk === true &&
+        state.challenge.version === 2 &&
+        state.challenge.assisted === false &&
+        state.challenge.ghostDropped === null &&
+        state.challenge.hasGhost === true &&
+        state.practiceMode === false &&
+        state.device.gate.desktopOverride === false &&
+        state.touch.overlay === true &&
+        !!banner &&
+        banner.hidden === false &&
+        banner.text.includes('GHOST CHALLENGE — WIN · 72.3s · 100 HULL') &&
+        banner.text.includes('GHOST SHIP ABOARD') &&
+        !!locationInfo &&
+        locationInfo.path === '/duel' &&
+        !locationInfo.search.includes('desktop=1') &&
+        locationInfo.hash.startsWith('#v=2&r=w72.3-100-5-3&g=v2z.g4.'),
+      JSON.stringify({
+        state: state
+          ? {
+              challenge: state.challenge,
+              practice: state.practiceMode,
+              gate: state.device.gate,
+              touch: state.touch.overlay,
+            }
+          : null,
+        banner,
+        locationInfo,
+      }),
+    );
+    return {};
+  }
+
+  if (scenario === 'm5-fallback-webgl2' || scenario === 'm5-fallback-init') {
+    const expectedRetry =
+      scenario === 'm5-fallback-webgl2'
+        ? `/duel?debug=1&desktop=1&seed=${SEED}&low=1#v=2&r=w72.3-100-5-3`
+        : '/run?debug=1&low=1';
+    const info = await tryEvaluate<{
+      path: string;
+      reason: string;
+      retryParam: string | null;
+      retryHref: string | null;
+      copy: string;
+      links: string[];
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const params = new URLSearchParams(location.search);
+        return {
+          path: location.pathname,
+          reason: params.get('reason') ?? '',
+          retryParam: params.get('retry'),
+          retryHref: document.getElementById('retry-link')?.getAttribute('href') ?? null,
+          copy: document.getElementById('fallback-reason')?.textContent ?? '',
+          links: [...document.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') ?? ''),
+        };
+      })()`,
+    );
+    const expectedReason = scenario === 'm5-fallback-webgl2' ? 'webgl2' : 'init';
+    const copyOk =
+      scenario === 'm5-fallback-webgl2'
+        ? info?.copy.includes('WebGL2') === true && info.copy.includes('hardware acceleration')
+        : info?.copy.includes("couldn't start") === true && info.copy.includes('?low=1');
+    check(
+      `m5-${expectedReason}-fallback: lands on /mobile with reason copy and exact retry target`,
+      !!info &&
+        info.path === '/mobile' &&
+        info.reason === expectedReason &&
+        info.retryParam === expectedRetry &&
+        info.retryHref === expectedRetry &&
+        copyOk &&
+        info.links.includes('/duel') &&
+        info.links.includes('/run'),
+      JSON.stringify({ info, expectedRetry, expectedReason }),
+    );
+    const links = await tryEvaluate<Array<{ href: string | null }>>(
+      cdp,
+      sessionId,
+      `[...document.querySelectorAll('#retry-link, main a[href]')].map((a) => ({ href: a.getAttribute('href') }))`,
+    );
+    check(
+      `m5-${expectedReason}-fallback: retry link stays same-origin path`,
+      !!links &&
+        links.length >= 3 &&
+        links.every((l) => typeof l.href === 'string' && l.href.startsWith('/') && !l.href.startsWith('//')),
+      JSON.stringify(links),
+    );
+    return {};
+  }
+
+  if (scenario === 'm5-onboarding-help') {
+    const racing = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'racing' && s.coach.on === true && s.coach.active === true,
+      15000,
+    );
+    const coachInfo = await tryEvaluate<{ text: string; hidden: boolean; isCoach: boolean } | null>(
+      cdp,
+      sessionId,
+      `(() => {
+        const el = document.getElementById('captain-bark');
+        if (!el) return null;
+        return {
+          text: (el.textContent ?? '').trim(),
+          hidden: el.hidden || getComputedStyle(el).display === 'none',
+          isCoach: el.classList.contains('coach'),
+        };
+      })()`,
+    );
+    const search = await tryEvaluate<string>(cdp, sessionId, 'location.search');
+    const hash = await tryEvaluate<string>(cdp, sessionId, 'location.hash');
+    const uiInitial = await readUi(cdp, sessionId);
+    check(
+      'm5-onboarding-help: first-run practice coach speaks touch casual lines',
+      !!racing &&
+        racing.practiceMode === true &&
+        racing.onboarded === false &&
+        racing.attemptCasual === true &&
+        racing.coach.on === true &&
+        racing.coach.active === true &&
+        racing.coach.stage === 0 &&
+        racing.touch.overlay === true &&
+        racing.touch.scheme === 'casual' &&
+        racing.device.coarsePointer === true &&
+        racing.device.gate.desktopOverride === false &&
+        typeof search === 'string' &&
+        search.includes('debug=1') &&
+        !search.includes('desktop=1') &&
+        !search.includes('seed=') &&
+        hash === '' &&
+        !!coachInfo &&
+        coachInfo.hidden === false &&
+        coachInfo.isCoach === true &&
+        coachInfo.text === 'Hold ◀ / ▶ to steer; hold BOOST to speed up, BRAKE to slow.' &&
+        !!uiInitial &&
+        uiInitial.styles.helpTouchHidden === false &&
+        uiInitial.styles.helpKeyboardHidden === true,
+      JSON.stringify({
+        state: racing
+          ? {
+              practiceMode: racing.practiceMode,
+              onboarded: racing.onboarded,
+              attemptCasual: racing.attemptCasual,
+              coach: racing.coach,
+              touch: racing.touch.overlay,
+              scheme: racing.touch.scheme,
+              gate: racing.device.gate,
+            }
+          : null,
+        coachInfo,
+        search,
+        hash,
+        ui: uiInitial?.styles
+          ? { helpTouchHidden: uiInitial.styles.helpTouchHidden, helpKeyboardHidden: uiInitial.styles.helpKeyboardHidden }
+          : null,
+      }),
+    );
+
+    const pausePoint = await elementPoint(cdp, sessionId, '#touch-pause');
+    check('m5-onboarding-help: touch pause point resolved', !!pausePoint);
+    if (pausePoint) {
+      await touchTap(cdp, sessionId, pausePoint);
+      const paused = await waitForState(
+        cdp,
+        sessionId,
+        (s) => s.paused === true && s.lifecycle.modal === 'duel-pause',
+        5000,
+      );
+      const pauseHelp = await tryEvaluate<{
+        touchVisible: boolean;
+        keyboardVisible: boolean;
+        touchText: string;
+        keyboardText: string;
+      } | null>(
+        cdp,
+        sessionId,
+        `(() => {
+          const vis = (el) => !!el && !el.hidden && getComputedStyle(el).display !== 'none';
+          const touch = document.querySelector('#pause-controls .help-touch');
+          const keyboard = document.querySelector('#pause-controls .help-keyboard');
+          return {
+            touchVisible: vis(touch),
+            keyboardVisible: vis(keyboard),
+            touchText: touch ? touch.textContent ?? '' : '',
+            keyboardText: keyboard ? keyboard.textContent ?? '' : '',
+          };
+        })()`,
+      );
+      check(
+        'm5-onboarding-help: pause help shows touch copy and hides keyboard copy',
+        !!paused &&
+          !!pauseHelp &&
+          pauseHelp.touchVisible === true &&
+          pauseHelp.keyboardVisible === false &&
+          pauseHelp.touchText.includes('STEER') &&
+          pauseHelp.touchText.includes('hold ◀ / ▶') &&
+          pauseHelp.touchText.includes('THROTTLE') &&
+          pauseHelp.touchText.includes('drag slider') &&
+          pauseHelp.touchText.includes('FIRE') &&
+          pauseHelp.touchText.includes('hold 0.45s, release') &&
+          pauseHelp.touchText.includes(
+            'PAUSE — top-right button · CAM cycle · ⟲ chase · RESTART twice to confirm',
+          ) &&
+          pauseHelp.keyboardText.includes('SPACE / click') &&
+          pauseHelp.keyboardText.includes('ESC'),
+        JSON.stringify({ paused: paused?.lifecycle, pauseHelp }),
+      );
+      await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+      await waitForState(cdp, sessionId, (s) => s.paused === false && s.lifecycle.modal === null, 5000);
+    }
+
+    const opened = await evaluate<boolean>(cdp, sessionId, "window.__galetideDebug?.openResult?.('win') === true");
+    const resultState = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'over' && s.lifecycle.modal === 'duel-result',
+      6000,
+    );
+    const uiResult = await readUi(cdp, sessionId);
+    const resultHelp = uiResult?.styles.resultHelpTouch as
+      | { display: string; hidden: boolean; text: string }
+      | undefined;
+    const resultKeyboard = uiResult?.styles.resultHelpKeyboard as
+      | { display: string; hidden: boolean }
+      | undefined;
+    check(
+      'm5-onboarding-help: result screen shows touch rematch line and hides keyboard line',
+      opened === true &&
+        !!resultState &&
+        !!resultHelp &&
+        resultHelp.hidden === false &&
+        resultHelp.display !== 'none' &&
+        resultHelp.text === 'Tap SAIL AGAIN above to sail again.' &&
+        !!resultKeyboard &&
+        resultKeyboard.hidden === true &&
+        resultKeyboard.display === 'none',
+      JSON.stringify({
+        opened,
+        result: resultState ? { phase: resultState.phase, modal: resultState.lifecycle.modal } : null,
+        resultHelp,
+        resultKeyboard,
+      }),
+    );
+    return {};
+  }
+
+  if (scenario === 'm5-run-touch-help') {
+    const racing = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'racing' && s.coach.on === true && s.coach.active === true,
+      15000,
+    );
+    const coachInfo = await tryEvaluate<{ text: string; hidden: boolean; isCoach: boolean } | null>(
+      cdp,
+      sessionId,
+      `(() => {
+        const el = document.getElementById('captain-bark');
+        if (!el) return null;
+        return {
+          text: (el.textContent ?? '').trim(),
+          hidden: el.hidden || getComputedStyle(el).display === 'none',
+          isCoach: el.classList.contains('coach'),
+        };
+      })()`,
+    );
+    const search = await tryEvaluate<string>(cdp, sessionId, 'location.search');
+    const uiInitial = await readUi(cdp, sessionId);
+    check(
+      'm5-run-touch-help: first-run /run coach speaks touch standard lines',
+      !!racing &&
+        racing.mode === 'run' &&
+        racing.practiceMode === false &&
+        racing.onboarded === false &&
+        racing.attemptCasual === false &&
+        racing.coach.on === true &&
+        racing.coach.active === true &&
+        racing.coach.stage === 0 &&
+        racing.touch.overlay === true &&
+        racing.touch.scheme === 'standard' &&
+        racing.device.coarsePointer === true &&
+        racing.device.gate.desktopOverride === false &&
+        typeof search === 'string' &&
+        search.includes('debug=1') &&
+        !search.includes('desktop=1') &&
+        !!coachInfo &&
+        coachInfo.hidden === false &&
+        coachInfo.isCoach === true &&
+        coachInfo.text === 'Hold ◀ / ▶ to steer; drag THROTTLE to set speed.' &&
+        !!uiInitial &&
+        uiInitial.styles.helpTouchHidden === false &&
+        uiInitial.styles.helpKeyboardHidden === true,
+      JSON.stringify({
+        state: racing
+          ? {
+              mode: racing.mode,
+              practiceMode: racing.practiceMode,
+              onboarded: racing.onboarded,
+              attemptCasual: racing.attemptCasual,
+              coach: racing.coach,
+              touch: racing.touch.overlay,
+              scheme: racing.touch.scheme,
+              gate: racing.device.gate,
+            }
+          : null,
+        coachInfo,
+        search,
+        ui: uiInitial?.styles
+          ? { helpTouchHidden: uiInitial.styles.helpTouchHidden, helpKeyboardHidden: uiInitial.styles.helpKeyboardHidden }
+          : null,
+      }),
+    );
+    checkLayout(check, 'm5-run-touch-help', await readLayout(cdp, sessionId), 'standard');
+
+    const pausePoint = await elementPoint(cdp, sessionId, '#touch-pause');
+    check('m5-run-touch-help: touch pause point resolved', !!pausePoint);
+    if (pausePoint) {
+      await touchTap(cdp, sessionId, pausePoint);
+      const paused = await waitForState(
+        cdp,
+        sessionId,
+        (s) => s.paused === true && s.lifecycle.modal === 'duel-pause',
+        5000,
+      );
+      const pauseHelp = await tryEvaluate<{
+        touchVisible: boolean;
+        keyboardVisible: boolean;
+        coachHidden: boolean;
+        touchText: string;
+      } | null>(
+        cdp,
+        sessionId,
+        `(() => {
+          const vis = (el) => !!el && !el.hidden && getComputedStyle(el).display !== 'none';
+          const touch = document.querySelector('#pause-controls .help-touch');
+          const keyboard = document.querySelector('#pause-controls .help-keyboard');
+          const bark = document.getElementById('captain-bark');
+          return {
+            touchVisible: vis(touch),
+            keyboardVisible: vis(keyboard),
+            coachHidden: !bark || bark.hidden || getComputedStyle(bark).display === 'none',
+            touchText: touch ? touch.textContent ?? '' : '',
+          };
+        })()`,
+      );
+      check(
+        'm5-run-touch-help: pause help shows touch copy and hides keyboard copy and coach line',
+        !!paused &&
+          !!pauseHelp &&
+          pauseHelp.touchVisible === true &&
+          pauseHelp.keyboardVisible === false &&
+          pauseHelp.coachHidden === true &&
+          pauseHelp.touchText.includes('THROTTLE — drag slider') &&
+          pauseHelp.touchText.includes('FIRE — tap broadside') &&
+          pauseHelp.touchText.includes(
+            'PAUSE — top-right button · CAM cycle · ⟲ chase · RESTART twice to confirm',
+          ),
+        JSON.stringify({ paused: paused?.lifecycle, pauseHelp }),
+      );
+      await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+      const resumedCoach = await waitForState(
+        cdp,
+        sessionId,
+        (s) => s.paused === false && s.lifecycle.modal === null && s.coach.active === true,
+        5000,
+      );
+      check(
+        'm5-run-touch-help: coach line returns after resume',
+        !!resumedCoach && resumedCoach.coach.on === true && resumedCoach.coach.active === true,
+        JSON.stringify(resumedCoach ? resumedCoach.coach : null),
+      );
+    }
+    return {};
+  }
+
+  if (scenario === 'm5-pwa-mobile') {
+    type PwaInfo = {
+      manifest: {
+        status: number;
+        ok: boolean;
+        type: string;
+        error: string | null;
+        json: {
+          name?: string;
+          short_name?: string;
+          start_url?: string;
+          scope?: string;
+          display?: string;
+          background_color?: string;
+          theme_color?: string;
+          icons?: Array<{ src?: string; sizes?: string; type?: string; purpose?: string }>;
+        } | null;
+      };
+      icons: Array<{
+        src: string;
+        status: number;
+        type: string;
+        width: number;
+        height: number;
+        bytes: number;
+        png: boolean;
+      }>;
+      linkHref: string | null;
+      appleIconHref: string | null;
+      appleIconSizes: string | null;
+      metas: {
+        appleCapable: string | null;
+        mobileCapable: string | null;
+        appleTitle: string | null;
+        appleStatus: string | null;
+      };
+      theme: string | null;
+      viewport: string | null;
+      serviceWorker: {
+        supported: boolean;
+        controller: boolean;
+        registrations: number | null;
+        error: string | null;
+      };
+    };
+    const info = await evaluate<PwaInfo>(
+      cdp,
+      sessionId,
+      `(async () => {
+        const manifestRes = await fetch('/manifest.webmanifest');
+        const manifest = {
+          status: manifestRes.status,
+          ok: manifestRes.ok,
+          type: manifestRes.headers.get('content-type') ?? '',
+          error: null,
+          json: null,
+        };
+        try {
+          manifest.json = await manifestRes.json();
+        } catch (err) {
+          manifest.error = String(err);
+        }
+        const iconSpecs = [
+          ['/icons/icon-192.png', 192, 192],
+          ['/icons/icon-512.png', 512, 512],
+          ['/icons/icon-maskable-512.png', 512, 512],
+          ['/icons/apple-touch-icon-180.png', 180, 180],
+        ];
+        const icons = [];
+        for (const [src] of iconSpecs) {
+          const res = await fetch(src);
+          const buf = new Uint8Array(await res.arrayBuffer());
+          const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+          const png =
+            buf.length > 24 && dv.getUint32(0) === 0x89504e47 && dv.getUint32(4) === 0x0d0a1a0a;
+          icons.push({
+            src,
+            status: res.status,
+            type: res.headers.get('content-type') ?? '',
+            width: png ? dv.getUint32(16) : 0,
+            height: png ? dv.getUint32(20) : 0,
+            bytes: buf.length,
+            png,
+          });
+        }
+        const sw = { supported: 'serviceWorker' in navigator, controller: false, registrations: null, error: null };
+        try {
+          if (navigator.serviceWorker) {
+            sw.controller = !!navigator.serviceWorker.controller;
+            const regs = await navigator.serviceWorker.getRegistrations();
+            sw.registrations = regs.length;
+          }
+        } catch (err) {
+          sw.error = String(err);
+        }
+        return {
+          manifest,
+          icons,
+          linkHref: document.querySelector('link[rel="manifest"]')?.getAttribute('href') ?? null,
+          appleIconHref: document.querySelector('link[rel="apple-touch-icon"]')?.getAttribute('href') ?? null,
+          appleIconSizes: document.querySelector('link[rel="apple-touch-icon"]')?.getAttribute('sizes') ?? null,
+          metas: {
+            appleCapable:
+              document.querySelector('meta[name="apple-mobile-web-app-capable"]')?.getAttribute('content') ?? null,
+            mobileCapable:
+              document.querySelector('meta[name="mobile-web-app-capable"]')?.getAttribute('content') ?? null,
+            appleTitle:
+              document.querySelector('meta[name="apple-mobile-web-app-title"]')?.getAttribute('content') ?? null,
+            appleStatus:
+              document
+                .querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
+                ?.getAttribute('content') ?? null,
+          },
+          theme: document.querySelector('meta[name="theme-color"]')?.getAttribute('content') ?? null,
+          viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? null,
+          serviceWorker: sw,
+        };
+      })()`,
+      true,
+    );
+    const manifest = info?.manifest;
+    const manifestJson = manifest?.json ?? null;
+    const manifestIcons = manifestJson?.icons ?? [];
+    const expectedManifestIcons = [
+      { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+      { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+      { src: '/icons/icon-maskable-512.png', sizes: '512x512', type: 'image/png' },
+    ];
+    check(
+      'm5-pwa-mobile: manifest loads 200 as manifest JSON with required fields',
+      !!manifest &&
+        manifest.status === 200 &&
+        manifest.ok === true &&
+        manifest.type.includes('application/manifest+json') &&
+        manifest.error === null &&
+        !!manifestJson &&
+        typeof manifestJson.name === 'string' &&
+        manifestJson.name.includes('GALETIDE') &&
+        manifestJson.short_name === 'GALETIDE' &&
+        manifestJson.start_url === '/duel' &&
+        manifestJson.scope === '/' &&
+        manifestJson.display === 'standalone' &&
+        manifestJson.background_color === '#0a1219' &&
+        manifestJson.theme_color === '#0a1219' &&
+        manifestIcons.length === 3 &&
+        expectedManifestIcons.every((e) =>
+          manifestIcons.some(
+            (icon) =>
+              icon.src === e.src &&
+              icon.sizes === e.sizes &&
+              icon.type === e.type &&
+              ((e.src === '/icons/icon-maskable-512.png' && icon.purpose === 'maskable') ||
+                (e.src !== '/icons/icon-maskable-512.png' && icon.purpose === 'any')),
+          ),
+        ),
+      JSON.stringify(manifest),
+    );
+    const expectedIconDims: Record<string, { width: number; height: number }> = {
+      '/icons/icon-192.png': { width: 192, height: 192 },
+      '/icons/icon-512.png': { width: 512, height: 512 },
+      '/icons/icon-maskable-512.png': { width: 512, height: 512 },
+      '/icons/apple-touch-icon-180.png': { width: 180, height: 180 },
+    };
+    const icons = info?.icons ?? [];
+    check(
+      'm5-pwa-mobile: all four self-generated PNG icons load with valid dimensions',
+      icons.length === 4 &&
+        icons.every((icon) => {
+          const dims = expectedIconDims[icon.src];
+          return (
+            !!dims &&
+            icon.status === 200 &&
+            icon.type.startsWith('image/png') &&
+            icon.png === true &&
+            icon.bytes > 500 &&
+            icon.width === dims.width &&
+            icon.height === dims.height
+          );
+        }),
+      JSON.stringify(icons),
+    );
+    check(
+      'm5-pwa-mobile: install meta tags and manifest links present on fallback page',
+      !!info &&
+        info.linkHref === '/manifest.webmanifest' &&
+        info.appleIconHref === '/icons/apple-touch-icon-180.png' &&
+        info.appleIconSizes === '180x180' &&
+        info.metas.appleCapable === 'yes' &&
+        info.metas.mobileCapable === 'yes' &&
+        info.metas.appleTitle === 'GALETIDE' &&
+        info.metas.appleStatus === 'black' &&
+        info.theme === '#0a1219' &&
+        typeof info.viewport === 'string' &&
+        info.viewport.includes('viewport-fit=cover'),
+      JSON.stringify({
+        linkHref: info?.linkHref,
+        appleIconHref: info?.appleIconHref,
+        appleIconSizes: info?.appleIconSizes,
+        metas: info?.metas,
+        theme: info?.theme,
+        viewport: info?.viewport,
+      }),
+    );
+    check(
+      'm5-pwa-mobile: no service worker registered or controlling the page',
+      !!info &&
+        info.serviceWorker.supported === true &&
+        info.serviceWorker.controller === false &&
+        info.serviceWorker.registrations === 0 &&
+        info.serviceWorker.error === null,
+      JSON.stringify(info?.serviceWorker),
+    );
+    return {};
+  }
+
   return {};
 }
 
@@ -7743,7 +8602,7 @@ async function runLane(
       collector.networkErrors.push(`navigation: ${nav.errorText}`);
     }
 
-    if (spec.kind === 'gate' || spec.kind === 'notice') {
+    if (spec.kind === 'notice' || spec.kind === 'fallback') {
       const deadline = Date.now() + 30000;
       let pageState: PageState | null = null;
       while (Date.now() < deadline) {
@@ -7766,16 +8625,38 @@ async function runLane(
           ready: finalPageState.ready,
         };
         check('final path is expected', finalPageState.path === spec.expectPath, `${finalPageState.path}${finalPageState.search}`);
-        check('page title is Desktop Only', finalPageState.title === MOBILE_TITLE, finalPageState.title);
-        check('mobile page has no scripts', finalPageState.scriptCount === 0, String(finalPageState.scriptCount));
-        check('no game canvas on mobile page', !finalPageState.hasScene);
-        check('no debug global on mobile page', !finalPageState.hasDebug);
-        check('mobile heading present', finalPageState.h1 === 'Open GALETIDE on a computer', finalPageState.h1 ?? 'missing');
+        check('page title is fallback title', finalPageState.title === MOBILE_TITLE, finalPageState.title);
+        check('fallback heading present', finalPageState.h1 === MOBILE_H1, finalPageState.h1 ?? 'missing');
+        check('fallback page has no external scripts', finalPageState.externalScripts === 0, String(finalPageState.externalScripts));
+        check('fallback page has one inline script', finalPageState.inlineScripts === 1, String(finalPageState.inlineScripts));
+        check('no game canvas on fallback page', !finalPageState.hasScene);
+        check('no debug global on fallback page', !finalPageState.hasDebug);
+        check(
+          'fallback static links include /duel and /run',
+          finalPageState.fallbackLinks.includes('/duel') && finalPageState.fallbackLinks.includes('/run'),
+          JSON.stringify(finalPageState.fallbackLinks),
+        );
+        check(
+          'fallback reason text present',
+          typeof finalPageState.fallbackReason === 'string' && finalPageState.fallbackReason.length > 10,
+          finalPageState.fallbackReason ?? 'missing',
+        );
 
         const requests = collector.requestList(server.origin);
         const cdpGame = requests.filter((r) => isGameAsset(r.path));
         const srvGame = serverLog.filter((r) => isGameAsset(r.path));
-        if (spec.kind === 'gate') {
+        if (spec.kind === 'notice') {
+          check('default fallback retry link is /duel', finalPageState.retryHref === '/duel', finalPageState.retryHref ?? 'missing');
+          check(
+            'default fallback copy names WebGL2',
+            (finalPageState.fallbackReason ?? '').includes('WebGL2'),
+            finalPageState.fallbackReason ?? '',
+          );
+          const assetRequests = requests.filter((r) => r.path.startsWith('/assets/'));
+          const srvAssets = serverLog.filter((r) => r.path.startsWith('/assets/'));
+          check('zero asset requests on /mobile (CDP)', assetRequests.length === 0, detailOrUndefined(assetRequests.map((r) => r.path)));
+          check('zero asset requests on /mobile (server)', srvAssets.length === 0, detailOrUndefined(srvAssets.map((r) => r.path)));
+        } else {
           const initialPath = spec.path.split('?')[0] ?? spec.path;
           check(
             'initial document served 200',
@@ -7783,14 +8664,24 @@ async function runLane(
             initialPath,
           );
           const bootLoaded = requests.some((r) => isBootAsset(r.path) && r.status === 200);
-          check('gate boot chunk loaded 200', bootLoaded);
-          check('zero game chunk requests (CDP)', cdpGame.length === 0, detailOrUndefined(cdpGame.map((r) => r.path)));
-          check('zero game chunk requests (server)', srvGame.length === 0, detailOrUndefined(srvGame.map((r) => r.path)));
-        } else {
-          const assetRequests = requests.filter((r) => r.path.startsWith('/assets/'));
-          const srvAssets = serverLog.filter((r) => r.path.startsWith('/assets/'));
-          check('zero asset requests on /mobile (CDP)', assetRequests.length === 0, detailOrUndefined(assetRequests.map((r) => r.path)));
-          check('zero asset requests on /mobile (server)', srvAssets.length === 0, detailOrUndefined(srvAssets.map((r) => r.path)));
+          check('fallback boot chunk loaded 200', bootLoaded);
+          check(
+            'fallback retry link restores original URL',
+            finalPageState.retryHref === spec.path,
+            `${String(finalPageState.retryHref)} vs ${spec.path}`,
+          );
+          const reasonParam = new URLSearchParams(finalPageState.search).get('reason');
+          check('fallback reason param matches', reasonParam === (spec.fallbackReason ?? ''), String(reasonParam));
+          if (spec.expectGameChunk) {
+            check(
+              'game chunk loaded before init fallback',
+              requests.some((r) => isGameJs(r.path) && r.status === 200),
+              detailOrUndefined(requests.filter((r) => isGameJs(r.path)).map((r) => r.path)),
+            );
+          } else {
+            check('zero game chunk requests (CDP)', cdpGame.length === 0, detailOrUndefined(cdpGame.map((r) => r.path)));
+            check('zero game chunk requests (server)', srvGame.length === 0, detailOrUndefined(srvGame.map((r) => r.path)));
+          }
         }
       }
     } else {
@@ -7828,8 +8719,8 @@ async function runLane(
         const snap = finalGameState.snapshot;
         snapshot = snap;
         check('final path is expected', finalGameState.path === spec.expectPath, `${finalGameState.path}${finalGameState.search}`);
-        const expectedQuery = [`debug=1`, `seed=${SEED}`];
-        if (spec.desktopOverride) expectedQuery.push('desktop=1');
+        const expectedQuery =
+          spec.expectedQuery ?? [`debug=1`, `seed=${SEED}`, ...(spec.desktopOverride ? ['desktop=1'] : [])];
         check(
           'query preserved',
           expectedQuery.every((part) => finalGameState.search.includes(part)),
@@ -7844,7 +8735,9 @@ async function runLane(
         if (snap) {
           const expectedMode = spec.expectPath === '/run' ? 'run' : 'duel';
           check(`snapshot mode is ${expectedMode}`, snap.mode === expectedMode, String(snap.mode));
-          check('snapshot seed matches', snap.seed === Number(SEED), String(snap.seed));
+          if (expectedQuery.some((part) => part.startsWith('seed='))) {
+            check('snapshot seed matches', snap.seed === Number(SEED), String(snap.seed));
+          }
           check(
             'existing snapshot keys preserved',
             ['mode', 'seed', 'quality', 'device', 'phase', 't', 'sessionTime'].every((key) =>
@@ -7853,12 +8746,7 @@ async function runLane(
             finalGameState.snapshotKeys.join(','),
           );
           const t1 = firstT ?? -1;
-          const pausedAtBoot =
-            spec.scenario === 'rotate-portrait' ||
-            spec.scenario === 'matrix-portrait' ||
-            spec.scenario === 'rotate-duel' ||
-            spec.scenario === 'rotation' ||
-            spec.name === 'phone-desktop-override';
+          const pausedAtBoot = cfg.width < cfg.height;
           if (pausedAtBoot) {
             check(
               'portrait game starts paused',
@@ -7916,8 +8804,8 @@ async function runLane(
           check(
             'gate debug fields',
             !!snap.device &&
-              snap.device.gate.mobile === false &&
-              snap.device.gate.desktopOverride === (spec.desktopOverride === true),
+              snap.device.gate.desktopOverride === (spec.desktopOverride === true) &&
+              !('mobile' in snap.device.gate),
             snap.device ? JSON.stringify(snap.device.gate) : 'missing',
           );
           check(
