@@ -12,6 +12,7 @@ export const DUEL_QUALITY_KEY = 'galetide.duel.quality.v1';
 export const DUEL_MOTION_KEY = 'galetide.duel.motion.v1';
 export const DUEL_SHAKE_KEY = 'galetide.duel.shake.v1';
 export const DUEL_SOUND_KEY = 'galetide.duel.sound.v1';
+export const DUEL_MUTE_KEY = 'galetide.duel.mute.v1';
 export const DUEL_CASUAL_KEY = 'galetide.duel.casual.v1';
 export const DUEL_ONBOARDED_KEY = 'galetide.duel.onboarded.v1';
 
@@ -62,6 +63,14 @@ export function parseSoundVolume(raw: string | null): number {
 export function encodeSoundVolume(volume: number): string {
   if (!Number.isFinite(volume)) return '55';
   return String(Math.min(100, Math.max(0, Math.round(volume))));
+}
+
+export function parseMuted(raw: string | null): boolean {
+  return raw === '1';
+}
+
+export function encodeMuted(muted: boolean): string {
+  return muted ? '1' : '0';
 }
 
 /** Casual mode defaults ON; only an explicit stored `'0'` turns it off. */

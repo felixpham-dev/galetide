@@ -18,6 +18,8 @@ export interface Ghost {
 //   int16 dx (0.01 m), int16 dz (0.01 m), int8 y (0.04 m),
 //   int16 dyaw (0.0005 rad), int8 pitch (0.005 rad), int8 roll (0.005 rad)
 export const SAMPLE_BYTES = 9;
+export const GHOST_MAX_SAMPLES = 1500;
+export const GHOST_MAX_DECODED_BYTES = GHOST_MAX_SAMPLES * SAMPLE_BYTES;
 const DXZ_SCALE = 0.01;
 const Y_SCALE = 0.04;
 const DYAW_SCALE = 0.0005;
@@ -29,9 +31,15 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 function wrapAngle(a: number): number {
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
-  return a;
+  if (!Number.isFinite(a)) return 0;
+  let x = a % (Math.PI * 2);
+  if (x > Math.PI) x -= Math.PI * 2;
+  else if (x < -Math.PI) x += Math.PI * 2;
+  return x;
+}
+
+function finite(v: number): number {
+  return Number.isFinite(v) ? v : 0;
 }
 
 export function packGhost(samples: GhostSample[]): Uint8Array<ArrayBuffer> {
@@ -43,10 +51,14 @@ export function packGhost(samples: GhostSample[]): Uint8Array<ArrayBuffer> {
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i];
     const o = i * SAMPLE_BYTES;
-    const dx = clamp(Math.round((s.x - prevX) / DXZ_SCALE), -32768, 32767);
-    const dz = clamp(Math.round((s.z - prevZ) / DXZ_SCALE), -32768, 32767);
+    const sx = finite(s.x);
+    const sy = finite(s.y);
+    const sz = finite(s.z);
+    const syaw = finite(s.yaw);
+    const dx = clamp(Math.round((sx - prevX) / DXZ_SCALE), -32768, 32767);
+    const dz = clamp(Math.round((sz - prevZ) / DXZ_SCALE), -32768, 32767);
     const dyaw = clamp(
-      Math.round(wrapAngle(s.yaw - prevYaw) / DYAW_SCALE),
+      Math.round(wrapAngle(syaw - prevYaw) / DYAW_SCALE),
       -32768,
       32767,
     );
@@ -55,16 +67,16 @@ export function packGhost(samples: GhostSample[]): Uint8Array<ArrayBuffer> {
     prevYaw += dyaw * DYAW_SCALE;
     view.setInt16(o, dx, true);
     view.setInt16(o + 2, dz, true);
-    view.setInt8(o + 4, clamp(Math.round(s.y / Y_SCALE), -128, 127));
+    view.setInt8(o + 4, clamp(Math.round(sy / Y_SCALE), -128, 127));
     view.setInt16(o + 5, dyaw, true);
-    view.setInt8(o + 7, clamp(Math.round(s.pitch / ANG_SCALE), -128, 127));
-    view.setInt8(o + 8, clamp(Math.round(s.roll / ANG_SCALE), -128, 127));
+    view.setInt8(o + 7, clamp(Math.round(finite(s.pitch) / ANG_SCALE), -128, 127));
+    view.setInt8(o + 8, clamp(Math.round(finite(s.roll) / ANG_SCALE), -128, 127));
   }
   return bytes;
 }
 
-export function unpackGhost(bytes: Uint8Array): GhostSample[] {
-  const count = Math.floor(bytes.length / SAMPLE_BYTES);
+export function unpackGhost(bytes: Uint8Array, maxSamples = GHOST_MAX_SAMPLES): GhostSample[] {
+  const count = Math.min(Math.floor(bytes.length / SAMPLE_BYTES), maxSamples);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const out: GhostSample[] = [];
   let x = 0;
@@ -134,18 +146,23 @@ function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | null {
 async function pumpBytes(
   bytes: Uint8Array<ArrayBuffer>,
   stream: CompressionStream | DecompressionStream,
+  maxBytes = Number.POSITIVE_INFINITY,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const writer = stream.writable.getWriter();
-  void writer.write(bytes);
-  void writer.close();
+  void writer.write(bytes).catch(() => {});
+  void writer.close().catch(() => {});
   const reader = stream.readable.getReader();
   const parts: Uint8Array[] = [];
   let total = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    parts.push(value);
     total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error('ghost too large');
+    }
+    parts.push(value);
   }
   const out = new Uint8Array(total);
   let offset = 0;
@@ -157,7 +174,8 @@ async function pumpBytes(
 }
 
 export async function encodeGhost(samples: GhostSample[], duration: number): Promise<string> {
-  const raw = packGhost(samples);
+  const capped = samples.length > GHOST_MAX_SAMPLES ? samples.slice(0, GHOST_MAX_SAMPLES) : samples;
+  const raw = packGhost(capped);
   let bytes: Uint8Array<ArrayBuffer> = raw;
   let compressed = false;
   if (typeof CompressionStream !== 'undefined') {
@@ -168,28 +186,39 @@ export async function encodeGhost(samples: GhostSample[], duration: number): Pro
       bytes = raw;
     }
   }
-  const dur = Math.max(0, Math.round(duration * 100)).toString(36);
+  const safeDuration = Math.min(600, Math.max(0, Number.isFinite(duration) ? duration : 0));
+  const dur = Math.round(safeDuration * 100).toString(36);
   return `v2${compressed ? 'z' : 'r'}.${dur}.${toBase64Url(bytes)}`;
 }
 
-export async function decodeGhost(code: string): Promise<Ghost | null> {
+export async function decodeGhost(
+  code: string,
+  maxSamples = GHOST_MAX_SAMPLES,
+): Promise<Ghost | null> {
   if (code.length > MAX_CODE_LENGTH) return null;
   const parts = code.split('.');
   if (parts.length !== 3) return null;
   const [head, durPart, body] = parts;
   if (head !== 'v2z' && head !== 'v2r') return null;
+  if (!/^[0-9a-z]+$/i.test(durPart)) return null;
   const durCs = parseInt(durPart, 36);
   if (!Number.isFinite(durCs) || durCs < 0 || durCs > 100 * 60 * 10) return null;
   let bytes: Uint8Array<ArrayBuffer> | null = fromBase64Url(body);
-  if (!bytes || bytes.length < SAMPLE_BYTES) return null;
+  if (!bytes) return null;
+  if (head === 'v2r' && bytes.length < SAMPLE_BYTES) return null;
   if (head === 'v2z') {
     if (typeof DecompressionStream === 'undefined') return null;
     try {
-      bytes = await pumpBytes(bytes, new DecompressionStream('deflate-raw'));
+      bytes = await pumpBytes(
+        bytes,
+        new DecompressionStream('deflate-raw'),
+        Math.max(0, maxSamples) * SAMPLE_BYTES,
+      );
     } catch {
       return null;
     }
   }
-  if (bytes.length % SAMPLE_BYTES !== 0 || bytes.length === 0) return null;
-  return { samples: unpackGhost(bytes), duration: durCs / 100 };
+  if (bytes.length === 0 || bytes.length % SAMPLE_BYTES !== 0) return null;
+  if (bytes.length / SAMPLE_BYTES > maxSamples) return null;
+  return { samples: unpackGhost(bytes, maxSamples), duration: durCs / 100 };
 }

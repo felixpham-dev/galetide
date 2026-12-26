@@ -176,8 +176,10 @@
             <div class="sound-control">
               <input id="sound-range" type="range" min="0" max="100" step="5" value="55" aria-label="Sound volume" />
               <span id="sound-val" class="value">55</span>
+              <button id="sound-mute-btn" class="toggle-btn" type="button" aria-pressed="false" aria-label="Mute sound">MUTE</button>
             </div>
           </div>
+          <button id="audio-resume-btn" class="secondary audio-resume" type="button" hidden>TAP TO RESUME SOUND</button>
         </div>
         <div id="pause-controls" class="pause-controls">
           <div class="help-keyboard">
@@ -213,7 +215,7 @@
     </div>
 
     <div id="duel-result" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="duel-result-title">
-      <div class="panel">
+      <div class="panel" tabindex="-1">
         <svg class="panel-icon" aria-hidden="true"><use href="#i-ship" /></svg>
         <p id="res-stamp" class="res-stamp" hidden>WANTED</p>
         <p class="sub" id="duel-result-sub">VICTORY</p>
@@ -233,6 +235,7 @@
           <button id="postcard-btn" class="secondary" type="button">SAVE POSTER</button>
         </div>
         <p id="share-status" class="status" role="status"></p>
+        <input id="share-url" class="share-url" type="text" readonly hidden aria-label="Challenge link" autocomplete="off" spellcheck="false" />
         <p id="run-offer" class="run-offer" hidden>
           WANT TO TRY ANOTHER MODE?
           <a id="duel-run-link" href="/run">STORM RUN · 3 FIGHTS ›</a>
@@ -251,6 +254,20 @@
         <div class="actions">
           <button id="rotate-pause-btn" class="secondary" type="button">PAUSE MENU</button>
         </div>
+      </div>
+    </div>
+
+    <div id="poster-modal" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="poster-title" aria-describedby="poster-desc">
+      <div class="panel poster-panel" tabindex="-1">
+        <p class="sub">LAST BROADSIDE</p>
+        <h2 id="poster-title">POSTER READY</h2>
+        <p id="poster-desc" class="poster-desc">Long-press the image to save it, or use the download button.</p>
+        <img id="poster-img" class="poster-img" alt="GALETIDE match poster" />
+        <div class="actions">
+          <button id="poster-close" class="secondary" type="button">CLOSE</button>
+          <a id="poster-download" class="secondary" download="galetide-last-broadside.png">DOWNLOAD POSTER</a>
+        </div>
+        <p id="poster-status" class="status" role="status"></p>
       </div>
     </div>
 

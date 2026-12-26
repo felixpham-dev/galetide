@@ -55,6 +55,7 @@ import {
   dailyDateLabel,
   decodeDuelChallenge,
   emptyDailyState,
+  isChallengeHashShape,
   ghostSampleFromShip,
   normalizeDailyState,
   recordDailyResult,
@@ -68,6 +69,7 @@ import {
   DUEL_QUALITY_KEY,
   DUEL_SHAKE_KEY,
   DUEL_SOUND_KEY,
+  DUEL_MUTE_KEY,
   DUEL_ONBOARDED_KEY,
   bootQuality,
   commitPendingQuality,
@@ -77,6 +79,7 @@ import {
   encodeQualityPref,
   encodeShakePref,
   encodeSoundVolume,
+  encodeMuted,
   makeQualityMonitor,
   observeQualityFrame,
   parseCasualMode,
@@ -85,6 +88,7 @@ import {
   parseQualityPref,
   parseShakePref,
   parseSoundVolume,
+  parseMuted,
   qualityPostfx,
   setQualityPreference,
   shakeScale,
@@ -152,6 +156,14 @@ const ids = {
   shareBtn: 'share-btn',
   postcardBtn: 'postcard-btn',
   shareStatus: 'share-status',
+  shareUrl: 'share-url',
+  posterModal: 'poster-modal',
+  posterImg: 'poster-img',
+  posterClose: 'poster-close',
+  posterDownload: 'poster-download',
+  posterStatus: 'poster-status',
+  soundMuteBtn: 'sound-mute-btn',
+  audioResumeBtn: 'audio-resume-btn',
   skipPracticeBtn: 'skip-practice-btn',
   settingCasual: 'setting-casual',
   qualityAuto: 'quality-auto',
@@ -229,6 +241,7 @@ const qualityMonitor = makeQualityMonitor(qualityPref, currentQualityTier);
 let motionPref: DuelMotionPref = parseMotionPref(readStoredRaw(DUEL_MOTION_KEY));
 let shakePref: DuelShakePref = parseShakePref(readStoredRaw(DUEL_SHAKE_KEY));
 let soundVolume = parseSoundVolume(readStoredRaw(DUEL_SOUND_KEY));
+let soundMuted = parseMuted(readStoredRaw(DUEL_MUTE_KEY));
 let casualMode = parseCasualMode(readStoredRaw(DUEL_CASUAL_KEY));
 let onboarded = parseOnboarded(readStoredRaw(DUEL_ONBOARDED_KEY));
 const osMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -236,7 +249,7 @@ let reducedMotionActive = false;
 let linkCasualLock: boolean | null = null;
 const skipPracticeParam = params.get('practice') === '0';
 const forcePractice = params.get('practice') === '1';
-const hasFixedChallenge = isRun || location.hash.length > 1 || !!seedParam;
+const hasFixedChallenge = isRun || isChallengeHashShape(location.hash) || !!seedParam;
 let practiceMode =
   !skipPracticeParam && !hasFixedChallenge && (forcePractice || !onboarded);
 let attemptCasual = !isRun && casualMode;
@@ -287,6 +300,7 @@ let countdown = 1.5;
 let countdownTotal = 1.5;
 let paused = false;
 let pauseReason: AutoPauseReason | null = null;
+let skipAudioAfterPause = false;
 let lastAutoPauseReason: AutoPauseReason | null = null;
 let throttleTarget = 0.5;
 let fireQueued = false;
@@ -376,8 +390,19 @@ let incoming: DecodedDuelChallenge = {
 let incomingMeta: DuelOutcomeMeta | null = null;
 let incomingGhost: Ghost | null = null;
 let shareUrl = '';
-let shareUrlPromise: Promise<string> | null = null;
+let shareUrlPromise: Promise<string | null> | null = null;
 let shareGhostIncluded = false;
+let sharePrepToken = 0;
+let shareActionSeq = 0;
+let posterActionSeq = 0;
+let sharePending = false;
+let posterSharePending = false;
+let posterDownloadAt = 0;
+let posterBlob: Blob | null = null;
+let posterToken = 0;
+let posterBusy = false;
+let posterObjectUrl: string | null = null;
+let posterRevokeTimer: number | null = null;
 
 function useCasualForAttempt(): boolean {
   if (isRun) return false;
@@ -466,51 +491,239 @@ function currentMeta(outcome: 'win' | 'lose'): DuelOutcomeMeta {
   };
 }
 
-function prepareShareLink(): void {
+function setShareStatus(text: string): void {
+  const node = el('shareStatus');
+  if (node.textContent === text) node.textContent = '';
+  node.textContent = text;
+}
+
+function setPosterStatus(text: string): void {
+  const node = el('posterStatus');
+  if (node.textContent === text) node.textContent = '';
+  node.textContent = text;
+}
+
+function releasePosterUrl(): void {
+  if (posterRevokeTimer !== null) {
+    window.clearTimeout(posterRevokeTimer);
+    posterRevokeTimer = null;
+  }
+  if (posterObjectUrl) {
+    try {
+      URL.revokeObjectURL(posterObjectUrl);
+    } catch {
+      // Ignore revoke failures; the URL is released with the document.
+    }
+    posterObjectUrl = null;
+  }
+}
+
+function closePosterModal(): void {
+  const modal = el('posterModal');
+  if (!modal.hidden) modal.hidden = true;
+  const img = el('posterImg') as HTMLImageElement;
+  img.removeAttribute('src');
+  setPosterStatus('');
+  releasePosterUrl();
+}
+
+function schedulePosterRevoke(): void {
+  if (posterRevokeTimer !== null) window.clearTimeout(posterRevokeTimer);
+  posterRevokeTimer = window.setTimeout(() => {
+    posterRevokeTimer = null;
+    if (document.hidden) {
+      schedulePosterRevoke();
+      return;
+    }
+    if (!el('posterModal').hidden) closePosterModal();
+    else releasePosterUrl();
+  }, 60000);
+}
+
+function resetSharePosterState(): void {
+  sharePrepToken++;
+  shareActionSeq++;
+  posterActionSeq++;
+  shareUrl = '';
+  shareUrlPromise = null;
+  shareGhostIncluded = false;
+  const input = el('shareUrl') as HTMLInputElement;
+  input.hidden = true;
+  input.value = '';
+  (el('shareBtn') as HTMLButtonElement).disabled = false;
+  posterToken++;
+  posterBlob = null;
+  posterBusy = false;
+  (el('postcardBtn') as HTMLButtonElement).disabled = false;
+  closePosterModal();
+  setShareStatus('');
+  setPosterStatus('');
+}
+
+function prepareShareLink(): Promise<string | null> {
+  const token = ++sharePrepToken;
+  shareActionSeq++;
+  shareUrl = '';
+  shareUrlPromise = null;
+  shareGhostIncluded = false;
+  const input = el('shareUrl') as HTMLInputElement;
+  input.hidden = true;
+  input.value = '';
+  const btn = el('shareBtn') as HTMLButtonElement;
   if (isRun || practiceMode || duel.outcome === null) {
-    shareUrl = '';
-    shareUrlPromise = null;
-    shareGhostIncluded = false;
-    return;
+    btn.disabled = true;
+    return Promise.resolve(null);
   }
   const meta = currentMeta(duel.outcome);
   const assisted = attemptCasual;
   const base = `${location.origin}${location.pathname}`;
   const fallback = buildChallengeUrl(base, seed, meta, null, { assisted });
-  shareUrl = fallback.url;
-  shareGhostIncluded = false;
+  btn.disabled = true;
+  setShareStatus('Preparing link…');
+  const finish = (url: string, ghostIncluded: boolean): string => {
+    if (token !== sharePrepToken) return url;
+    shareUrl = url;
+    shareGhostIncluded = ghostIncluded;
+    btn.disabled = false;
+    if (el('shareStatus').textContent === 'Preparing link…') setShareStatus('');
+    return url;
+  };
   const samples = ghostSamples;
   const duration = ghostDuration;
   if (samples.length === 0) {
-    shareUrlPromise = Promise.resolve(fallback.url);
-    return;
+    shareUrlPromise = Promise.resolve(finish(fallback.url, false));
+    return shareUrlPromise;
   }
   shareUrlPromise = encodeGhost(samples, duration)
     .catch(() => null)
     .then((code) => {
       const built = buildChallengeUrl(base, seed, meta, code, { assisted });
-      shareUrl = built.url;
-      shareGhostIncluded = built.ghostIncluded;
-      return built.url;
+      return finish(built.url, built.ghostIncluded);
     });
+  return shareUrlPromise;
 }
 
-async function copyShareLink(): Promise<void> {
-  const status = el('shareStatus');
-  if (!shareUrlPromise && !shareUrl) return;
-  const url = shareUrlPromise ? await shareUrlPromise : shareUrl;
-  if (!url) return;
-  const note = shareGhostIncluded ? 'with ghost' : 'seed + result only';
+function hideSelectableShareUrl(): void {
+  const input = el('shareUrl') as HTMLInputElement;
+  input.hidden = true;
+  input.value = '';
+}
+
+function showSelectableShareUrl(url: string, token = shareActionSeq): void {
+  if (token !== shareActionSeq) return;
+  const input = el('shareUrl') as HTMLInputElement;
+  input.value = url;
+  input.hidden = false;
+  input.focus();
+  input.select();
+  setShareStatus('Copy failed — select the link below.');
+}
+
+function legacyCopyShareLink(url: string, note: string, token = shareActionSeq): void {
+  if (token !== shareActionSeq) return;
+  let copied = false;
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(url);
-      status.textContent = `Link copied (${url.length} chars, ${note})`;
-    } else {
-      status.textContent = url;
-    }
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, url.length);
+    copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+    ta.remove();
   } catch {
-    status.textContent = url;
+    copied = false;
   }
+  if (token !== shareActionSeq) return;
+  if (copied) {
+    hideSelectableShareUrl();
+    setShareStatus(`Link copied (${url.length} chars, ${note})`);
+    const btn = el('shareBtn') as HTMLButtonElement;
+    if (!btn.hidden && !btn.disabled) btn.focus({ preventScroll: true });
+    return;
+  }
+  showSelectableShareUrl(url, token);
+}
+
+function copyShareLinkFallback(url: string, token = shareActionSeq): void {
+  const note = shareGhostIncluded ? 'with ghost' : 'seed + result only (ghost omitted)';
+  const clipboard = navigator.clipboard;
+  if (clipboard && typeof clipboard.writeText === 'function') {
+    try {
+      const pending = clipboard.writeText(url);
+      if (pending && typeof pending.then === 'function') {
+        pending.then(
+          () => {
+            if (token !== shareActionSeq) return;
+            hideSelectableShareUrl();
+            setShareStatus(`Link copied (${url.length} chars, ${note})`);
+          },
+          () => legacyCopyShareLink(url, note, token),
+        );
+        return;
+      }
+      if (token === shareActionSeq) {
+        hideSelectableShareUrl();
+        setShareStatus(`Link copied (${url.length} chars, ${note})`);
+      }
+      return;
+    } catch {
+      legacyCopyShareLink(url, note, token);
+      return;
+    }
+  }
+  legacyCopyShareLink(url, note, token);
+}
+
+function shareChallengeLink(): void {
+  if (sharePending) return;
+  const url = shareUrl;
+  if (!url) {
+    setShareStatus('Link is still preparing.');
+    return;
+  }
+  const token = ++shareActionSeq;
+  const title = 'GALETIDE — Broadside Duel';
+  const text = 'Beat my duel in the storm.';
+  const nav = navigator as Navigator & { share?: (data: ShareData) => Promise<void> };
+  if (touchCapable && typeof nav.share === 'function') {
+    try {
+      const pending = nav.share.call(navigator, { title, text, url });
+      if (pending && typeof pending.then === 'function') {
+        sharePending = true;
+        pending.then(
+          () => {
+            sharePending = false;
+            if (token !== shareActionSeq) return;
+            hideSelectableShareUrl();
+            setShareStatus('Shared.');
+          },
+          (err: unknown) => {
+            sharePending = false;
+            if (token !== shareActionSeq) return;
+            if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+              setShareStatus('Share cancelled.');
+              return;
+            }
+            copyShareLinkFallback(url, token);
+          },
+        );
+        return;
+      }
+      hideSelectableShareUrl();
+      setShareStatus('Shared.');
+      return;
+    } catch (err) {
+      if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+        setShareStatus('Share cancelled.');
+        return;
+      }
+    }
+  }
+  copyShareLinkFallback(url, token);
 }
 
 function wrapPosterText(
@@ -537,41 +750,67 @@ function wrapPosterText(
   return cy;
 }
 
-function makePostcard(): void {
-  const status = el('shareStatus');
-  const src = view.snapshot();
+function snapshotLooksBlank(src: HTMLCanvasElement): boolean {
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 16;
+    probe.height = 9;
+    const pctx = probe.getContext('2d');
+    if (!pctx) return false;
+    pctx.drawImage(src, 0, 0, 16, 9);
+    const data = pctx.getImageData(0, 0, 16, 9).data;
+    let min = 255;
+    let max = 0;
+    let alpha = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const lum = (data[i] + data[i + 1] + data[i + 2]) / 3;
+      if (lum < min) min = lum;
+      if (lum > max) max = lum;
+      alpha += data[i + 3];
+    }
+    return alpha === 0 || max - min < 2;
+  } catch {
+    return true;
+  }
+}
+
+async function buildPosterBlob(): Promise<Blob | null> {
+  let src: HTMLCanvasElement;
+  try {
+    src = view.snapshot();
+  } catch {
+    return Promise.resolve(null);
+  }
+  if (!src || src.width <= 0 || src.height <= 0 || snapshotLooksBlank(src)) {
+    return Promise.resolve(null);
+  }
   const w = 1200;
   const h = 630;
   const card = document.createElement('canvas');
   card.width = w;
   card.height = h;
   const ctx = card.getContext('2d');
-  if (!ctx) {
-    status.textContent = 'Could not create poster in this browser.';
-    return;
-  }
+  if (!ctx) return Promise.resolve(null);
   ctx.fillStyle = '#081821';
   ctx.fillRect(0, 0, w, h);
   const sw = src.width;
   const sh = src.height;
-  if (sw > 0 && sh > 0) {
-    const targetAspect = w / h;
-    let cw = sw;
-    let ch = sh;
-    let cx = 0;
-    let cy = 0;
-    if (sw / sh > targetAspect) {
-      cw = sh * targetAspect;
-      cx = (sw - cw) / 2;
-    } else {
-      ch = sw / targetAspect;
-      cy = (sh - ch) / 2;
-    }
-    try {
-      ctx.drawImage(src, cx, cy, cw, ch, 0, 0, w, h);
-    } catch {
-      // Keep the flat storm backdrop if the frame cannot be copied.
-    }
+  const targetAspect = w / h;
+  let cw = sw;
+  let ch = sh;
+  let cx = 0;
+  let cy = 0;
+  if (sw / sh > targetAspect) {
+    cw = sh * targetAspect;
+    cx = (sw - cw) / 2;
+  } else {
+    ch = sw / targetAspect;
+    cy = (sh - ch) / 2;
+  }
+  try {
+    ctx.drawImage(src, cx, cy, cw, ch, 0, 0, w, h);
+  } catch {
+    return Promise.resolve(null);
   }
 
   const grad = ctx.createLinearGradient(0, h * 0.28, 0, h);
@@ -631,27 +870,172 @@ function makePostcard(): void {
   const label = isDaily && dailyDateLabel(seed)
     ? `Daily Duel · ${dailyDateLabel(seed)}`
     : `Duel · seed ${seed}`;
-  ctx.fillText(`${isRun ? `Storm Run ${runStage + 1}/${RUN_LENGTH}` : label} · galetide.pages.dev/duel`, 56, 588);
+  const footer = `${isRun ? `Storm Run ${runStage + 1}/${RUN_LENGTH}` : label} · ${location.host}${location.pathname}`;
+  wrapPosterText(ctx, footer, 56, 588, w - 112);
 
-  card.toBlob((blob) => {
-    if (!blob) {
-      status.textContent = 'Could not create poster in this browser.';
-      return;
+  return new Promise<Blob | null>((resolve) => {
+    let settled = false;
+    const done = (blob: Blob | null): void => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(blob && blob.size > 0 ? blob : null);
+    };
+    const timer = window.setTimeout(() => done(null), 5000);
+    try {
+      card.toBlob((blob) => done(blob), 'image/png');
+    } catch {
+      done(null);
     }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `galetide-last-broadside-${seed}.png`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
-    status.textContent = 'Poster saved.';
-  }, 'image/png');
+  });
+}
+
+function preparePoster(): void {
+  const token = ++posterToken;
+  posterBlob = null;
+  posterBusy = false;
+  const btn = el('postcardBtn') as HTMLButtonElement;
+  if (el('postcardBtn').hidden) {
+    btn.disabled = true;
+    return;
+  }
+  btn.disabled = true;
+  posterBusy = true;
+  void buildPosterBlob().then(
+    (blob) => {
+      if (token !== posterToken) return;
+      posterBusy = false;
+      posterBlob = blob;
+      btn.disabled = false;
+    },
+    () => {
+      if (token !== posterToken) return;
+      posterBusy = false;
+      posterBlob = null;
+      btn.disabled = false;
+    },
+  );
+}
+
+function openPosterFallback(blob: Blob, fileName: string): void {
+  releasePosterUrl();
+  let url: string;
+  try {
+    url = URL.createObjectURL(blob);
+  } catch {
+    setShareStatus('Could not create poster in this browser.');
+    return;
+  }
+  posterObjectUrl = url;
+  const img = el('posterImg') as HTMLImageElement;
+  img.src = url;
+  img.alt = `GALETIDE match poster — ${fileName}`;
+  const link = el('posterDownload') as HTMLAnchorElement;
+  link.href = url;
+  link.download = fileName;
+  setShareStatus('');
+  setPosterStatus('');
+  el('posterModal').hidden = false;
+  const panel = el('posterModal').querySelector<HTMLElement>('.panel');
+  if (panel) panel.scrollTop = 0;
+  setPosterStatus('Poster ready — long-press the image to save.');
+  schedulePosterRevoke();
+}
+
+function makePostcard(): void {
+  if (posterBusy || posterSharePending) return;
+  const blob = posterBlob;
+  if (!blob) {
+    setShareStatus('Could not create poster in this browser.');
+    return;
+  }
+  const fileName = `galetide-last-broadside-${seed}.png`;
+  const token = posterToken;
+  const action = ++posterActionSeq;
+  const stillCurrent = (): boolean => token === posterToken && action === posterActionSeq;
+  const file = typeof File !== 'undefined' ? new File([blob], fileName, { type: 'image/png' }) : null;
+  const nav = navigator as Navigator & {
+    share?: (data: ShareData) => Promise<void>;
+    canShare?: (data: ShareData) => boolean;
+  };
+  if (touchCapable && file && typeof nav.share === 'function' && typeof nav.canShare === 'function') {
+    let canFiles = false;
+    try {
+      canFiles = nav.canShare.call(navigator, { files: [file] });
+    } catch {
+      canFiles = false;
+    }
+    if (canFiles) {
+      try {
+        const pending = nav.share.call(navigator, {
+          files: [file],
+          title: 'GALETIDE — Last Broadside',
+          text: 'My last broadside in the storm.',
+        });
+        if (pending && typeof pending.then === 'function') {
+          posterSharePending = true;
+          pending.then(
+            () => {
+              posterSharePending = false;
+              if (stillCurrent()) setShareStatus('Poster shared.');
+            },
+            (err: unknown) => {
+              posterSharePending = false;
+              if (!stillCurrent()) return;
+              if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+                setShareStatus('Share cancelled.');
+                return;
+              }
+              openPosterFallback(blob, fileName);
+            },
+          );
+          return;
+        }
+        if (stillCurrent()) setShareStatus('Poster shared.');
+        return;
+      } catch (err) {
+        if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+          if (stillCurrent()) setShareStatus('Share cancelled.');
+          return;
+        }
+      }
+    }
+  }
+  if (!touchCapable) {
+    const now = performance.now();
+    if (now < posterDownloadAt) return;
+    posterDownloadAt = now + 1000;
+    releasePosterUrl();
+    let url: string | null = null;
+    try {
+      url = URL.createObjectURL(blob);
+      posterObjectUrl = url;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setShareStatus('Poster download started.');
+      schedulePosterRevoke();
+    } catch {
+      if (url) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore.
+        }
+        posterObjectUrl = null;
+      }
+      setShareStatus('Could not create poster in this browser.');
+    }
+    return;
+  }
+  openPosterFallback(blob, fileName);
 }
 
 async function loadIncomingChallenge(): Promise<void> {
-  if (isRun || location.hash.length <= 1) return;
+  if (isRun || !isChallengeHashShape(location.hash)) return;
   try {
     incoming = await decodeDuelChallenge(location.hash);
   } catch {
@@ -711,7 +1095,11 @@ function updatePauseUI(): void {
   ];
   for (const [key, pref] of shakeButtons) setPressed(el(key), shakePref === pref);
   (el('soundRange') as HTMLInputElement).value = String(soundVolume);
-  el('soundVal').textContent = String(soundVolume);
+  el('soundVal').textContent = soundMuted ? 'MUTED' : String(soundVolume);
+  const muteBtn = el('soundMuteBtn') as HTMLButtonElement;
+  setPressed(muteBtn, soundMuted);
+  muteBtn.textContent = soundMuted ? 'UNMUTE' : 'MUTE';
+  (el('audioResumeBtn') as HTMLButtonElement).hidden = !audio.needsResumePrompt;
 }
 
 function chooseQuality(pref: DuelQualityPref): void {
@@ -743,6 +1131,12 @@ function setSoundVolume(volume: number): void {
   audio.setVolume(soundVolume / 100);
   updatePauseUI();
 }
+function setSoundMuted(muted: boolean): void {
+  soundMuted = !!muted;
+  writeStoredRaw(DUEL_MUTE_KEY, encodeMuted(soundMuted));
+  audio.setMuted(soundMuted);
+  updatePauseUI();
+}
 function chooseCasual(on: boolean): void {
   if (isRun || linkCasualLock !== null || practiceMode) return;
   casualMode = on;
@@ -752,7 +1146,7 @@ function chooseCasual(on: boolean): void {
 }
 
 function coachEnabled(): boolean {
-  if (isRun || location.hash.length > 1 || seedParam) return false;
+  if (isRun || isChallengeHashShape(location.hash) || seedParam) return false;
   if (params.get('tips') === '1') return true;
   return practiceMode;
 }
@@ -914,6 +1308,7 @@ function syncModalState(): void {
   const top =
     overlays.filter((o) => !o.hidden && getComputedStyle(o).display !== 'none').pop() ?? null;
   if (top === activeModal) return;
+  const previousModal = activeModal;
   if (!activeModal && top) {
     const current = document.activeElement;
     previousFocus = current instanceof HTMLElement && current !== document.body ? current : null;
@@ -924,7 +1319,13 @@ function syncModalState(): void {
     child.inert = top !== null && child !== top && child.id !== ids.srStatus;
   }
   if (top) {
-    const target = modalFocusables(top)[0] ?? top.querySelector<HTMLElement>('.panel');
+    const focusables = modalFocusables(top);
+    let target: HTMLElement | null = null;
+    if (previousModal?.id === ids.posterModal && top.id === ids.result) {
+      const postcard = el('postcardBtn');
+      if (postcard instanceof HTMLElement && focusables.includes(postcard)) target = postcard;
+    }
+    target ??= focusables[0] ?? top.querySelector<HTMLElement>('.panel');
     target?.focus({ preventScroll: true });
   } else if (
     previousFocus &&
@@ -1033,9 +1434,7 @@ function startStage(initial = false): void {
   ghostSamples = [];
   ghostSampleAcc = 0;
   ghostDuration = 0;
-  shareUrl = '';
-  shareUrlPromise = null;
-  shareGhostIncluded = false;
+  resetSharePosterState();
   salvos = 0;
   hits = 0;
   rakes = 0;
@@ -1258,6 +1657,7 @@ function handleEvents(events: DuelEvents): void {
 
 function showResult(): void {
   const win = duel.outcome === 'win';
+  resetSharePosterState();
   paused = false;
   pauseReason = null;
   flushPendingQuality();
@@ -1337,6 +1737,7 @@ function showResult(): void {
     el('runOffer').hidden = true;
     el('shareStatus').textContent = '';
     el('result').hidden = false;
+    preparePoster();
     updateRunHud();
     audio.stinger(win);
     el('duelAgain').focus();
@@ -1433,6 +1834,7 @@ function showResult(): void {
   prepareShareLink();
   updateModeTag();
   el('result').hidden = false;
+  preparePoster();
   audio.stinger(win);
   el('duelAgain').focus();
 }
@@ -1700,6 +2102,7 @@ function pauseGame(reason: AutoPauseReason): boolean {
   if (!shouldAutoPause(phase, paused)) return false;
   paused = true;
   pauseReason = reason;
+  skipAudioAfterPause = true;
   if (reason !== 'user') lastAutoPauseReason = reason;
   flushPendingQuality();
   keys.clear();
@@ -1708,6 +2111,7 @@ function pauseGame(reason: AutoPauseReason): boolean {
   fireQueued = false;
   fireQueuedDouble = false;
   if (!isRun) hideCoachLine();
+  audio.suspend();
   updatePauseUI();
   syncOverlayVisibility();
   return true;
@@ -1809,6 +2213,17 @@ function releaseFire(durationMs: number, source: 'key' | 'pointer' | 'touch', po
 }
 
 function bindInput(): void {
+  window.addEventListener('pointerdown', () => { skipAudioAfterPause = false; }, true);
+  window.addEventListener('touchend', () => {
+    if (!skipAudioAfterPause) audio.start();
+  }, { capture: true, passive: true });
+  window.addEventListener('click', () => {
+    if (skipAudioAfterPause) {
+      skipAudioAfterPause = false;
+      return;
+    }
+    audio.start();
+  }, true);
   const isControl = (code: string) =>
     ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(code);
   window.addEventListener('keydown', (e) => {
@@ -1843,6 +2258,10 @@ function bindInput(): void {
     if (!interactive) keys.add(e.code);
     if (e.repeat) return;
     if (e.code === 'Escape') {
+      if (!el('posterModal').hidden) {
+        closePosterModal();
+        return;
+      }
       togglePause();
       return;
     }
@@ -2049,11 +2468,31 @@ function bindInput(): void {
   }
   el('shareBtn').addEventListener('click', () => {
     audio.start();
-    void copyShareLink();
+    shareChallengeLink();
   });
   el('postcardBtn').addEventListener('click', () => {
     audio.start();
     makePostcard();
+  });
+  el('soundMuteBtn').addEventListener('click', () => {
+    audio.start();
+    setSoundMuted(!soundMuted);
+  });
+  el('audioResumeBtn').addEventListener('click', () => {
+    audio.start();
+    updatePauseUI();
+  });
+  el('posterClose').addEventListener('click', () => {
+    audio.start();
+    closePosterModal();
+  });
+  el('posterDownload').addEventListener('click', () => {
+    audio.start();
+    setPosterStatus('Download started.');
+    schedulePosterRevoke();
+  });
+  (el('shareUrl') as HTMLInputElement).addEventListener('focus', (e) => {
+    (e.target as HTMLInputElement).select();
   });
 }
 
@@ -2239,6 +2678,8 @@ async function init(): Promise<void> {
   await loadIncomingChallenge();
   applyComfort();
   audio.setVolume(soundVolume / 100);
+  audio.setMuted(soundMuted);
+  audio.onStateChange = () => updatePauseUI();
   updatePauseUI();
   syncTouchCopy();
   const modalObserver = new MutationObserver((records) => {
@@ -2284,6 +2725,25 @@ async function init(): Promise<void> {
           shakePref,
           shakeScale: shakeScale(shakePref),
           soundVolume,
+          soundMuted,
+        },
+        audio: {
+          state: audio.state,
+          running: audio.running,
+          ready: audio.ready,
+          pendingResume: audio.pendingResume,
+          needsResumePrompt: audio.needsResumePrompt,
+          muted: audio.getMuted(),
+          effectiveVolume: audio.effectiveVolume(),
+        },
+        share: {
+          url: shareUrl,
+          ghostIncluded: shareGhostIncluded,
+          ready: !(el('shareBtn') as HTMLButtonElement).disabled,
+          fallbackVisible: !(el('shareUrl') as HTMLInputElement).hidden,
+          posterModal: !el('posterModal').hidden,
+          posterReady: posterBlob !== null,
+          posterBusy,
         },
         cues: view.getDuelFxTelemetry().cues,
         dailyState: { ...dailyState, currentStreak: currentDailyStreak(dailyState, todaySeed) },
@@ -2295,6 +2755,7 @@ async function init(): Promise<void> {
           result: incomingMeta ? { ...incomingMeta } : null,
           hasGhost: incomingGhost !== null,
           versionOk: incoming.versionOk,
+          version: incoming.version,
           assisted: incoming.assisted,
           ghostDropped: incoming.ghostDropped,
         },
@@ -2486,8 +2947,20 @@ async function init(): Promise<void> {
   }
 
   let last = performance.now();
+  window.addEventListener('pagehide', () => {
+    audio.setHidden(true);
+    closePosterModal();
+  });
+  window.addEventListener('pageshow', () => {
+    audio.setHidden(false);
+  });
+  window.addEventListener('hashchange', () => {
+    if (isRun) return;
+    location.reload();
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      audio.setHidden(true);
       keys.clear();
       cancelHold();
       cancelTouchInput('hidden');
@@ -2496,6 +2969,7 @@ async function init(): Promise<void> {
       hideCoachLine();
       pauseGame('hidden');
     } else {
+      audio.setHidden(false);
       last = performance.now();
       qualityWarmupUntil = last + 800;
       syncOrientationState();
@@ -2594,7 +3068,7 @@ async function init(): Promise<void> {
               }
             }
             if (duel.outcome) {
-              ghostDuration = Math.max(raceTime, (ghostSamples.length - 1) / GHOST_HZ);
+              ghostDuration = Math.min(600, Math.max(raceTime, (ghostSamples.length - 1) / GHOST_HZ));
               phase = 'sinking';
               sinkTimer = SINK_DURATION;
               frameAcc = 0;

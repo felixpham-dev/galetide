@@ -7,6 +7,12 @@ import {
   controlRole,
 } from '../src/sim/touchControls.ts';
 import {
+  AudioLifecycle,
+  normalizeAudioState,
+  type AudioContextLike,
+  type AudioState,
+} from '../src/sim/audioPolicy.ts';
+import {
   RESIZE_DEBOUNCE_MS,
   isPortraitViewport,
   isActivePhase,
@@ -156,10 +162,14 @@ import {
   encodeGhost,
   decodeGhost,
   GHOST_HZ,
+  GHOST_MAX_SAMPLES,
+  GHOST_MAX_DECODED_BYTES,
   type GhostSample,
 } from '../src/sim/ghost.ts';
 import {
   DUEL_CHALLENGE_MAX_URL,
+  DUEL_CHALLENGE_PREFERRED_URL,
+  isChallengeHashShape,
   DUEL_DAILY_KEY,
   DUEL_DAILY_CASUAL_KEY,
   DUEL_GHOST_MAX_SAMPLES,
@@ -201,6 +211,9 @@ import {
   DUEL_MOTION_KEY,
   DUEL_SHAKE_KEY,
   DUEL_SOUND_KEY,
+  DUEL_MUTE_KEY,
+  parseMuted,
+  encodeMuted,
   DUEL_CASUAL_KEY,
   DUEL_ONBOARDED_KEY,
   parseQualityPref,
@@ -4085,6 +4098,522 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(canResume(true, 500, 500, 'racing'), 'square viewport allows resume');
 }
 
+// --- M3 audio lifecycle policy ---
+{
+  ok(normalizeAudioState('running') === 'running', 'audio normalize running');
+  ok(normalizeAudioState('suspended') === 'suspended', 'audio normalize suspended');
+  ok(normalizeAudioState('interrupted') === 'interrupted', 'audio normalize interrupted');
+  ok(normalizeAudioState('closed') === 'failed', 'audio normalize closed -> failed');
+  ok(normalizeAudioState('weird') === 'suspended' && normalizeAudioState(null) === 'suspended', 'audio normalize unknown -> suspended');
+
+  class FakeCtx implements AudioContextLike {
+    state = 'suspended';
+    resumeCalls = 0;
+    suspendCalls = 0;
+    closeCalls = 0;
+    resumeImpl: () => Promise<void> = () => {
+      this.state = 'running';
+      return Promise.resolve();
+    };
+    suspendImpl: () => Promise<void> = () => {
+      this.state = 'suspended';
+      return Promise.resolve();
+    };
+    resume(): Promise<void> {
+      this.resumeCalls++;
+      return this.resumeImpl();
+    }
+    suspend(): Promise<void> {
+      this.suspendCalls++;
+      return this.suspendImpl();
+    }
+    close(): Promise<void> {
+      this.closeCalls++;
+      return Promise.resolve();
+    }
+  }
+
+  let created = 0;
+  let ctx: FakeCtx | null = null;
+  let timers: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+  let nextTimer = 1;
+  const fakeSetTimeout = (fn: () => void, ms: number): number => {
+    const id = nextTimer++;
+    timers.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  const fakeClearTimeout = (id: number): void => {
+    const t = timers.find((x) => x.id === id);
+    if (t) t.cleared = true;
+  };
+  const advance = (ms: number): void => {
+    for (const t of timers) {
+      if (!t.cleared && t.ms <= ms) {
+        t.cleared = true;
+        t.fn();
+      }
+    }
+  };
+  const states: AudioState[] = [];
+  const lc = new AudioLifecycle({
+    create: () => {
+      created++;
+      ctx = new FakeCtx();
+      return ctx;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+    onStateChange: (s) => states.push(s),
+  });
+  ok(lc.state === 'idle' && !lc.ready && !lc.running && !lc.pendingResume, 'audio lazy idle before start');
+  ok(created === 0, 'audio create not called before start');
+
+  let resolveResume: (() => void) | null = null;
+  ctx = null;
+  // First start creates context; fake resume stays pending until resolved.
+  const first = new AudioLifecycle({
+    create: () => {
+      created++;
+      const c = new FakeCtx();
+      c.resumeImpl = () => new Promise<void>((res) => { resolveResume = res; });
+      ctx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+    onStateChange: (s) => states.push(s),
+  });
+  first.start();
+  ok(created === 1 && first.ready && first.pendingResume && first.state === 'suspended', 'audio first start creates one suspended context and resumes');
+  ok(ctx !== null && (ctx as unknown as FakeCtx).resumeCalls === 1, 'audio resume called once on first gesture');
+  first.start();
+  ok(created === 1 && (ctx as unknown as FakeCtx).resumeCalls === 1, 'audio repeated start does not duplicate context or resume');
+  if (ctx) (ctx as unknown as FakeCtx).state = 'running';
+  if (resolveResume) (resolveResume as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
+  ok(first.state === 'running' && first.running && !first.pendingResume, 'audio resume resolves to running');
+  ok(!first.needsGesture, 'audio running needs no gesture prompt');
+
+  // Timeout then retry on next gesture.
+  const retry = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.resumeImpl = () => new Promise<void>(() => {});
+      ctx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+  });
+  retry.start();
+  ok(retry.pendingResume && retry.state === 'suspended', 'audio pending resume before timeout');
+  advance(500);
+  ok(!retry.pendingResume && retry.state === 'suspended' && retry.needsGesture, 'audio resume timeout clears pending and keeps prompt');
+  retry.start();
+  ok(ctx !== null && (ctx as unknown as FakeCtx).resumeCalls === 2 && retry.pendingResume, 'audio next gesture retries resume');
+  if (ctx) (ctx as unknown as FakeCtx).state = 'running';
+  retry.sync();
+  ok(retry.state === 'running' && !retry.pendingResume, 'audio statechange sync clears pending');
+
+  // Interrupted state resumes only on gesture.
+  const interrupted = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.state = 'interrupted';
+      c.resumeImpl = () => {
+        c.state = 'running';
+        return Promise.resolve();
+      };
+      ctx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+  });
+  interrupted.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  ok(interrupted.state === 'running' && ctx !== null && (ctx as unknown as FakeCtx).resumeCalls === 1, 'audio interrupted resumes on gesture');
+
+  // Hidden suspend, no auto-resume on visible.
+  const vis = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.state = 'running';
+      ctx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+  });
+  vis.start();
+  ok(vis.state === 'running', 'audio running context starts without resume');
+  vis.setHidden(true);
+  ok(vis.state === 'suspended' && ctx !== null && (ctx as unknown as FakeCtx).suspendCalls === 1, 'audio hidden suspends context');
+  vis.setHidden(false);
+  ok(vis.state === 'suspended' && ctx !== null && (ctx as unknown as FakeCtx).resumeCalls === 0, 'audio visible does not auto-resume');
+  vis.start();
+  ok(ctx !== null && (ctx as unknown as FakeCtx).resumeCalls === 1, 'audio gesture after visible resumes');
+
+  // Missing AudioContext -> failed, retry create on next gesture.
+  let attempts = 0;
+  const missing = new AudioLifecycle({
+    create: () => {
+      attempts++;
+      return null;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+  });
+  missing.start();
+  ok(missing.state === 'failed' && !missing.ready && !missing.needsGesture, 'audio missing context fails cleanly');
+  missing.start();
+  ok(attempts === 2 && missing.state === 'failed', 'audio failed create retries on next gesture');
+
+  // Statechange sync to interrupted.
+  const syncLc = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.state = 'running';
+      ctx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+  });
+  syncLc.start();
+  if (ctx) (ctx as unknown as FakeCtx).state = 'interrupted';
+  syncLc.sync();
+  ok(syncLc.state === 'interrupted' && syncLc.needsGesture, 'audio statechange sync detects interrupted');
+
+  // Stale in-flight resume must not override a later suspend/hidden.
+  let staleResolve: (() => void) | null = null;
+  let staleCtx: FakeCtx | null = null;
+  const stale = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.resumeImpl = () => new Promise<void>((res) => { staleResolve = res; });
+      staleCtx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+  });
+  stale.start();
+  const sc = staleCtx as unknown as FakeCtx | null;
+  ok(stale.pendingResume && stale.state === 'suspended', 'audio stale test starts pending resume');
+  stale.setHidden(true);
+  ok(stale.state === 'suspended' && !stale.pendingResume && sc !== null && sc.suspendCalls === 1, 'audio hidden suspends pending resume');
+  if (sc) sc.state = 'running';
+  const resolveStale = staleResolve as unknown as (() => void) | null;
+  if (resolveStale) resolveStale();
+  await Promise.resolve();
+  await Promise.resolve();
+  ok(stale.state === 'suspended' && !stale.running, 'audio late resume resolution ignored while hidden');
+  stale.sync();
+  ok(
+    stale.state === 'suspended' && !stale.running && sc !== null && sc.suspendCalls === 2 && sc.state === 'suspended',
+    'audio hidden sync requests real suspend and clamps state',
+  );
+  if (sc) sc.state = 'suspended';
+  stale.setHidden(false);
+  stale.suspend();
+  ok(sc !== null && sc.suspendCalls === 2 && stale.state === 'suspended', 'audio suspend is idempotent when already suspended');
+
+  // Visible return must not promote a context that stayed running while hidden.
+  let hiddenSafeCtx: FakeCtx | null = null;
+  const hiddenSafe = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.state = 'running';
+      hiddenSafeCtx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+  });
+  hiddenSafe.start();
+  hiddenSafe.setHidden(true);
+  const hsc = hiddenSafeCtx as unknown as FakeCtx | null;
+  ok(hiddenSafe.state === 'suspended' && hsc !== null && hsc.suspendCalls === 1, 'audio hidden suspend starts');
+  if (hsc) hsc.state = 'running';
+  hiddenSafe.setHidden(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  ok(
+    hiddenSafe.state === 'suspended' &&
+      !hiddenSafe.running &&
+      hsc !== null &&
+      hsc.suspendCalls === 2 &&
+      hsc.state === 'suspended',
+    'audio visible re-suspends a context left running while hidden',
+  );
+  hiddenSafe.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  ok(hiddenSafe.state === 'running' && hsc !== null && hsc.resumeCalls === 1, 'audio gesture recovers after hidden-cycle suspension');
+
+  // Interrupted statechange during a pending resume clears pending so next gesture retries.
+  let interCtx: FakeCtx | null = null;
+  const inter = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.resumeImpl = () => new Promise<void>(() => {});
+      interCtx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+  });
+  inter.start();
+  const ic = interCtx as unknown as FakeCtx | null;
+  ok(inter.pendingResume && ic !== null && ic.resumeCalls === 1, 'audio interrupted test starts pending resume');
+  if (ic) ic.state = 'interrupted';
+  inter.sync();
+  ok(!inter.pendingResume && inter.state === 'interrupted' && inter.needsGesture, 'audio interrupted statechange clears pending resume');
+  inter.start();
+  ok(ic !== null && ic.resumeCalls === 2 && inter.pendingResume, 'audio next gesture retries after interrupted pending');
+
+  // Creation exception is caught and becomes failed; next gesture can retry.
+  let throwOnce = true;
+  let throwCreated = 0;
+  const throwing = new AudioLifecycle({
+    create: () => {
+      if (throwOnce) {
+        throwOnce = false;
+        throw new Error('AudioContext exploded');
+      }
+      throwCreated++;
+      const c = new FakeCtx();
+      c.state = 'running';
+      interCtx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+  });
+  throwing.start();
+  ok(throwing.state === 'failed' && !throwing.ready, 'audio create throw becomes failed without escaping');
+  throwing.start();
+  ok(throwCreated === 1 && throwing.state === 'running' && throwing.ready, 'audio gesture retries create after failure');
+
+  // Dispose closes the context and clears ready/state.
+  let dispCtx: FakeCtx | null = null;
+  const disp = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.state = 'running';
+      dispCtx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+  });
+  disp.start();
+  disp.dispose();
+  const dc = dispCtx as unknown as FakeCtx | null;
+  ok(!disp.ready && disp.state === 'failed' && dc !== null && dc.closeCalls === 1, 'audio dispose closes context and clears state');
+
+  ok(DUEL_MUTE_KEY === 'galetide.duel.mute.v1', 'mute storage key');
+  ok(parseMuted(null) === false && parseMuted('0') === false && parseMuted('1') === true, 'parseMuted');
+  ok(encodeMuted(true) === '1' && encodeMuted(false) === '0', 'encodeMuted');
+}
+
+// --- M3 ghost caps / hash shape / preferred URL ---
+{
+  ok(GHOST_MAX_SAMPLES === 1500 && GHOST_MAX_DECODED_BYTES === 13500, 'ghost decoded caps exported');
+  ok(DUEL_CHALLENGE_PREFERRED_URL === 2000, 'challenge preferred URL constant');
+
+  const many: GhostSample[] = [];
+  for (let i = 0; i < GHOST_MAX_SAMPLES + 1; i++) {
+    many.push({ x: i * 0.1, y: 1, z: 0, yaw: 0, pitch: 0, roll: 0 });
+  }
+  const rawOver = packGhost(many);
+  let overBin = '';
+  for (let i = 0; i < rawOver.length; i++) overBin += String.fromCharCode(rawOver[i]);
+  const overBody = btoa(overBin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const overCode = `v2r.${(30000).toString(36)}.${overBody}`;
+  ok((await decodeGhost(overCode)) === null, 'decodeGhost rejects over max samples');
+  const truncatedCode = await encodeGhost(many, 300);
+  const truncatedDec = await decodeGhost(truncatedCode);
+  ok(truncatedDec !== null && truncatedDec.samples.length === GHOST_MAX_SAMPLES, 'encodeGhost truncates samples to max cap');
+  ok((await decodeGhost('v2r.10!.AAAAAAAAAAAA')) === null, 'decodeGhost rejects non-base36 duration character');
+  ok((await decodeGhost('v2r.zzzz.AAAAAAAAAAAA')) === null, 'decodeGhost rejects duration over 600s cap');
+  ok((await decodeGhost('v2r.10.AAAA')) === null, 'decodeGhost rejects wrong sample byte length');
+  ok((await decodeGhost('v2r.0.')) === null, 'decodeGhost rejects empty body');
+  ok((await decodeGhost(`v2r.0.${'A'.repeat(200001)}`)) === null, 'decodeGhost rejects over code length');
+
+  const one: GhostSample[] = [{ x: 1, y: 2, z: 3, yaw: 0.1, pitch: 0.2, roll: 0.3 }];
+  const oneCode = await encodeGhost(one, 0);
+  const oneDec = await decodeGhost(oneCode);
+  ok(oneDec !== null && oneDec.samples.length === 1, 'decodeGhost accepts single-sample ghost');
+
+  const bombRaw = new Uint8Array((GHOST_MAX_SAMPLES + 1) * 9);
+  const bombStream = new CompressionStream('deflate-raw');
+  const bombWriter = bombStream.writable.getWriter();
+  void bombWriter.write(bombRaw);
+  void bombWriter.close();
+  const bombReader = bombStream.readable.getReader();
+  const bombParts: Uint8Array[] = [];
+  for (;;) {
+    const { done, value } = await bombReader.read();
+    if (done) break;
+    bombParts.push(value);
+  }
+  const bombBytes = new Uint8Array(bombParts.reduce((sum, part) => sum + part.length, 0));
+  let bombOffset = 0;
+  for (const part of bombParts) {
+    bombBytes.set(part, bombOffset);
+    bombOffset += part.length;
+  }
+  let bombBin = '';
+  for (let i = 0; i < bombBytes.length; i++) bombBin += String.fromCharCode(bombBytes[i]);
+  const bombBody = btoa(bombBin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const bomb = `v2z.${(1000).toString(36)}.${bombBody}`;
+  ok(bomb.startsWith('v2z.') && (await decodeGhost(bomb)) === null, 'decodeGhost rejects compressed bomb over decoded byte cap');
+  const overChallenge = await decodeDuelChallenge(`#v=2&r=w72.3-100-5-3&g=${bomb}`);
+  ok(
+    overChallenge.ghost === null &&
+      overChallenge.ghostDropped === 'invalid' &&
+      overChallenge.result?.outcome === 'win',
+    'decodeDuelChallenge rejects over max samples and keeps result',
+  );
+  let fakeCancelled = false;
+  const realDecompression = globalThis.DecompressionStream;
+  class FakeDecompressionStream {
+    writable = {
+      getWriter: () => ({
+        write: () => Promise.resolve(),
+        close: () => Promise.resolve(),
+      }),
+    };
+    readable = {
+      getReader: () => ({
+        read: () => Promise.resolve({ done: false, value: new Uint8Array(9000) }),
+        cancel: () => {
+          fakeCancelled = true;
+          return Promise.resolve();
+        },
+      }),
+    };
+  }
+  try {
+    (globalThis as unknown as { DecompressionStream: unknown }).DecompressionStream = FakeDecompressionStream;
+    const capped = await decodeGhost('v2z.0.AAAA');
+    ok(capped === null && fakeCancelled, 'decodeGhost cancels streaming once decoded byte cap is exceeded');
+  } finally {
+    (globalThis as unknown as { DecompressionStream: unknown }).DecompressionStream = realDecompression;
+  }
+  const clampedDur = await encodeGhost(one, 999);
+  const clampedDurDec = await decodeGhost(clampedDur);
+  ok(clampedDurDec !== null && clampedDurDec.duration === 600, 'encodeGhost clamps duration to decode cap');
+
+  const clamped = parseResultParam('w9999.9-999-99999-99999');
+  ok(
+    clamped !== null && clamped.time <= 3600 && clamped.hull <= 100 && clamped.salvos <= 10000 && clamped.hits <= 10000,
+    'parseResultParam bounds absurd metadata',
+  );
+  ok(
+    parseResultParam(null) === null &&
+      parseResultParam('') === null &&
+      parseResultParam('w1.0-100-0-0-extra') === null &&
+      parseResultParam('w-1.0-100-0-0') === null &&
+      parseResultParam('x1.0-100-0-0') === null &&
+      parseResultParam('wNaN-1-1-1') === null,
+    'parseResultParam rejects malformed or out-of-grammar inputs',
+  );
+  const fracMeta = parseResultParam('l12.34-50-3-2');
+  ok(
+    fracMeta !== null &&
+      fracMeta.outcome === 'lose' &&
+      fracMeta.time === 12.34 &&
+      fracMeta.hull === 50 &&
+      fracMeta.salvos === 3 &&
+      fracMeta.hits === 2,
+    'parseResultParam accepts fractional time and exact fields',
+  );
+
+  ok(isChallengeHashShape('#v=2&r=w72.3-100-5-3'), 'challenge hash shape valid v2');
+  ok(isChallengeHashShape('#v=1&r=l30.0-40-2-1&g=abc'), 'challenge hash shape valid v1 with ghost');
+  ok(!isChallengeHashShape(''), 'challenge hash shape empty false');
+  ok(!isChallengeHashShape('#garbage'), 'challenge hash shape garbage false');
+  ok(!isChallengeHashShape('#v=2'), 'challenge hash shape missing result false');
+  ok(!isChallengeHashShape('#v=x&r=w72.3-100-5-3'), 'challenge hash shape non-numeric version false');
+  ok(!isChallengeHashShape('#v=2&r=bad'), 'challenge hash shape bad result false');
+
+  const meta: DuelOutcomeMeta = { outcome: 'win', time: 72.3, hull: 100, salvos: 5, hits: 3 };
+  const preferred = buildChallengeUrl('https://galetide.example/duel', 20261215, meta, 'x'.repeat(2500));
+  ok(!preferred.ghostIncluded && preferred.length <= DUEL_CHALLENGE_PREFERRED_URL, 'buildChallengeUrl drops ghost over preferred 2000');
+  ok(preferred.url.includes('seed=20261215') && new URL(preferred.url).hash.includes('r=w72.3-100-5-3'), 'preferred fallback keeps seed and result');
+  const oldInvalidHash = `#v=1&r=w72.3-100-5-3&g=${'A'.repeat(2500)}`;
+  const oldLink = await decodeDuelChallenge(oldInvalidHash);
+  ok(
+    oldInvalidHash.length <= 4000 &&
+      oldLink.version === 1 &&
+      oldLink.versionOk &&
+      oldLink.result?.outcome === 'win' &&
+      oldLink.result.time === 72.3 &&
+      oldLink.result.hull === 100 &&
+      oldLink.result.salvos === 5 &&
+      oldLink.result.hits === 3 &&
+      oldLink.ghost === null &&
+      oldLink.ghostDropped === 'invalid',
+    'decode keeps exact result and rejects invalid ghost inside old 4000-window hash',
+  );
+  const v1Link = await decodeDuelChallenge('#v=1&r=l30.0-40-2-1');
+  ok(
+    v1Link.version === 1 &&
+      v1Link.versionOk &&
+      !v1Link.assisted &&
+      v1Link.result?.outcome === 'lose' &&
+      v1Link.result.time === 30 &&
+      v1Link.result.hull === 40 &&
+      v1Link.result.salvos === 2 &&
+      v1Link.result.hits === 1 &&
+      v1Link.ghost === null &&
+      v1Link.ghostDropped === null,
+    'decodeDuelChallenge accepts legacy v1 result-only link',
+  );
+
+  const oldSamples: GhostSample[] = [];
+  for (let i = 0; i < 200; i++) {
+    oldSamples.push({
+      x: 10 * Math.sin(i * 0.37) + i * 0.13,
+      y: 1 + 2 * Math.sin(i * 0.11),
+      z: -i * 0.45 + Math.cos(i * 1.7),
+      yaw: Math.sin(i * 0.23) * 1.3,
+      pitch: Math.cos(i * 0.31) * 0.12,
+      roll: Math.sin(i * 0.43) * 0.2,
+    });
+  }
+  const oldCode = await encodeGhost(oldSamples, 40);
+  const oldHash = `#v=2&r=w72.3-100-5-3&g=${oldCode}`;
+  const oldDecoded = await decodeDuelChallenge(oldHash);
+  ok(
+    oldHash.length > 2000 &&
+      oldHash.length <= 4000 &&
+      oldDecoded.version === 2 &&
+      oldDecoded.versionOk &&
+      oldDecoded.ghostDropped === null &&
+      oldDecoded.result?.outcome === 'win' &&
+      oldDecoded.result.time === 72.3 &&
+      oldDecoded.ghost !== null &&
+      oldDecoded.ghost.samples.length === 200,
+    'decodeDuelChallenge accepts valid 2001-4000 char ghost link while preferred cap drops it',
+  );
+  const oldBuilt = buildChallengeUrl('https://galetide.example/duel', 20261215, meta, oldCode);
+  ok(!oldBuilt.ghostIncluded && oldBuilt.length <= DUEL_CHALLENGE_PREFERRED_URL, 'buildChallengeUrl drops valid old-window ghost over 2000');
+}
+
 // --- mobile HTML parity (duel/run) ---
 {
   const duelHtml = readFileSync(new URL('../duel.html', import.meta.url), 'utf8');
@@ -4098,6 +4627,12 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     'id="run-refit"',
     'class="panel refit-panel" tabindex="-1"',
     'class="status help-touch"',
+    'id="share-url"',
+    'id="poster-modal"',
+    'id="poster-close"',
+    'id="poster-download"',
+    'id="sound-mute-btn"',
+    'id="audio-resume-btn"',
   ];
   ok(hooks.every((hook) => duelHtml.includes(hook)), 'duel.html contains M2 hooks');
   ok(hooks.every((hook) => runHtml.includes(hook)), 'run.html contains M2 hooks');
@@ -4107,6 +4642,20 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ),
     'duel.html and run.html rotate overlay has dialog aria attributes',
   );
+  const m3Hooks = [
+    'id="poster-modal" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="poster-title" aria-describedby="poster-desc"',
+    'class="panel poster-panel" tabindex="-1"',
+    '<img id="poster-img" class="poster-img" alt="GALETIDE match poster" />',
+    'id="poster-close"',
+    'id="poster-download"',
+    'id="poster-status" class="status" role="status"',
+    'id="share-url" class="share-url" type="text" readonly hidden aria-label="Challenge link" autocomplete="off" spellcheck="false"',
+    'id="sound-mute-btn" class="toggle-btn" type="button" aria-pressed="false" aria-label="Mute sound"',
+    'id="audio-resume-btn" class="secondary audio-resume" type="button" hidden',
+    'id="duel-result" class="overlay" hidden role="dialog" aria-modal="true"',
+  ];
+  ok(m3Hooks.every((hook) => duelHtml.includes(hook)), 'duel.html contains M3 dialog/share/mute a11y hooks');
+  ok(m3Hooks.every((hook) => runHtml.includes(hook)), 'run.html contains M3 dialog/share/mute a11y hooks');
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);
