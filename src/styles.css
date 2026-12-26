@@ -3165,3 +3165,38 @@ body.touch-input #poster-status {
 body.touch-input #poster-download {
   min-height: 44px;
 }
+
+/* M4: graphics context loss overlay */
+#context-overlay {
+  z-index: 32;
+}
+
+.context-desc {
+  margin: 0 auto 4px;
+  max-width: 320px;
+  line-height: 1.5;
+  color: #cfe3ec;
+}
+
+#context-resume-btn {
+  min-height: 46px;
+}
+
+#context-resume-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+body.touch-input .context-panel {
+  width: min(420px, 100%);
+  padding: 24px 18px;
+}
+
+body.touch-input .context-desc {
+  font-size: 14px;
+}
+
+body.touch-input #context-resume-btn {
+  min-height: 44px;
+  font-size: 12px;
+}

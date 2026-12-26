@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { qualityLod, type DuelQualityTier } from '../sim/duelSettings.ts';
 
 const vertexShader = /* glsl */ `
 varying vec3 vDir;
@@ -10,7 +11,8 @@ void main() {
 }
 `;
 
-const fragmentShader = /* glsl */ `
+function skyFragmentShader(cloudOctaves: number, scudOctaves: number): string {
+  return /* glsl */ `
 uniform vec3 uTop;
 uniform vec3 uHorizon;
 uniform vec3 uFogColor;
@@ -44,7 +46,7 @@ float noise(vec2 p) {
 float fbm(vec2 p) {
   float v = 0.0;
   float a = 0.5;
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < ${cloudOctaves}; i++) {
     v += noise(p) * a;
     p = p * 2.03 + vec2(17.3, 9.1);
     a *= 0.5;
@@ -55,7 +57,7 @@ float fbm(vec2 p) {
 float fbm3(vec2 p) {
   float v = 0.0;
   float a = 0.55;
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < ${scudOctaves}; i++) {
     v += noise(p) * a;
     p = p * 2.07 + vec2(5.3, 11.7);
     a *= 0.5;
@@ -112,9 +114,10 @@ void main() {
   #include <colorspace_fragment>
 }
 `;
+}
 
 export interface SkyHandle {
-  mesh: THREE.Mesh;
+  mesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
   uniforms: {
     uTop: { value: THREE.Color };
     uHorizon: { value: THREE.Color };
@@ -127,9 +130,33 @@ export interface SkyHandle {
     uTime: { value: number };
     uStorm: { value: number };
   };
+  tier: DuelQualityTier;
+  widthSegments: number;
+  heightSegments: number;
+  cloudOctaves: number;
+  scudOctaves: number;
 }
 
-export function createSky(): SkyHandle {
+function makeSkyMaterial(
+  uniforms: SkyHandle['uniforms'],
+  cloudOctaves: number,
+  scudOctaves: number,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader,
+    fragmentShader: skyFragmentShader(cloudOctaves, scudOctaves),
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+  });
+}
+
+function normalizeSkyTier(tier: DuelQualityTier): DuelQualityTier {
+  return tier === 'low' || tier === 'medium' ? tier : 'high';
+}
+
+export function createSky(tier: DuelQualityTier = 'high'): SkyHandle {
   const uniforms: SkyHandle['uniforms'] = {
     uTop: { value: new THREE.Color(0x0d1722) },
     uHorizon: { value: new THREE.Color(0x31465a) },
@@ -142,16 +169,49 @@ export function createSky(): SkyHandle {
     uTime: { value: 0 },
     uStorm: { value: 0.6 },
   };
-  const material = new THREE.ShaderMaterial({
-    uniforms,
-    vertexShader,
-    fragmentShader,
-    side: THREE.BackSide,
-    depthWrite: false,
-    fog: false,
-  });
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(3500, 32, 20), material);
+  const safeTier = normalizeSkyTier(tier);
+  const lod = qualityLod(safeTier);
+  const material = makeSkyMaterial(uniforms, lod.skyCloudOctaves, lod.skyScudOctaves);
+  const mesh = new THREE.Mesh(
+    new THREE.SphereGeometry(3500, lod.skyWidthSegments, lod.skyHeightSegments),
+    material,
+  );
   mesh.frustumCulled = false;
   mesh.renderOrder = -10;
-  return { mesh, uniforms };
+  return {
+    mesh,
+    uniforms,
+    tier: safeTier,
+    widthSegments: lod.skyWidthSegments,
+    heightSegments: lod.skyHeightSegments,
+    cloudOctaves: lod.skyCloudOctaves,
+    scudOctaves: lod.skyScudOctaves,
+  };
+}
+
+export function setSkyLod(sky: SkyHandle, tier: DuelQualityTier): void {
+  const safeTier = normalizeSkyTier(tier);
+  if (safeTier === sky.tier) return;
+  const lod = qualityLod(safeTier);
+  if (lod.skyWidthSegments !== sky.widthSegments || lod.skyHeightSegments !== sky.heightSegments) {
+    const next = new THREE.SphereGeometry(3500, lod.skyWidthSegments, lod.skyHeightSegments);
+    sky.mesh.geometry.dispose();
+    sky.mesh.geometry = next;
+    sky.widthSegments = lod.skyWidthSegments;
+    sky.heightSegments = lod.skyHeightSegments;
+  }
+  if (lod.skyCloudOctaves !== sky.cloudOctaves || lod.skyScudOctaves !== sky.scudOctaves) {
+    const next = makeSkyMaterial(sky.uniforms, lod.skyCloudOctaves, lod.skyScudOctaves);
+    const previous = sky.mesh.material;
+    sky.mesh.material = next;
+    previous.dispose();
+    sky.cloudOctaves = lod.skyCloudOctaves;
+    sky.scudOctaves = lod.skyScudOctaves;
+  }
+  sky.tier = safeTier;
+}
+
+export function disposeSky(sky: SkyHandle): void {
+  sky.mesh.geometry.dispose();
+  sky.mesh.material.dispose();
 }

@@ -271,6 +271,18 @@
       </div>
     </div>
 
+    <div id="context-overlay" class="overlay context-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="context-title" aria-describedby="context-desc">
+      <div class="panel context-panel" tabindex="-1">
+        <svg class="panel-icon" aria-hidden="true"><use href="#i-compass" /></svg>
+        <p class="sub">GRAPHICS</p>
+        <h2 id="context-title">GRAPHICS INTERRUPTED</h2>
+        <p id="context-desc" class="context-desc">The graphics context was lost. Your race is paused.</p>
+        <div class="actions">
+          <button id="context-resume-btn" class="primary" type="button" disabled>RESTORING GRAPHICS…</button>
+        </div>
+      </div>
+    </div>
+
     <script type="module" src="/src/duelBoot.ts"></script>
   </body>
 </html>

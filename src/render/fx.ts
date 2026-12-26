@@ -205,6 +205,8 @@ export interface FxQuality {
 }
 
 export class FxSystem {
+  private scene: THREE.Scene;
+  private disposed = false;
   private alphaBatch: Batch;
   private addBatch: Batch;
   private alphaPool: Particle[] = [];
@@ -218,6 +220,7 @@ export class FxSystem {
   private windZ = 0;
 
   constructor(scene: THREE.Scene, quality: FxQuality = { tier: 'high' }, seed = 1) {
+    this.scene = scene;
     const atlas = getFxAtlas();
     this.tier = quality.tier;
     this.setSeed(seed);
@@ -282,6 +285,17 @@ export class FxSystem {
     this.addBatch.geometry.instanceCount = 0;
     this.alphaBatch.mesh.visible = false;
     this.addBatch.mesh.visible = false;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.reset();
+    for (const batch of [this.alphaBatch, this.addBatch]) {
+      this.scene.remove(batch.mesh);
+      batch.geometry.dispose();
+      batch.material.dispose();
+    }
   }
 
   private countN(n: number): number {

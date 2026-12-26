@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { WAVE_COUNT, type WaveSet } from '../sim/waves.ts';
+import { qualityLod, type DuelQualityTier } from '../sim/duelSettings.ts';
 
 const vertexShader = /* glsl */ `
 uniform float uTime;
@@ -173,14 +174,25 @@ export interface OceanHandle {
     uFlash: { value: number };
     uChop: { value: number };
   };
+  tier: DuelQualityTier;
+  rings: number;
+  sectors: number;
 }
+
+const REFERENCE_OCEAN_RINGS = 150;
 
 function buildRadialGrid(rings: number, sectors: number): THREE.BufferGeometry {
   const positions = new Float32Array((rings + 1) * (sectors + 1) * 3);
   let ptr = 0;
   for (let i = 0; i <= rings; i++) {
-    // Dense near the boat, coarse at the horizon.
-    const r = 0.35 * i + 0.055 * i * i;
+    // Dense near the boat, coarse at the horizon; lower tiers keep the same radius.
+    let r: number;
+    if (rings === REFERENCE_OCEAN_RINGS) {
+      r = 0.35 * i + 0.055 * i * i;
+    } else {
+      const x = i / rings;
+      r = 0.35 * REFERENCE_OCEAN_RINGS * x + 0.055 * REFERENCE_OCEAN_RINGS * REFERENCE_OCEAN_RINGS * x * x;
+    }
     for (let j = 0; j <= sectors; j++) {
       const a = (j / sectors) * Math.PI * 2;
       positions[ptr++] = Math.cos(a) * r;
@@ -212,8 +224,14 @@ function buildRadialGrid(rings: number, sectors: number): THREE.BufferGeometry {
   return geo;
 }
 
-export function createOcean(waves: WaveSet): OceanHandle {
-  const geometry = buildRadialGrid(150, 128);
+function normalizeOceanTier(tier: DuelQualityTier): DuelQualityTier {
+  return tier === 'low' || tier === 'medium' ? tier : 'high';
+}
+
+export function createOcean(waves: WaveSet, tier: DuelQualityTier = 'high'): OceanHandle {
+  const safeTier = normalizeOceanTier(tier);
+  const lod = qualityLod(safeTier);
+  const geometry = buildRadialGrid(lod.oceanRings, lod.oceanSectors);
 
   const waveA: THREE.Vector4[] = [];
   const waveB: THREE.Vector4[] = [];
@@ -254,5 +272,28 @@ export function createOcean(waves: WaveSet): OceanHandle {
 
   const mesh = new THREE.Mesh(geometry, material);
   mesh.frustumCulled = false;
-  return { mesh, uniforms };
+  return {
+    mesh,
+    uniforms,
+    tier: safeTier,
+    rings: lod.oceanRings,
+    sectors: lod.oceanSectors,
+  };
+}
+
+export function setOceanLod(ocean: OceanHandle, tier: DuelQualityTier): void {
+  const safeTier = normalizeOceanTier(tier);
+  if (safeTier === ocean.tier) return;
+  const lod = qualityLod(safeTier);
+  const next = buildRadialGrid(lod.oceanRings, lod.oceanSectors);
+  ocean.mesh.geometry.dispose();
+  ocean.mesh.geometry = next;
+  ocean.tier = safeTier;
+  ocean.rings = lod.oceanRings;
+  ocean.sectors = lod.oceanSectors;
+}
+
+export function disposeOcean(ocean: OceanHandle): void {
+  ocean.mesh.geometry.dispose();
+  (ocean.mesh.material as THREE.Material).dispose();
 }
