@@ -69,7 +69,11 @@ type M1Scenario =
   | 'm5-fallback-init'
   | 'm5-onboarding-help'
   | 'm5-run-touch-help'
-  | 'm5-pwa-mobile';
+  | 'm5-pwa-mobile'
+  | 'm6-casual-layout'
+  | 'm6-a11y'
+  | 'm6-coach-stages'
+  | 'm6-fallback-load';
 
 interface LaneSpec {
   name: string;
@@ -84,6 +88,9 @@ interface LaneSpec {
   expectedQuery?: string[];
   fallbackReason?: 'webgl2' | 'load' | 'init';
   expectGameChunk?: boolean;
+  blockedUrls?: string[];
+  expectedNetworkErrors?: string[];
+  expectedConsoleErrors?: string[];
 }
 
 const AUDIO_STUB_SCRIPT = `(() => {
@@ -778,6 +785,86 @@ const LANES: LaneSpec[] = [
     expectPath: '/mobile',
     screenshot: 'm5-pwa-mobile-390x844.png',
     scenario: 'm5-pwa-mobile',
+  },
+  {
+    name: 'm6-casual-568',
+    kind: 'game',
+    profile: 'phone-568',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm6-casual-568x320.png',
+    desktopOverride: true,
+    scenario: 'm6-casual-layout',
+  },
+  {
+    name: 'm6-casual-844',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm6-casual-844x390.png',
+    desktopOverride: true,
+    scenario: 'm6-casual-layout',
+  },
+  {
+    name: 'm6-casual-932',
+    kind: 'game',
+    profile: 'phone-932',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm6-casual-932x430.png',
+    desktopOverride: true,
+    scenario: 'm6-casual-layout',
+  },
+  {
+    name: 'm6-casual-1024',
+    kind: 'game',
+    profile: 'tablet-landscape',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm6-casual-1024x768.png',
+    scenario: 'm6-casual-layout',
+  },
+  {
+    name: 'm6-a11y',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm6-a11y-844x390.png',
+    desktopOverride: true,
+    scenario: 'm6-a11y',
+  },
+  {
+    name: 'm6-coach-stages',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: '/duel?debug=1',
+    expectPath: '/duel',
+    screenshot: 'm6-coach-stages-844x390.png',
+    expectedQuery: ['debug=1'],
+    scenario: 'm6-coach-stages',
+  },
+  {
+    name: 'm6-fallback-load',
+    kind: 'fallback',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}&low=1#v=2&r=w72.3-100-5-3`,
+    expectPath: '/mobile',
+    screenshot: 'm6-fallback-load-844x390.png',
+    fallbackReason: 'load',
+    blockedUrls: ['*/assets/duelMain-*.js'],
+    expectedNetworkErrors: ['/assets/duelMain-'],
+    expectedConsoleErrors: ['Failed to load resource: net::ERR_BLOCKED_BY_CLIENT'],
+    scenario: 'm6-fallback-load',
+  },
+  {
+    name: 'm6-mobile-bad-retry',
+    kind: 'notice',
+    profile: 'phone',
+    path: '/mobile?reason=webgl2&retry=%2F%2Fevil.example%2Fduel',
+    expectPath: '/mobile',
+    screenshot: 'm6-mobile-bad-retry-390x844.png',
   },
 ];
 
@@ -1598,7 +1685,9 @@ class LaneCollector {
           if (params.canceled === true) return;
           const id = typeof params.requestId === 'string' ? params.requestId : '';
           const info = this.requests.get(id);
-          const text = typeof params.errorText === 'string' ? params.errorText : 'loading failed';
+          const rawText = typeof params.errorText === 'string' ? params.errorText : '';
+          const blockedReason = typeof params.blockedReason === 'string' ? params.blockedReason : '';
+          const text = rawText || (blockedReason ? `blocked(${blockedReason})` : 'loading failed');
           if (info) {
             info.failed = text;
             this.networkErrors.push(`${text} ${displayPath(info.url, this.origin)}`);
@@ -2283,11 +2372,20 @@ function checkLayout(
       r ? JSON.stringify(r) : 'missing',
     );
   }
+  const fire = layout.items['touch-fire'];
+  const centerX = layout.viewport.w / 2;
+  const overlaps = (a: TouchRect | null | undefined, b: TouchRect | null | undefined): boolean =>
+    !!a && !!b && a.visible && b.visible && a.x < b.x + b.w - 0.5 && a.x + a.w > b.x + 0.5 && a.y < b.y + b.h - 0.5 && a.y + a.h > b.y + 0.5;
   if (scheme === 'standard') {
     const slider = layout.items['touch-throttle'] ?? null;
     check(
       `${prefix}: standard throttle slider visible 56px+`,
       !!slider && slider.visible && slider.w >= 56 && slider.h >= 56 && within(slider),
+      slider ? JSON.stringify(slider) : 'missing',
+    );
+    check(
+      `${prefix}: standard throttle slider stays on left`,
+      !!slider && slider.visible && slider.x + slider.w <= centerX + 0.5,
       slider ? JSON.stringify(slider) : 'missing',
     );
     check(
@@ -2305,8 +2403,47 @@ function checkLayout(
       );
     }
     check(`${prefix}: throttle slider hidden in casual`, !layout.items['touch-throttle']?.visible);
+    const boost = layout.items['touch-boost'];
+    const brake = layout.items['touch-brake'];
+    const steer = [...(layout.items['touch-steer-left'] ? [layout.items['touch-steer-left']] : []), ...(layout.items['touch-steer-right'] ? [layout.items['touch-steer-right']] : [])];
+    const topBtns = ['touch-pause', 'touch-camera', 'touch-camera-reset', 'touch-restart'].map((id) => layout.items[id]);
+    check(
+      `${prefix}: casual boost/brake cluster sits on the right`,
+      !!boost && !!brake && boost.visible && brake.visible && boost.x >= centerX - 0.5 && brake.x >= centerX - 0.5,
+      `boost=${JSON.stringify(boost)} brake=${JSON.stringify(brake)} center=${centerX}`,
+    );
+    check(
+      `${prefix}: casual boost stacks above brake, left of fire`,
+      !!boost &&
+        !!brake &&
+        !!fire &&
+        boost.visible &&
+        brake.visible &&
+        fire.visible &&
+        boost.y + boost.h <= brake.y + 0.5 &&
+        boost.x + boost.w <= fire.x + 0.5 &&
+        brake.x + brake.w <= fire.x + 0.5,
+      `boost=${JSON.stringify(boost)} brake=${JSON.stringify(brake)} fire=${JSON.stringify(fire)}`,
+    );
+    const clusterClear =
+      !!boost &&
+      !!brake &&
+      !overlaps(boost, brake) &&
+      !overlaps(boost, fire) &&
+      !overlaps(brake, fire) &&
+      !steer.some((s) => overlaps(boost, s) || overlaps(brake, s)) &&
+      !topBtns.some((t) => overlaps(boost, t) || overlaps(brake, t));
+    check(
+      `${prefix}: casual boost/brake clear of steer, fire and top buttons`,
+      clusterClear,
+      `boost=${JSON.stringify(boost)} brake=${JSON.stringify(brake)} fire=${JSON.stringify(fire)} steer=${JSON.stringify(steer)} top=${JSON.stringify(topBtns)}`,
+    );
   }
-  const fire = layout.items['touch-fire'];
+  check(
+    `${prefix}: fire stays on right of center`,
+    !!fire && fire.visible && fire.x >= centerX - 0.5,
+    fire ? JSON.stringify(fire) : 'missing',
+  );
   const restart = layout.items['touch-restart'];
   if (fire && restart) {
     const overlap =
@@ -2343,16 +2480,22 @@ function checkTouchHudClear(
     !rectsOverlap(top, ui.rects.runHud),
     `top=${JSON.stringify(top)} runHud=${JSON.stringify(ui.rects.runHud)}`,
   );
+  const bottomRects = [ui.rects.left, ui.rects.fire, ui.rects.boost, ui.rects.brake];
+  const bottomStamp = `left=${JSON.stringify(ui.rects.left)} fire=${JSON.stringify(ui.rects.fire)} boost=${JSON.stringify(ui.rects.boost)} brake=${JSON.stringify(ui.rects.brake)}`;
+  check(
+    `${prefix}: touch top clear of casual cluster`,
+    !rectsOverlap(top, ui.rects.boost) && !rectsOverlap(top, ui.rects.brake),
+    `top=${JSON.stringify(top)} boost=${JSON.stringify(ui.rects.boost)} brake=${JSON.stringify(ui.rects.brake)}`,
+  );
   check(
     `${prefix}: bottom touch clear of bottom HUD`,
-    !rectsOverlap(ui.rects.left, ui.rects.bottom) && !rectsOverlap(ui.rects.fire, ui.rects.bottom),
-    `left=${JSON.stringify(ui.rects.left)} fire=${JSON.stringify(ui.rects.fire)} bottom=${JSON.stringify(ui.rects.bottom)}`,
+    bottomRects.every((r) => !rectsOverlap(r, ui.rects.bottom)),
+    `${bottomStamp} bottom=${JSON.stringify(ui.rects.bottom)}`,
   );
   check(
     `${prefix}: bottom touch clear of fire charge`,
-    !rectsOverlap(ui.rects.left, ui.rects.fireCharge) &&
-      !rectsOverlap(ui.rects.fire, ui.rects.fireCharge),
-    `left=${JSON.stringify(ui.rects.left)} fire=${JSON.stringify(ui.rects.fire)} charge=${JSON.stringify(ui.rects.fireCharge)}`,
+    bottomRects.every((r) => !rectsOverlap(r, ui.rects.fireCharge)),
+    `${bottomStamp} charge=${JSON.stringify(ui.rects.fireCharge)}`,
   );
 }
 
@@ -2533,6 +2676,8 @@ const UI_METRICS_EXPR = `(() => {
       left: rect('.touch-left'),
       throttle: rect('#touch-throttle'),
       casual: rect('#touch-casual-controls'),
+      boost: rect('#touch-boost'),
+      brake: rect('#touch-brake'),
       fire: rect('#touch-fire'),
       pausePanel: rect('#duel-pause .panel'),
       resume: rect('#resume-btn'),
@@ -4309,6 +4454,64 @@ async function runScenario(
       !!resumedUpgraded && resumedUpgraded.lifecycle.modal === null && resumedUpgraded.lifecycle.inertCount === 0,
       resumedUpgraded ? JSON.stringify(resumedUpgraded.lifecycle) : 'missing',
     );
+
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('pagehide'))");
+    const pageHidden = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'hidden' && s.loop.running === false && s.lifecycle.modal === 'duel-pause',
+      4000,
+    );
+    check(
+      'lifecycle: pagehide auto-pauses hidden and stops loop',
+      !!pageHidden && pageHidden.touch.pointers === 0 && pageHidden.lifecycle.autoPaused === true,
+      pageHidden ? JSON.stringify({ lifecycle: pageHidden.lifecycle, loop: pageHidden.loop, touch: pageHidden.touch }) : 'missing',
+    );
+    const frozenT = pageHidden?.t ?? -1;
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('pageshow'))");
+    await delay(150);
+    const pageShown = await readFullState(cdp, sessionId);
+    check(
+      'lifecycle: pageshow keeps deliberate resume prompt and stopped loop',
+      !!pageShown &&
+        pageShown.paused === true &&
+        pageShown.lifecycle.pauseReason === 'hidden' &&
+        pageShown.lifecycle.modal === 'duel-pause' &&
+        pageShown.loop.running === false &&
+        pageShown.t === frozenT,
+      pageShown ? JSON.stringify({ lifecycle: pageShown.lifecycle, loop: pageShown.loop, t: [frozenT, pageShown.t] }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const pageResumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.loop.running === true && s.t > frozenT, 3000);
+    check(
+      'lifecycle: resume after pageshow restarts loop with fresh clock',
+      !!pageResumed && pageResumed.lifecycle.modal === null,
+      pageResumed ? JSON.stringify({ lifecycle: pageResumed.lifecycle, loop: pageResumed.loop, t: pageResumed.t }) : 'missing',
+    );
+
+    await evaluate(cdp, sessionId, "document.dispatchEvent(new Event('freeze'))");
+    const frozen = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused && s.lifecycle.pauseReason === 'hidden' && s.loop.running === false && s.lifecycle.modal === 'duel-pause',
+      4000,
+    );
+    check('lifecycle: freeze auto-pauses hidden and stops loop', !!frozen, frozen ? JSON.stringify(frozen.lifecycle) : 'missing');
+    await evaluate(cdp, sessionId, "document.dispatchEvent(new Event('resume'))");
+    await delay(150);
+    const thawed = await readFullState(cdp, sessionId);
+    check(
+      'lifecycle: resume event keeps pause prompt and stopped loop',
+      !!thawed &&
+        thawed.paused === true &&
+        thawed.lifecycle.pauseReason === 'hidden' &&
+        thawed.lifecycle.modal === 'duel-pause' &&
+        thawed.loop.running === false,
+      thawed ? JSON.stringify({ lifecycle: thawed.lifecycle, loop: thawed.loop }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const thawedResumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.loop.running === true, 3000);
+    check('lifecycle: resume after freeze restarts loop', !!thawedResumed && thawedResumed.lifecycle.modal === null);
     return {};
   }
 
@@ -7978,11 +8181,13 @@ async function runScenario(
     return {};
   }
 
-  if (scenario === 'm5-fallback-webgl2' || scenario === 'm5-fallback-init') {
+  if (scenario === 'm5-fallback-webgl2' || scenario === 'm5-fallback-init' || scenario === 'm6-fallback-load') {
     const expectedRetry =
       scenario === 'm5-fallback-webgl2'
         ? `/duel?debug=1&desktop=1&seed=${SEED}&low=1#v=2&r=w72.3-100-5-3`
-        : '/run?debug=1&low=1';
+        : scenario === 'm6-fallback-load'
+          ? `/duel?debug=1&desktop=1&seed=${SEED}&low=1#v=2&r=w72.3-100-5-3`
+          : '/run?debug=1&low=1';
     const info = await tryEvaluate<{
       path: string;
       reason: string;
@@ -8005,11 +8210,13 @@ async function runScenario(
         };
       })()`,
     );
-    const expectedReason = scenario === 'm5-fallback-webgl2' ? 'webgl2' : 'init';
+    const expectedReason = scenario === 'm5-fallback-webgl2' ? 'webgl2' : scenario === 'm6-fallback-load' ? 'load' : 'init';
     const copyOk =
       scenario === 'm5-fallback-webgl2'
         ? info?.copy.includes('WebGL2') === true && info.copy.includes('hardware acceleration')
-        : info?.copy.includes("couldn't start") === true && info.copy.includes('?low=1');
+        : scenario === 'm6-fallback-load'
+          ? info?.copy.includes("couldn't load") === true && info.copy.includes('connection')
+          : info?.copy.includes("couldn't start") === true && info.copy.includes('?low=1');
     check(
       `m5-${expectedReason}-fallback: lands on /mobile with reason copy and exact retry target`,
       !!info &&
@@ -8081,7 +8288,7 @@ async function runScenario(
         !!coachInfo &&
         coachInfo.hidden === false &&
         coachInfo.isCoach === true &&
-        coachInfo.text === 'Hold ◀ / ▶ to steer; hold BOOST to speed up, BRAKE to slow.' &&
+        coachInfo.text === 'Hold ◀ / ▶ to steer; hold BOOST / BRAKE on the right.' &&
         !!uiInitial &&
         uiInitial.styles.helpTouchHidden === false &&
         uiInitial.styles.helpKeyboardHidden === true,
@@ -8538,6 +8745,368 @@ async function runScenario(
     return {};
   }
 
+  if (scenario === 'm6-casual-layout') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing', 15000);
+    check('m6-casual-layout: reached racing phase', !!racing, racing ? `t=${racing.t}` : 'timeout');
+    if (!racing) return {};
+    check(
+      'm6-casual-layout: default touch scheme is casual',
+      racing.touch.overlay === true && racing.touch.scheme === 'casual',
+      JSON.stringify(racing.touch),
+    );
+    const layout = await readLayout(cdp, sessionId);
+    checkLayout(check, 'm6-casual-layout', layout, 'casual');
+    const ui = await readUi(cdp, sessionId);
+    if (ui) {
+      checkTouchHudClear(check, 'm6-casual-layout', ui);
+      checkFontsMin(check, 'm6-casual-layout', ui, [
+        'touchBtn',
+        'topBtn',
+        'hullLabel',
+        'hullValue',
+        'broadsideLabel',
+        'sideState',
+        'resultStatus',
+        'resultRunOffer',
+        'resultRunLink',
+        'refitSpan',
+        'refitStrong',
+        'fireChargeLabel',
+        'fuseWarning',
+        'markerDist',
+      ]);
+    }
+    const hudBounds = await tryEvaluate<{
+      cards: Array<{ id: string; inside: boolean; scrollOk: boolean; rect: unknown }>;
+      labels: Array<{ text: string; inside: boolean; rect: unknown }>;
+    } | null>(
+      cdp,
+      sessionId,
+      `(() => {
+        const bottom = document.querySelector('.duel-bottom');
+        if (!bottom) return null;
+        const b = bottom.getBoundingClientRect();
+        const visible = (el) => {
+          const cs = getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+        };
+        const inside = (r) => r.left >= b.left - 1 && r.right <= b.right + 1 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1;
+        return {
+          cards: [...bottom.querySelectorAll('.broadside, .ship-info')].filter(visible).map((el) => {
+            const r = el.getBoundingClientRect();
+            return {
+              id: el.id || el.className,
+              inside: inside(r),
+              scrollOk: el.scrollWidth <= el.clientWidth + 1,
+              rect: { x: r.left, y: r.top, w: r.width, h: r.height, sw: el.scrollWidth, cw: el.clientWidth },
+            };
+          }),
+          labels: [...bottom.querySelectorAll('.label, .side-state')].filter(visible).map((el) => {
+            const r = el.getBoundingClientRect();
+            return { text: (el.textContent ?? '').trim(), inside: inside(r), rect: { x: r.left, y: r.top, w: r.width, h: r.height } };
+          }),
+        };
+      })()`,
+    );
+    check(
+      'm6-casual-layout: HUD cards and labels stay within bottom row without clipping',
+      !!hudBounds &&
+        hudBounds.cards.length > 0 &&
+        hudBounds.cards.every((c) => c.inside && c.scrollOk) &&
+        hudBounds.labels.every((l) => l.inside),
+      JSON.stringify(hudBounds),
+    );
+    const vw = layout?.viewport.w ?? 0;
+    if (vw >= 500) {
+      const steerLeft = await elementPoint(cdp, sessionId, '#touch-steer-left');
+      const steerRight = await elementPoint(cdp, sessionId, '#touch-steer-right');
+      const boost = await elementPoint(cdp, sessionId, '#touch-boost');
+      const brake = await elementPoint(cdp, sessionId, '#touch-brake');
+      const fire = await elementPoint(cdp, sessionId, '#touch-fire');
+      check(
+        'm6-casual-layout: steer/boost/brake/fire points resolved',
+        !!steerLeft && !!steerRight && !!boost && !!brake && !!fire,
+      );
+      if (steerLeft && steerRight && boost && brake) {
+        await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft), touchPoint(1, boost)]);
+        await delay(160);
+        const comboBoost = await readFullState(cdp, sessionId);
+        check(
+          'm6-casual-layout: steer-left + boost simultaneous active',
+          !!comboBoost &&
+            comboBoost.touch.steer === 1 &&
+            comboBoost.touch.throttle === 1 &&
+            comboBoost.touch.pointers === 2 &&
+            comboBoost.touch.controls.includes('steer-left') &&
+            comboBoost.touch.controls.includes('boost') &&
+            comboBoost.fireHeld === false,
+          comboBoost ? JSON.stringify(comboBoost.touch) : 'missing',
+        );
+        await sendTouch(cdp, sessionId, 'touchEnd', []);
+        await delay(120);
+        const releasedBoost = await readFullState(cdp, sessionId);
+        check(
+          'm6-casual-layout: steer/boost release clears to cruise',
+          !!releasedBoost &&
+            releasedBoost.touch.steer === 0 &&
+            releasedBoost.touch.throttle === null &&
+            releasedBoost.touch.pointers === 0,
+          releasedBoost ? JSON.stringify(releasedBoost.touch) : 'missing',
+        );
+
+        await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerRight), touchPoint(1, brake)]);
+        await delay(160);
+        const comboBrake = await readFullState(cdp, sessionId);
+        check(
+          'm6-casual-layout: steer-right + brake simultaneous active',
+          !!comboBrake &&
+            comboBrake.touch.steer === -1 &&
+            comboBrake.touch.throttle === 0 &&
+            comboBrake.touch.pointers === 2 &&
+            comboBrake.touch.controls.includes('steer-right') &&
+            comboBrake.touch.controls.includes('brake'),
+          comboBrake ? JSON.stringify(comboBrake.touch) : 'missing',
+        );
+        await sendTouch(cdp, sessionId, 'touchEnd', []);
+        await delay(120);
+        const releasedBrake = await readFullState(cdp, sessionId);
+        check(
+          'm6-casual-layout: steer/brake release clears to cruise',
+          !!releasedBrake &&
+            releasedBrake.touch.steer === 0 &&
+            releasedBrake.touch.throttle === null &&
+            releasedBrake.touch.pointers === 0,
+          releasedBrake ? JSON.stringify(releasedBrake.touch) : 'missing',
+        );
+      }
+    }
+    if (vw === 844 || vw === 932) {
+      const safePrefix = `m6-casual-${vw}-safe`;
+      const probe = await probeSafeArea(cdp, sessionId);
+      const env = probe.env;
+      const probeApplied =
+        probe.supported &&
+        !!env &&
+        Math.abs(env.top - 30) <= 1 &&
+        Math.abs(env.left - 44) <= 1 &&
+        Math.abs(env.right - 44) <= 1 &&
+        Math.abs(env.bottom - 20) <= 1;
+      check(`${safePrefix}: safe-area insets emulate via CDP`, probeApplied, JSON.stringify(probe));
+      if (probeApplied && env) {
+        await delay(80);
+        const safeLayout = await readLayout(cdp, sessionId);
+        const safeUi = await readUi(cdp, sessionId);
+        checkLayout(check, safePrefix, safeLayout, 'casual');
+        if (safeUi) {
+          checkTouchHudClear(check, safePrefix, safeUi);
+          const top = unionRect([
+            safeUi.rects.topPause,
+            safeUi.rects.topCam,
+            safeUi.rects.topReset,
+            safeUi.rects.topRestart,
+          ]);
+          const boost = safeUi.rects.boost;
+          const brake = safeUi.rects.brake;
+          const fire = safeUi.rects.fire;
+          const steer = safeUi.rects.left;
+          check(
+            `${safePrefix}: right casual cluster respects safe-area insets`,
+            !!top &&
+              !!boost &&
+              !!brake &&
+              !!fire &&
+              !!steer &&
+              top.y >= 30 + 24 - 1 &&
+              steer.x >= 44 + 24 - 1 &&
+              boost.x >= 44 &&
+              brake.x >= 44 &&
+              fire.x + fire.w <= safeUi.viewport.w - 44 - 24 + 1 &&
+              fire.y + fire.h <= safeUi.viewport.h - 20 - 24 + 1 &&
+              boost.y + boost.h <= brake.y + 0.5 &&
+              brake.x + brake.w <= fire.x + 0.5,
+            JSON.stringify({ env, top, steer, boost, brake, fire, vp: safeUi.viewport }),
+          );
+        }
+      }
+      await clearSafeArea(cdp, sessionId);
+    }
+    return {};
+  }
+
+  if (scenario === 'm6-a11y') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing', 15000);
+    check('m6-a11y: reached racing phase', !!racing);
+    if (!racing) return {};
+    const info = await tryEvaluate<{
+      canvasRole: string | null;
+      canvasLabel: string | null;
+      canvasDescribedby: string | null;
+      canvasTabindex: string | null;
+      descText: string;
+      descHidden: boolean;
+      h1Text: string;
+      h1Hidden: boolean;
+      touchAriaHidden: string | null;
+      faviconHref: string | null;
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const canvas = document.getElementById('scene');
+        const desc = document.getElementById('scene-desc');
+        const h1 = document.querySelector('h1');
+        const favicon = document.querySelector('link[rel="icon"]');
+        const descRect = desc ? desc.getBoundingClientRect() : null;
+        const h1Rect = h1 ? h1.getBoundingClientRect() : null;
+        return {
+          canvasRole: canvas?.getAttribute('role') ?? null,
+          canvasLabel: canvas?.getAttribute('aria-label') ?? null,
+          canvasDescribedby: canvas?.getAttribute('aria-describedby') ?? null,
+          canvasTabindex: canvas?.getAttribute('tabindex') ?? null,
+          descText: desc ? (desc.textContent ?? '').trim() : '',
+          descHidden: !desc || desc.hidden || (descRect ? descRect.width <= 1 && descRect.height <= 1 : true),
+          h1Text: h1 ? (h1.textContent ?? '').trim() : '',
+          h1Hidden: !h1 || (h1Rect ? h1Rect.width <= 1 && h1Rect.height <= 1 : true),
+          touchAriaHidden: document.getElementById('touch-controls')?.getAttribute('aria-hidden') ?? null,
+          faviconHref: favicon?.getAttribute('href') ?? null,
+        };
+      })()`,
+    );
+    check(
+      'm6-a11y: scene canvas exposes role, label and control description',
+      !!info &&
+        info.canvasRole === 'img' &&
+        typeof info.canvasLabel === 'string' &&
+        info.canvasLabel.length > 10 &&
+        info.canvasDescribedby === 'scene-desc' &&
+        info.canvasTabindex === '-1' &&
+        info.descText.toLowerCase().includes('steer') &&
+        info.descText.includes('FIRE') &&
+        info.descText.includes('W/S') &&
+        info.descHidden === true,
+      JSON.stringify(info),
+    );
+    check(
+      'm6-a11y: page exposes one visually hidden h1 and favicon',
+      !!info &&
+        info.h1Text === 'GALETIDE — Broadside Duel' &&
+        info.h1Hidden === true &&
+        info.touchAriaHidden === 'true' &&
+        typeof info.faviconHref === 'string' &&
+        info.faviconHref.startsWith('data:image/svg+xml'),
+      JSON.stringify(info),
+    );
+    const pausePoint = await elementPoint(cdp, sessionId, '#touch-pause');
+    check('m6-a11y: touch pause point resolved', !!pausePoint);
+    if (!pausePoint) return {};
+    await touchTap(cdp, sessionId, pausePoint);
+    const paused = await waitForState(cdp, sessionId, (s) => s.paused && s.lifecycle.modal === 'duel-pause', 4000);
+    check('m6-a11y: pause dialog opened', !!paused);
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    const resumed = await waitForState(cdp, sessionId, (s) => !s.paused && s.lifecycle.modal === null, 4000);
+    const afterClose = await tryEvaluate<{ active: string | null; inertCount: number; canvasInert: boolean }>(
+      cdp,
+      sessionId,
+      `({
+        active: document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null,
+        inertCount: document.querySelectorAll('[inert]').length,
+        canvasInert: document.getElementById('scene')?.inert === true,
+      })`,
+    );
+    check(
+      'm6-a11y: closing modal without previous focus falls back to labelled canvas',
+      !!resumed &&
+        !!afterClose &&
+        afterClose.inertCount === 0 &&
+        afterClose.canvasInert === false &&
+        afterClose.active === 'scene',
+      afterClose ? JSON.stringify(afterClose) : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'm6-coach-stages') {
+    const stage0 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'racing' && s.coach.on === true && s.coach.stage === 0 && s.coach.active === true,
+      15000,
+    );
+    const readBark = async (): Promise<{ text: string; hidden: boolean; isCoach: boolean } | null> =>
+      tryEvaluate<{ text: string; hidden: boolean; isCoach: boolean } | null>(
+        cdp,
+        sessionId,
+        `(() => {
+          const el = document.getElementById('captain-bark');
+          if (!el) return null;
+          return {
+            text: (el.textContent ?? '').trim(),
+            hidden: el.hidden || getComputedStyle(el).display === 'none',
+            isCoach: el.classList.contains('coach'),
+          };
+        })()`,
+      );
+    const bark0 = await readBark();
+    check(
+      'm6-coach-stages: stage 0 shows touch casual steering/throttle line',
+      !!stage0 &&
+        !!bark0 &&
+        bark0.hidden === false &&
+        bark0.isCoach === true &&
+        bark0.text.includes('to steer') &&
+        bark0.text.includes('BOOST') &&
+        bark0.text.includes('BRAKE'),
+      JSON.stringify({ coach: stage0?.coach, bark0 }),
+    );
+    const stage1 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.phase === 'racing' && !s.paused && s.coach.on === true && s.coach.stage === 1 && s.coach.active === true,
+      20000,
+    );
+    const bark1 = await readBark();
+    check(
+      'm6-coach-stages: stage 1 shows FIRE prompt after 4.5s without firing',
+      !!stage1 &&
+        !!bark1 &&
+        bark1.hidden === false &&
+        bark1.isCoach === true &&
+        bark1.text === 'When a gun panel says FIRE, tap FIRE.',
+      JSON.stringify({ coach: stage1?.coach, bark1, t: stage1?.t }),
+    );
+    const fire = await elementPoint(cdp, sessionId, '#touch-fire');
+    check('m6-coach-stages: fire point resolved', !!fire);
+    if (fire) {
+      await prepareShot(cdp, sessionId);
+      const before = await readFullState(cdp, sessionId);
+      // Back-to-back touch events keep the tap under the 450ms double-shot threshold on SwiftShader.
+      await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(1, fire)]);
+      await sendTouch(cdp, sessionId, 'touchEnd', []);
+      const stage2 = await waitForState(
+        cdp,
+        sessionId,
+        (s) => s.phase === 'racing' && s.coach.stage === 2 && s.coach.active === true,
+        6000,
+      );
+      const bark2 = await readBark();
+      const after = await readFullState(cdp, sessionId);
+      check(
+        'm6-coach-stages: single fire advances to stage 2 double-shot coach line',
+        !!before &&
+          !!stage2 &&
+          !!after &&
+          after.salvos > before.salvos &&
+          !!bark2 &&
+          bark2.hidden === false &&
+          bark2.isCoach === true &&
+          bark2.text === 'Hold FIRE 0.45s, then release, to fire a double-shot.',
+        JSON.stringify({ before: before?.salvos, after: after?.salvos, coach: stage2?.coach, bark2 }),
+      );
+    }
+    return {};
+  }
+
   return {};
 }
 
@@ -8594,6 +9163,9 @@ async function runLane(
     if (emu.mediaError) emulation.mediaError = emu.mediaError;
     if (spec.preScript) {
       await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: spec.preScript }, sessionId);
+    }
+    if (spec.blockedUrls && spec.blockedUrls.length > 0) {
+      await cdp.send('Network.setBlockedURLs', { urls: spec.blockedUrls }, sessionId);
     }
 
     serverLog = server.beginLane();
@@ -8672,7 +9244,21 @@ async function runLane(
           );
           const reasonParam = new URLSearchParams(finalPageState.search).get('reason');
           check('fallback reason param matches', reasonParam === (spec.fallbackReason ?? ''), String(reasonParam));
-          if (spec.expectGameChunk) {
+          if (spec.blockedUrls && spec.blockedUrls.length > 0) {
+            const cdpGameJs = requests.filter((r) => isGameJs(r.path));
+            const srvGameJs = serverLog.filter((r) => isGameJs(r.path));
+            check(
+              'game chunk request attempted and blocked by test',
+              cdpGameJs.length > 0 &&
+                cdpGameJs.every((r) => typeof r.failed === 'string' && r.failed.length > 0),
+              detailOrUndefined(cdpGameJs.map((r) => `${r.path} ${r.failed ?? 'no-failure'}`)),
+            );
+            check(
+              'blocked game chunk never reached server',
+              srvGameJs.length === 0,
+              detailOrUndefined(srvGameJs.map((r) => r.path)),
+            );
+          } else if (spec.expectGameChunk) {
             check(
               'game chunk loaded before init fallback',
               requests.some((r) => isGameJs(r.path) && r.status === 200),
@@ -8876,12 +9462,24 @@ async function runLane(
   }
 
   const requests = collector ? collector.requestList(server.origin) : [];
-  const consoleErrors = collector ? [...collector.consoleErrors] : [];
+  const rawConsoleErrors = collector ? [...collector.consoleErrors] : [];
   const exceptions = collector ? [...collector.exceptions] : [];
-  const networkErrors = collector ? [...collector.networkErrors] : [];
+  const rawNetworkErrors = collector ? [...collector.networkErrors] : [];
   const crossOrigin = collector ? [...collector.crossOrigin] : [];
   const dialogs = collector ? [...collector.dialogs] : [];
   const crashes = collector ? [...collector.crashes] : [];
+  const allowed = (text: string, patterns: string[] | undefined): boolean =>
+    !!patterns && patterns.some((part) => text.includes(part));
+  if (spec.blockedUrls && spec.blockedUrls.length > 0) {
+    const blockedFailures = rawNetworkErrors.filter((msg) => allowed(msg, spec.expectedNetworkErrors));
+    check(
+      'expected blocked request failure observed',
+      blockedFailures.length > 0 && blockedFailures.some((msg) => /blocked/i.test(msg)),
+      detailOrUndefined(rawNetworkErrors),
+    );
+  }
+  const consoleErrors = rawConsoleErrors.filter((msg) => !allowed(msg, spec.expectedConsoleErrors));
+  const networkErrors = rawNetworkErrors.filter((msg) => !allowed(msg, spec.expectedNetworkErrors));
 
   check('no console errors', consoleErrors.length === 0, detailOrUndefined(consoleErrors));
   check('no uncaught exceptions', exceptions.length === 0, detailOrUndefined(exceptions));

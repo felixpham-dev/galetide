@@ -22,7 +22,9 @@
     />
   </head>
   <body data-mode="duel">
-    <canvas id="scene"></canvas>
+    <h1 class="sr-only">GALETIDE — Broadside Duel</h1>
+    <canvas id="scene" role="img" aria-label="Storm-ocean tall-ship duel playfield" aria-describedby="scene-desc" tabindex="-1"></canvas>
+    <p id="scene-desc" class="sr-only">Real-time storm-ocean tall-ship duel. Touch: hold the left arrows to steer, adjust speed with the left THROTTLE slider (Standard) or right BOOST / BRAKE buttons (Casual), and tap or hold FIRE to shoot. Keyboard: W/S throttle, A/D steer, SPACE or click fire, C camera, ESC pause.</p>
     <svg aria-hidden="true" class="svg-sprite">
       <symbol id="i-ship" viewBox="0 0 24 24">
         <path d="M3 15h18l-3 5H7l-4-5zm3-1V8l6-3v9h7l-1 1H6z" fill="currentColor" />
@@ -123,17 +125,19 @@
           <div id="touch-throttle-fill" class="touch-throttle-fill"></div>
           <span id="touch-throttle-label" class="touch-throttle-label">50%</span>
         </div>
-        <div id="touch-casual-controls" class="touch-casual-controls" hidden>
-          <button id="touch-boost" class="touch-btn touch-casual-btn" type="button" tabindex="-1" data-touch-control="boost" aria-label="Boost">BOOST</button>
-          <button id="touch-brake" class="touch-btn touch-casual-btn" type="button" tabindex="-1" data-touch-control="brake" aria-label="Brake">BRAKE</button>
-        </div>
         <div class="touch-steer">
           <button id="touch-steer-left" class="touch-btn touch-steer-btn" type="button" tabindex="-1" data-touch-control="steer-left" aria-label="Steer left">◀</button>
           <button id="touch-steer-right" class="touch-btn touch-steer-btn" type="button" tabindex="-1" data-touch-control="steer-right" aria-label="Steer right">▶</button>
         </div>
       </div>
-      <div class="touch-fire-wrap">
-        <button id="touch-fire" class="touch-btn touch-fire-btn" type="button" tabindex="-1" data-touch-control="fire" aria-label="Fire">FIRE</button>
+      <div class="touch-right">
+        <div id="touch-casual-controls" class="touch-casual-controls" hidden>
+          <button id="touch-boost" class="touch-btn touch-casual-btn" type="button" tabindex="-1" data-touch-control="boost" aria-label="Boost">BOOST</button>
+          <button id="touch-brake" class="touch-btn touch-casual-btn" type="button" tabindex="-1" data-touch-control="brake" aria-label="Brake">BRAKE</button>
+        </div>
+        <div class="touch-fire-wrap">
+          <button id="touch-fire" class="touch-btn touch-fire-btn" type="button" tabindex="-1" data-touch-control="fire" aria-label="Fire">FIRE</button>
+        </div>
       </div>
     </div>
 
@@ -197,7 +201,7 @@
           </div>
           <div class="help-touch" hidden>
             <p><strong>STEER</strong> — hold ◀ / ▶ · both = straight</p>
-            <p><strong>THROTTLE</strong> — drag slider (Standard) or hold BOOST / BRAKE (Casual)</p>
+            <p><strong>THROTTLE</strong> — drag slider (Standard) or hold BOOST / BRAKE on the right (Casual)</p>
             <p><strong>FIRE</strong> — tap broadside · hold 0.45s, release — double-shot</p>
             <p><strong>PAUSE</strong> — top-right button · <strong>CAM</strong> cycle · <strong>⟲</strong> chase · <strong>RESTART</strong> twice to confirm</p>
             <p>Rotate to landscape to play · your fight auto-pauses if you leave or turn upright.</p>

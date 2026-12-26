@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Storm boat racing on a procedural Gerstner ocean — static Three.js, free on Cloudflare Pages.",
+  "description": "GALETIDE — Broadside Duel and Storm Run: storm-ocean tall-ship duels — static Three.js, free on Cloudflare Pages.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

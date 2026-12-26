@@ -1210,7 +1210,7 @@ function showCoachLine(stage: number): void {
   const lines = touchCapable
     ? attemptCasual
       ? [
-          'Hold ◀ / ▶ to steer; hold BOOST to speed up, BRAKE to slow.',
+          'Hold ◀ / ▶ to steer; hold BOOST / BRAKE on the right.',
           'When a gun panel says FIRE, tap FIRE.',
           'Hold FIRE 0.45s, then release, to fire a double-shot.',
         ]
@@ -1400,6 +1400,10 @@ function syncModalState(): void {
     const current = document.activeElement;
     if (current instanceof HTMLElement && current !== document.body && !current.closest('[inert]')) {
       current.blur();
+    }
+    const canvas = el('canvas');
+    if (!document.hidden && document.activeElement !== canvas && !canvas.closest('[inert]')) {
+      canvas.focus({ preventScroll: true });
     }
   }
 }
@@ -3144,37 +3148,45 @@ async function init(): Promise<void> {
     };
   }
 
-  window.addEventListener('pagehide', () => {
+  const onAppHidden = (): void => {
     audio.setHidden(true);
-    closePosterModal();
+    keys.clear();
+    cancelHold();
+    cancelTouchInput('hidden');
+    fireQueued = false;
+    fireQueuedDouble = false;
+    hideCoachLine();
+    pauseGame('hidden');
     stopLoop();
+  };
+  const onAppVisible = (): void => {
+    if (document.hidden) return;
+    audio.setHidden(false);
+    qualityWarmupUntil = performance.now() + 800;
+    resetFrameClock();
+    syncOrientationState();
+    if (!paused && !contextLost && !contextOverlayOpen && !document.hidden) startLoop();
+  };
+  window.addEventListener('pagehide', () => {
+    closePosterModal();
+    onAppHidden();
   });
   window.addEventListener('pageshow', () => {
-    audio.setHidden(false);
-    if (!paused && !contextLost && !contextOverlayOpen && !document.hidden) startLoop();
+    onAppVisible();
+  });
+  document.addEventListener('freeze', () => {
+    onAppHidden();
+  });
+  document.addEventListener('resume', () => {
+    onAppVisible();
   });
   window.addEventListener('hashchange', () => {
     if (isRun) return;
     location.reload();
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      audio.setHidden(true);
-      keys.clear();
-      cancelHold();
-      cancelTouchInput('hidden');
-      fireQueued = false;
-      fireQueuedDouble = false;
-      hideCoachLine();
-      pauseGame('hidden');
-      stopLoop();
-    } else {
-      audio.setHidden(false);
-      qualityWarmupUntil = performance.now() + 800;
-      resetFrameClock();
-      syncOrientationState();
-      if (!paused && !contextLost && !contextOverlayOpen && !document.hidden) startLoop();
-    }
+    if (document.hidden) onAppHidden();
+    else onAppVisible();
   });
   osMotionQuery.addEventListener('change', () => {
     if (motionPref === 'auto') {

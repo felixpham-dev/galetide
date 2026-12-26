@@ -26,6 +26,15 @@ body {
   display: none !important;
 }
 
+#scene:focus {
+  outline: none;
+}
+
+#scene:focus-visible {
+  outline: 2px solid #6fe3f2;
+  outline-offset: -3px;
+}
+
 #scene {
   position: fixed;
   inset: 0;
@@ -2561,6 +2570,7 @@ body:has(.overlay:not([hidden])) .touch-controls {
 
 .touch-top,
 .touch-left,
+.touch-right,
 .touch-steer,
 .touch-casual-controls,
 .touch-fire-wrap {
@@ -2658,12 +2668,17 @@ body:has(.overlay:not([hidden])) .touch-controls {
 
 .touch-casual-controls {
   display: flex;
-  gap: 10px;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .touch-casual-btn {
-  min-width: 64px;
+  width: 56px;
+  min-width: 56px;
   min-height: 56px;
+  padding: 0 2px;
+  font-size: 12px;
+  letter-spacing: 0.02em;
 }
 
 .touch-steer {
@@ -2678,10 +2693,18 @@ body:has(.overlay:not([hidden])) .touch-controls {
   font-size: 26px;
 }
 
-.touch-fire-wrap {
+/* M6: BOOST/BRAKE and FIRE share one right-thumb cluster (152x120 casual, 88x88 standard). */
+.touch-right {
   position: fixed;
   right: calc(24px + env(safe-area-inset-right));
   bottom: calc(24px + env(safe-area-inset-bottom));
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.touch-fire-wrap {
+  flex: 0 0 auto;
 }
 
 .touch-fire-btn {
@@ -2963,6 +2986,54 @@ body.touch-input .panel .actions {
     width: auto;
     transform: none;
     bottom: calc(66px + env(safe-area-inset-bottom));
+  }
+}
+
+/* M6 casual right cluster (BOOST/BRAKE beside FIRE) reserves 152px on the right. */
+@media (orientation: landscape) {
+  body.touch-input:has(#touch-casual-controls:not([hidden])) .duel-bottom {
+    left: calc(24px + env(safe-area-inset-left) + 154px + 20px);
+    right: calc(24px + env(safe-area-inset-right) + 152px + 20px);
+  }
+}
+
+@media (max-width: 720px) and (orientation: landscape) {
+  body.touch-input:has(#touch-casual-controls:not([hidden])) .duel-bottom {
+    left: calc(24px + env(safe-area-inset-left) + 154px + 6px);
+    right: calc(24px + env(safe-area-inset-right) + 152px + 6px);
+  }
+
+  body.touch-input:has(#touch-casual-controls:not([hidden])) .fire-charge {
+    left: calc(24px + env(safe-area-inset-left) + 154px + 6px);
+    right: calc(24px + env(safe-area-inset-right) + 152px + 6px);
+  }
+
+  body.touch-input:has(#touch-casual-controls:not([hidden])) .duel-bottom .broadside {
+    padding: 4px 2px;
+    gap: 2px;
+  }
+
+  body.touch-input:has(#touch-casual-controls:not([hidden])) .duel-bottom .broadside .label {
+    gap: 2px;
+    letter-spacing: 0;
+  }
+
+  body.touch-input:has(#touch-casual-controls:not([hidden])) .duel-bottom .side-state {
+    min-width: 0;
+    letter-spacing: 0;
+  }
+}
+
+/* Short landscape (568x320): 44px top buttons keep the casual right cluster clear. */
+@media (orientation: landscape) and (max-height: 360px) {
+  body.touch-input:has(#touch-casual-controls:not([hidden])) .touch-top {
+    grid-template-columns: repeat(2, minmax(44px, auto));
+    gap: 6px;
+  }
+
+  body.touch-input:has(#touch-casual-controls:not([hidden])) .touch-top-btn {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 
