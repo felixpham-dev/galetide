@@ -16,8 +16,9 @@ const DESKTOP_UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 const MOBILE_TITLE = 'GALETIDE — Desktop Only';
 
-type ProfileName = 'phone' | 'desktop';
+type ProfileName = 'phone' | 'phone-landscape' | 'phone-small' | 'tablet' | 'desktop';
 type LaneKind = 'gate' | 'game' | 'notice';
+type M1Scenario = 'layout' | 'duel-touch' | 'standard-reset' | 'run-touch' | 'rotation' | 'desktop-input';
 
 interface LaneSpec {
   name: string;
@@ -27,6 +28,8 @@ interface LaneSpec {
   expectPath: string;
   screenshot: string;
   desktopOverride?: boolean;
+  scenario?: M1Scenario;
+  preScript?: string;
 }
 
 const LANES: LaneSpec[] = [
@@ -71,6 +74,88 @@ const LANES: LaneSpec[] = [
     expectPath: '/duel',
     screenshot: 'm0-desktop-duel-1280x720.png',
   },
+  {
+    name: 'm1-duel-touch',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm1-duel-touch-844x390.png',
+    desktopOverride: true,
+    scenario: 'duel-touch',
+  },
+  {
+    name: 'm1-duel-standard-reset',
+    kind: 'game',
+    profile: 'phone',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm1-duel-standard-390x844.png',
+    desktopOverride: true,
+    scenario: 'standard-reset',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm1-run-touch',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/run?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/run',
+    screenshot: 'm1-run-touch-844x390.png',
+    desktopOverride: true,
+    scenario: 'run-touch',
+  },
+  {
+    name: 'm1-small-portrait',
+    kind: 'game',
+    profile: 'phone-small',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm1-duel-touch-320x568.png',
+    desktopOverride: true,
+    scenario: 'layout',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm1-tablet-touch',
+    kind: 'game',
+    profile: 'tablet',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm1-duel-touch-768x1024.png',
+    desktopOverride: true,
+    scenario: 'layout',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm1-rotation',
+    kind: 'game',
+    profile: 'phone',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm1-duel-rotation-844x390.png',
+    desktopOverride: true,
+    scenario: 'rotation',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); } catch {}",
+  },
+  {
+    name: 'm1-desktop-duel',
+    kind: 'game',
+    profile: 'desktop',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm1-desktop-duel.png',
+    scenario: 'desktop-input',
+  },
+  {
+    name: 'm1-desktop-run',
+    kind: 'game',
+    profile: 'desktop',
+    path: `/run?debug=1&seed=${SEED}`,
+    expectPath: '/run',
+    screenshot: 'm1-desktop-run.png',
+    scenario: 'desktop-input',
+  },
 ];
 
 interface ProfileConfig {
@@ -86,16 +171,25 @@ interface ProfileConfig {
 }
 
 function profileConfig(profile: ProfileName): ProfileConfig {
-  if (profile === 'phone') {
+  if (profile !== 'desktop') {
+    const configs: Record<Exclude<ProfileName, 'desktop'>, { width: number; height: number; dpr: number; landscape: boolean }> = {
+      phone: { width: 390, height: 844, dpr: 3, landscape: false },
+      'phone-landscape': { width: 844, height: 390, dpr: 3, landscape: true },
+      'phone-small': { width: 320, height: 568, dpr: 2, landscape: false },
+      tablet: { width: 768, height: 1024, dpr: 2, landscape: false },
+    };
+    const phone = configs[profile];
     return {
       ua: PHONE_UA,
-      width: 390,
-      height: 844,
-      dpr: 3,
+      width: phone.width,
+      height: phone.height,
+      dpr: phone.dpr,
       mobile: true,
       touch: 5,
       platform: 'Linux armv8l',
-      orientation: { type: 'portraitPrimary', angle: 0 },
+      orientation: phone.landscape
+        ? { type: 'landscapePrimary', angle: 90 }
+        : { type: 'portraitPrimary', angle: 0 },
       media: [
         { name: 'pointer', value: 'coarse' },
         { name: 'hover', value: 'none' },
@@ -226,6 +320,20 @@ interface DebugDevice {
   bundle: { src: string | null };
 }
 
+interface DebugTouch {
+  overlay: boolean;
+  scheme: string;
+  steer: number;
+  throttle: number | null;
+  fireHeld: boolean;
+  holdStartedAt: number | null;
+  fireOwner: string | null;
+  controls: string[];
+  pointers: number;
+  restartArmed: boolean;
+  cameraCycle: number;
+}
+
 interface DebugSnapshotLite {
   mode: string;
   seed: number;
@@ -235,6 +343,8 @@ interface DebugSnapshotLite {
   countdown: number;
   quality?: DebugQuality;
   device?: DebugDevice;
+  camera?: { mode: string; lookYaw: number; zoom: number };
+  touch?: DebugTouch;
 }
 
 interface GameState {
@@ -1044,9 +1154,1245 @@ const GAME_STATE_EXPR = `(() => {
       countdown: s.countdown,
       quality: s.quality,
       device: s.device,
+      camera: s.camera,
+      touch: s.touch,
     },
   };
 })()`;
+
+// --- M1 touch scenarios -----------------------------------------------------
+
+const TOUCH_RECT_IDS = [
+  'touch-steer-left',
+  'touch-steer-right',
+  'touch-fire',
+  'touch-boost',
+  'touch-brake',
+  'touch-throttle',
+  'touch-pause',
+  'touch-camera',
+  'touch-camera-reset',
+  'touch-restart',
+];
+
+interface TouchRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  visible: boolean;
+}
+
+interface LayoutInfo {
+  viewport: { w: number; h: number };
+  scrollWidth: number;
+  root: { hidden: boolean; display: string } | null;
+  items: Record<string, TouchRect | null>;
+}
+
+interface FullGameState {
+  phase: string;
+  paused: boolean;
+  t: number;
+  sessionTime: number;
+  mode: string;
+  seed: number;
+  runStage: number;
+  stageStarts: number;
+  salvos: number;
+  shotsByType: { normal: number; double: number };
+  fireHeld: boolean;
+  camera: { mode: string; lookYaw: number; zoom: number };
+  touch: DebugTouch;
+  player: { speed: number; yaw: number; x: number; z: number };
+  enemy: { x: number; z: number };
+  restartLabel: string | null;
+}
+
+interface TouchPointInput {
+  id: number;
+  x: number;
+  y: number;
+}
+
+const FULL_STATE_EXPR = `(() => {
+  const d = window.__galetideDebug;
+  if (!d || typeof d.snapshot !== 'function') return null;
+  const s = d.snapshot();
+  return {
+    phase: s.phase,
+    paused: s.paused,
+    t: s.t,
+    sessionTime: s.sessionTime,
+    mode: s.mode,
+    seed: s.seed,
+    runStage: s.runStage,
+    stageStarts: s.stageStarts,
+    salvos: s.salvos,
+    shotsByType: s.shotsByType,
+    fireHeld: s.fireHeld,
+    camera: s.camera,
+    touch: s.touch,
+    player: { speed: s.player.speed, yaw: s.player.yaw, x: s.player.x, z: s.player.z },
+    enemy: { x: s.enemy.x, z: s.enemy.z },
+    restartLabel: document.getElementById('touch-restart')?.textContent ?? null,
+  };
+})()`;
+
+const LAYOUT_EXPR = `(() => {
+  const ids = ${JSON.stringify(TOUCH_RECT_IDS)};
+  const items = {};
+  for (const id of ids) {
+    const el = document.getElementById(id);
+    if (!el) {
+      items[id] = null;
+      continue;
+    }
+    const b = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    items[id] = {
+      x: b.left,
+      y: b.top,
+      w: b.width,
+      h: b.height,
+      visible: cs.display !== 'none' && cs.visibility !== 'hidden' && b.width > 0 && b.height > 0,
+    };
+  }
+  const root = document.getElementById('touch-controls');
+  return {
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    scrollWidth: document.documentElement.scrollWidth,
+    root: root ? { hidden: root.hidden, display: getComputedStyle(root).display } : null,
+    items,
+  };
+})()`;
+
+async function readFullState(cdp: CdpClient, sessionId: string): Promise<FullGameState | null> {
+  return (await tryEvaluate<FullGameState>(cdp, sessionId, FULL_STATE_EXPR)) ?? null;
+}
+
+async function readLayout(cdp: CdpClient, sessionId: string): Promise<LayoutInfo | null> {
+  return (await tryEvaluate<LayoutInfo>(cdp, sessionId, LAYOUT_EXPR)) ?? null;
+}
+
+async function waitForPhase(
+  cdp: CdpClient,
+  sessionId: string,
+  phase: string,
+  timeoutMs = 6000,
+): Promise<FullGameState | null> {
+  const deadline = Date.now() + timeoutMs;
+  let state: FullGameState | null = null;
+  while (Date.now() < deadline) {
+    state = await readFullState(cdp, sessionId);
+    if (state?.phase === phase) return state;
+    await delay(80);
+  }
+  return null;
+}
+
+async function elementPoint(
+  cdp: CdpClient,
+  sessionId: string,
+  selector: string,
+  xFraction = 0.5,
+): Promise<{ x: number; y: number } | null> {
+  const expr = `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    const b = el.getBoundingClientRect();
+    if (b.width <= 0 || b.height <= 0) return null;
+    return { x: b.left + b.width * ${xFraction}, y: b.top + b.height / 2 };
+  })()`;
+  return (await tryEvaluate<{ x: number; y: number }>(cdp, sessionId, expr)) ?? null;
+}
+
+function touchPoint(id: number, at: { x: number; y: number }): TouchPointInput {
+  return { id, x: Math.round(at.x), y: Math.round(at.y) };
+}
+
+async function sendTouch(
+  cdp: CdpClient,
+  sessionId: string,
+  type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel',
+  points: TouchPointInput[],
+): Promise<void> {
+  await cdp.send(
+    'Input.dispatchTouchEvent',
+    {
+      type,
+      touchPoints: points.map((p) => ({ id: p.id, x: p.x, y: p.y, radiusX: 4, radiusY: 4, force: 1 })),
+    },
+    sessionId,
+    5000,
+  );
+}
+
+async function touchTap(
+  cdp: CdpClient,
+  sessionId: string,
+  at: { x: number; y: number },
+  holdMs = 60,
+): Promise<void> {
+  await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(1, at)]);
+  await delay(holdMs);
+  await sendTouch(cdp, sessionId, 'touchEnd', []);
+}
+
+async function dispatchKey(
+  cdp: CdpClient,
+  sessionId: string,
+  type: 'keyDown' | 'keyUp',
+  code: string,
+  key: string,
+  vk: number,
+): Promise<void> {
+  await cdp.send(
+    'Input.dispatchKeyEvent',
+    { type, code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk },
+    sessionId,
+    5000,
+  );
+}
+
+async function keyboardDownUp(
+  cdp: CdpClient,
+  sessionId: string,
+  code: string,
+  key: string,
+  vk: number,
+  holdMs = 40,
+): Promise<void> {
+  await dispatchKey(cdp, sessionId, 'keyDown', code, key, vk);
+  await delay(holdMs);
+  await dispatchKey(cdp, sessionId, 'keyUp', code, key, vk);
+}
+
+async function dispatchMouse(
+  cdp: CdpClient,
+  sessionId: string,
+  type: 'mousePressed' | 'mouseReleased',
+  at: { x: number; y: number },
+  pointerType: 'mouse' | 'pen' = 'mouse',
+): Promise<void> {
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type,
+      x: Math.round(at.x),
+      y: Math.round(at.y),
+      button: 'left',
+      buttons: type === 'mousePressed' ? 1 : 0,
+      clickCount: 1,
+      pointerType,
+    },
+    sessionId,
+    5000,
+  );
+}
+
+function checkLayout(
+  check: (name: string, ok: boolean, detail?: string) => void,
+  prefix: string,
+  layout: LayoutInfo | null,
+  scheme: 'standard' | 'casual',
+): void {
+  if (!layout) {
+    check(`${prefix}: layout readable`, false, 'layout expression returned null');
+    return;
+  }
+  const rootOk = !!layout.root && !layout.root.hidden && layout.root.display !== 'none';
+  check(`${prefix}: touch overlay visible`, rootOk, layout.root ? JSON.stringify(layout.root) : 'missing root');
+  check(
+    `${prefix}: no horizontal overflow`,
+    layout.scrollWidth <= layout.viewport.w,
+    `scrollWidth=${layout.scrollWidth} viewport=${layout.viewport.w}`,
+  );
+  const within = (r: TouchRect): boolean =>
+    r.x >= -0.5 && r.y >= -0.5 && r.x + r.w <= layout.viewport.w + 0.5 && r.y + r.h <= layout.viewport.h + 0.5;
+  for (const id of ['touch-steer-left', 'touch-steer-right', 'touch-fire']) {
+    const r = layout.items[id] ?? null;
+    check(
+      `${prefix}: ${id} visible 56px+ in viewport`,
+      !!r && r.visible && r.w >= 56 && r.h >= 56 && within(r),
+      r ? JSON.stringify(r) : 'missing',
+    );
+  }
+  for (const id of ['touch-pause', 'touch-camera', 'touch-camera-reset', 'touch-restart']) {
+    const r = layout.items[id] ?? null;
+    check(
+      `${prefix}: ${id} visible 44px+ in viewport`,
+      !!r && r.visible && r.w >= 44 && r.h >= 44 && within(r),
+      r ? JSON.stringify(r) : 'missing',
+    );
+  }
+  if (scheme === 'standard') {
+    const slider = layout.items['touch-throttle'] ?? null;
+    check(
+      `${prefix}: standard throttle slider visible 56px+`,
+      !!slider && slider.visible && slider.w >= 56 && slider.h >= 56 && within(slider),
+      slider ? JSON.stringify(slider) : 'missing',
+    );
+    check(
+      `${prefix}: casual buttons hidden in standard`,
+      !layout.items['touch-boost']?.visible && !layout.items['touch-brake']?.visible,
+      `${JSON.stringify(layout.items['touch-boost'])} ${JSON.stringify(layout.items['touch-brake'])}`,
+    );
+  } else {
+    for (const id of ['touch-boost', 'touch-brake']) {
+      const r = layout.items[id] ?? null;
+      check(
+        `${prefix}: ${id} visible 56px+ in viewport`,
+        !!r && r.visible && r.w >= 56 && r.h >= 56 && within(r),
+        r ? JSON.stringify(r) : 'missing',
+      );
+    }
+    check(`${prefix}: throttle slider hidden in casual`, !layout.items['touch-throttle']?.visible);
+  }
+  const fire = layout.items['touch-fire'];
+  const restart = layout.items['touch-restart'];
+  if (fire && restart) {
+    const overlap =
+      fire.x < restart.x + restart.w &&
+      fire.x + fire.w > restart.x &&
+      fire.y < restart.y + restart.h &&
+      fire.y + fire.h > restart.y;
+    check(
+      `${prefix}: restart separated from fire`,
+      !overlap && fire.y > restart.y + restart.h,
+      `fire=${JSON.stringify(fire)} restart=${JSON.stringify(restart)}`,
+    );
+  }
+}
+
+async function prepareShot(cdp: CdpClient, sessionId: string): Promise<void> {
+  await evaluate(
+    cdp,
+    sessionId,
+    `(() => {
+      const d = window.__galetideDebug;
+      d?.setHull?.(100, 100);
+      d?.setShips?.(0, 0, 0, 60, 0, Math.PI);
+      d?.setReloads?.(0, 0, 999, 999);
+    })()`,
+  );
+}
+
+async function waitForSalvos(
+  cdp: CdpClient,
+  sessionId: string,
+  prevSalvos: number,
+  timeoutMs = 3000,
+): Promise<FullGameState | null> {
+  const deadline = Date.now() + timeoutMs;
+  let state: FullGameState | null = null;
+  while (Date.now() < deadline) {
+    state = await readFullState(cdp, sessionId);
+    if (state && state.salvos > prevSalvos && !state.fireHeld) return state;
+    await delay(60);
+  }
+  return state;
+}
+
+async function waitForTAdvance(
+  cdp: CdpClient,
+  sessionId: string,
+  prevT: number,
+  delta = 0.08,
+  timeoutMs = 2000,
+): Promise<FullGameState | null> {
+  const deadline = Date.now() + timeoutMs;
+  let state: FullGameState | null = null;
+  while (Date.now() < deadline) {
+    state = await readFullState(cdp, sessionId);
+    if (state && state.t >= prevT + delta) return state;
+    await delay(60);
+  }
+  return state;
+}
+
+async function waitForTouchCleared(
+  cdp: CdpClient,
+  sessionId: string,
+  timeoutMs = 1500,
+): Promise<FullGameState | null> {
+  const deadline = Date.now() + timeoutMs;
+  let state: FullGameState | null = null;
+  while (Date.now() < deadline) {
+    state = await readFullState(cdp, sessionId);
+    if (state && !state.fireHeld && state.touch.pointers === 0) return state;
+    await delay(60);
+  }
+  return state;
+}
+
+interface ScenarioResult {
+  screenshotWidth?: number;
+  screenshotHeight?: number;
+}
+
+async function runScenario(
+  cdp: CdpClient,
+  sessionId: string,
+  spec: LaneSpec,
+  check: (name: string, ok: boolean, detail?: string) => void,
+): Promise<ScenarioResult> {
+  const scenario = spec.scenario;
+  if (!scenario) return {};
+
+  if (scenario === 'layout') {
+    const state = await readFullState(cdp, sessionId);
+    const layout = await readLayout(cdp, sessionId);
+    check('layout: debug state readable', !!state);
+    if (state) {
+      check('layout: touch overlay flag true', state.touch.overlay === true);
+      check('layout: scheme is standard', state.touch.scheme === 'standard', state.touch.scheme);
+    }
+    checkLayout(check, 'layout', layout, 'standard');
+    return {};
+  }
+
+  if (scenario === 'duel-touch') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('duel-touch: reached racing phase', !!racing, racing ? `t=${racing.t}` : 'timeout');
+    if (!racing) return {};
+    check('duel-touch: mode is duel', racing.mode === 'duel', racing.mode);
+    check('duel-touch: overlay visible', racing.touch.overlay === true);
+    check('duel-touch: default scheme casual', racing.touch.scheme === 'casual', racing.touch.scheme);
+    checkLayout(check, 'duel-touch', await readLayout(cdp, sessionId), 'casual');
+
+    const steerLeft = await elementPoint(cdp, sessionId, '#touch-steer-left');
+    const steerRight = await elementPoint(cdp, sessionId, '#touch-steer-right');
+    const fire = await elementPoint(cdp, sessionId, '#touch-fire');
+    const boost = await elementPoint(cdp, sessionId, '#touch-boost');
+    const brake = await elementPoint(cdp, sessionId, '#touch-brake');
+    const layout = await readLayout(cdp, sessionId);
+    const canvasPoint = layout ? { x: layout.viewport.w / 2, y: layout.viewport.h * 0.45 } : null;
+    check(
+      'duel-touch: control points resolved',
+      !!steerLeft && !!steerRight && !!fire && !!boost && !!brake && !!canvasPoint,
+    );
+    if (!steerLeft || !steerRight || !fire || !boost || !brake || !canvasPoint) return {};
+
+    await prepareShot(cdp, sessionId);
+    const beforeCombo = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft), touchPoint(1, fire)]);
+    await delay(150);
+    const combo = await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: steer-left + fire simultaneous active',
+      !!combo &&
+        combo.touch.steer === 1 &&
+        combo.touch.fireHeld === true &&
+        combo.touch.fireOwner === 'touch' &&
+        combo.touch.pointers === 2 &&
+        combo.touch.controls.includes('steer-left') &&
+        combo.touch.controls.includes('fire') &&
+        combo.fireHeld === true,
+      combo ? JSON.stringify(combo.touch) : 'missing',
+    );
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    const afterCombo = beforeCombo
+      ? await waitForSalvos(cdp, sessionId, beforeCombo.salvos)
+      : await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: two-pointer release clears state',
+      !!afterCombo &&
+        afterCombo.touch.steer === 0 &&
+        afterCombo.touch.fireHeld === false &&
+        afterCombo.fireHeld === false &&
+        afterCombo.touch.pointers === 0,
+      afterCombo ? JSON.stringify(afterCombo.touch) : 'missing',
+    );
+    check(
+      'duel-touch: two-pointer release queues one salvo',
+      !!beforeCombo &&
+        !!afterCombo &&
+        afterCombo.salvos === beforeCombo.salvos + 1 &&
+        afterCombo.shotsByType.normal + afterCombo.shotsByType.double ===
+          beforeCombo.shotsByType.normal + beforeCombo.shotsByType.double + 1,
+      beforeCombo && afterCombo
+        ? `salvos ${beforeCombo.salvos}->${afterCombo.salvos} normal ${beforeCombo.shotsByType.normal}->${afterCombo.shotsByType.normal} double ${beforeCombo.shotsByType.double}->${afterCombo.shotsByType.double}`
+        : 'missing',
+    );
+
+    const beforeSteer = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft)]);
+    await delay(350);
+    const steering = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(100);
+    const afterSteer = await readFullState(cdp, sessionId);
+    const yawDelta =
+      beforeSteer && steering ? Math.abs(steering.player.yaw - beforeSteer.player.yaw) : 0;
+    check(
+      'duel-touch: steer hold changes heading',
+      yawDelta > 0.01,
+      `yawDelta=${yawDelta.toFixed(4)}`,
+    );
+    check(
+      'duel-touch: steer release returns neutral',
+      !!steering &&
+        steering.touch.steer === 1 &&
+        !!afterSteer &&
+        afterSteer.touch.steer === 0 &&
+        afterSteer.touch.pointers === 0,
+    );
+
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerRight)]);
+    await delay(120);
+    const rightHeld = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(100);
+    const rightReleased = await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: steer-right gives -1 then releases',
+      !!rightHeld && rightHeld.touch.steer === -1 && !!rightReleased && rightReleased.touch.steer === 0,
+      rightHeld ? JSON.stringify(rightHeld.touch) : 'missing',
+    );
+
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, boost)]);
+    await delay(150);
+    const boostHeld = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(100);
+    const boostReleased = await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: casual boost holds throttle 1',
+      !!boostHeld && boostHeld.touch.throttle === 1 && boostHeld.touch.controls.includes('boost'),
+      boostHeld ? JSON.stringify(boostHeld.touch) : 'missing',
+    );
+    check(
+      'duel-touch: casual boost release returns cruise',
+      !!boostReleased && boostReleased.touch.throttle === null && boostReleased.touch.pointers === 0,
+      boostReleased ? JSON.stringify(boostReleased.touch) : 'missing',
+    );
+
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, brake)]);
+    await delay(120);
+    const brakeHeld = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(100);
+    const brakeReleased = await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: casual brake holds throttle 0',
+      !!brakeHeld && brakeHeld.touch.throttle === 0,
+      brakeHeld ? JSON.stringify(brakeHeld.touch) : 'missing',
+    );
+    check(
+      'duel-touch: casual brake release returns cruise',
+      !!brakeReleased && brakeReleased.touch.throttle === null,
+      brakeReleased ? JSON.stringify(brakeReleased.touch) : 'missing',
+    );
+
+    await prepareShot(cdp, sessionId);
+    const beforeTap = await readFullState(cdp, sessionId);
+    await touchTap(cdp, sessionId, fire, 25);
+    const afterTap = beforeTap
+      ? await waitForSalvos(cdp, sessionId, beforeTap.salvos)
+      : await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: tap fire queues single',
+      !!beforeTap &&
+        !!afterTap &&
+        afterTap.salvos === beforeTap.salvos + 1 &&
+        afterTap.shotsByType.normal === beforeTap.shotsByType.normal + 1 &&
+        afterTap.shotsByType.double === beforeTap.shotsByType.double,
+      beforeTap && afterTap
+        ? `normal ${beforeTap.shotsByType.normal}->${afterTap.shotsByType.normal} double ${beforeTap.shotsByType.double}->${afterTap.shotsByType.double}`
+        : 'missing',
+    );
+
+    await prepareShot(cdp, sessionId);
+    const beforeHold = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, fire)]);
+    await delay(520);
+    const holding = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    const afterHold = beforeHold
+      ? await waitForSalvos(cdp, sessionId, beforeHold.salvos)
+      : await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: hold fire keeps fireHeld',
+      !!holding && holding.fireHeld === true && holding.touch.fireHeld === true,
+      holding ? JSON.stringify(holding.touch) : 'missing',
+    );
+    check(
+      'duel-touch: 520ms hold releases double',
+      !!beforeHold &&
+        !!afterHold &&
+        afterHold.shotsByType.double === beforeHold.shotsByType.double + 1 &&
+        afterHold.shotsByType.normal === beforeHold.shotsByType.normal &&
+        afterHold.fireHeld === false &&
+        afterHold.touch.fireHeld === false,
+      beforeHold && afterHold
+        ? `normal ${beforeHold.shotsByType.normal}->${afterHold.shotsByType.normal} double ${beforeHold.shotsByType.double}->${afterHold.shotsByType.double}`
+        : 'missing',
+    );
+
+    await prepareShot(cdp, sessionId);
+    const beforeCancel = await readFullState(cdp, sessionId);
+    await evaluate(
+      cdp,
+      sessionId,
+      `(() => {
+        window.__m1LostCancel = [];
+        document.addEventListener('lostpointercapture', (e) => {
+          window.__m1LostCancel.push(e.pointerId);
+        }, { capture: true, once: true });
+      })()`,
+    );
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, fire)]);
+    await delay(120);
+    const cancelling = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchCancel', []);
+    const afterCancel = cancelling
+      ? await waitForTAdvance(cdp, sessionId, cancelling.t, 0.1)
+      : await readFullState(cdp, sessionId);
+    const lostCancel = await tryEvaluate<number[]>(cdp, sessionId, 'window.__m1LostCancel');
+    check(
+      'duel-touch: touchCancel releases capture without shot',
+      !!cancelling &&
+        cancelling.fireHeld === true &&
+        !!afterCancel &&
+        afterCancel.fireHeld === false &&
+        afterCancel.touch.fireHeld === false &&
+        afterCancel.touch.pointers === 0 &&
+        afterCancel.salvos === beforeCancel?.salvos &&
+        Array.isArray(lostCancel) &&
+        lostCancel.length === 1,
+      beforeCancel && afterCancel
+        ? JSON.stringify({
+            salvos: [beforeCancel.salvos, afterCancel.salvos],
+            fireHeld: cancelling?.fireHeld,
+            afterFire: afterCancel?.fireHeld,
+            afterPointers: afterCancel.touch.pointers,
+            lostCancel,
+          })
+        : 'missing',
+    );
+
+    await prepareShot(cdp, sessionId);
+    await evaluate(
+      cdp,
+      sessionId,
+      `(() => {
+        window.__m1LostPointerId = null;
+        document.getElementById('touch-fire')?.addEventListener(
+          'pointerdown',
+          (e) => {
+            window.__m1LostPointerId = e.pointerId;
+          },
+          { capture: true, once: true },
+        );
+      })()`,
+    );
+    const beforeLost = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, fire)]);
+    await delay(120);
+    const lostHeld = await readFullState(cdp, sessionId);
+    const lostId = await tryEvaluate<number | null>(cdp, sessionId, 'window.__m1LostPointerId');
+    const lostCapture = await tryEvaluate<Record<string, unknown>>(
+      cdp,
+      sessionId,
+      `(() => {
+        const el = document.getElementById('touch-fire');
+        const id = window.__m1LostPointerId;
+        try {
+          const before = el?.hasPointerCapture?.(id);
+          el?.releasePointerCapture?.(id);
+          return { before, after: el?.hasPointerCapture?.(id) };
+        } catch (err) {
+          return { error: String(err) };
+        }
+      })()`,
+    );
+    // Chrome 152 headless flips hasPointerCapture on releasePointerCapture but emits no
+    // lostpointercapture, so fire a non-bubbling synthetic event to exercise the capture handler.
+    await evaluate(
+      cdp,
+      sessionId,
+      `document.getElementById('touch-fire')?.dispatchEvent(
+        new PointerEvent('lostpointercapture', {
+          pointerId: window.__m1LostPointerId,
+          bubbles: false,
+          cancelable: true,
+        }),
+      )`,
+    );
+    const afterLost = await waitForTouchCleared(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    const afterLostCleanup = lostHeld
+      ? await waitForTAdvance(cdp, sessionId, lostHeld.t, 0.1)
+      : await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: lostpointercapture cancels fire without shot',
+      typeof lostId === 'number' &&
+        !!lostHeld &&
+        lostHeld.fireHeld === true &&
+        lostHeld.touch.fireHeld === true &&
+        (lostCapture?.before === true || lostCapture?.error !== undefined) &&
+        !!afterLost &&
+        afterLost.fireHeld === false &&
+        afterLost.touch.fireHeld === false &&
+        afterLost.touch.pointers === 0 &&
+        !!afterLostCleanup &&
+        afterLostCleanup.fireHeld === false &&
+        afterLostCleanup.salvos === beforeLost?.salvos,
+      beforeLost && afterLostCleanup
+        ? JSON.stringify({
+            lostId,
+            lostCapture,
+            heldFire: lostHeld?.fireHeld,
+            afterFire: afterLost?.fireHeld,
+            afterPointers: afterLost?.touch.pointers,
+            salvos: [beforeLost.salvos, afterLostCleanup.salvos],
+          })
+        : 'missing',
+    );
+
+    const beforeCanvas = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, canvasPoint)]);
+    await delay(80);
+    const canvasHeld = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    const afterCanvas = canvasHeld
+      ? await waitForTAdvance(cdp, sessionId, canvasHeld.t, 0.1)
+      : await readFullState(cdp, sessionId);
+    check(
+      'duel-touch: canvas touch does not fire',
+      !!canvasHeld &&
+        canvasHeld.fireHeld === false &&
+        !!afterCanvas &&
+        afterCanvas.salvos === beforeCanvas?.salvos &&
+        afterCanvas.touch.controls.length === 0,
+      JSON.stringify({
+        heldFire: canvasHeld?.fireHeld,
+        afterFire: afterCanvas?.fireHeld,
+        beforeSalvos: beforeCanvas?.salvos,
+        afterSalvos: afterCanvas?.salvos,
+        controls: afterCanvas?.touch.controls,
+        touchFire: afterCanvas?.touch.fireHeld,
+      }),
+    );
+    return {};
+  }
+
+  if (scenario === 'standard-reset') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('standard: reached racing phase', !!racing);
+    if (!racing) return {};
+    check('standard: scheme is standard', racing.touch.scheme === 'standard', racing.touch.scheme);
+    checkLayout(check, 'standard', await readLayout(cdp, sessionId), 'standard');
+
+    const slider30 = await elementPoint(cdp, sessionId, '#touch-throttle', 0.3);
+    const slider80 = await elementPoint(cdp, sessionId, '#touch-throttle', 0.8);
+    check('standard: slider points resolved', !!slider30 && !!slider80);
+    if (!slider30 || !slider80) return {};
+
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, slider30)]);
+    await delay(80);
+    const sliderDown = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchMove', [touchPoint(0, slider80)]);
+    await delay(80);
+    const sliderMoved = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(100);
+    const sliderReleased = await readFullState(cdp, sessionId);
+    check(
+      'standard: slider drag sets throttle ~0.3->0.8',
+      !!sliderDown &&
+        !!sliderMoved &&
+        sliderDown.touch.throttle !== null &&
+        Math.abs(sliderDown.touch.throttle - 0.3) <= 0.08 &&
+        sliderMoved.touch.throttle !== null &&
+        Math.abs(sliderMoved.touch.throttle - 0.8) <= 0.08,
+      sliderDown && sliderMoved
+        ? `down=${JSON.stringify(sliderDown.touch.throttle)} moved=${JSON.stringify(sliderMoved.touch.throttle)}`
+        : 'missing',
+    );
+    check(
+      'standard: throttle persists after release',
+      !!sliderReleased &&
+        sliderReleased.touch.throttle !== null &&
+        Math.abs(sliderReleased.touch.throttle - 0.8) <= 0.08 &&
+        sliderReleased.touch.pointers === 0,
+      sliderReleased ? JSON.stringify(sliderReleased.touch) : 'missing',
+    );
+
+    const steerLeft = await elementPoint(cdp, sessionId, '#touch-steer-left');
+    if (steerLeft) {
+      await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft)]);
+      await delay(80);
+      const held = await readFullState(cdp, sessionId);
+      await sendTouch(cdp, sessionId, 'touchCancel', []);
+      await delay(120);
+      const cancelled = await readFullState(cdp, sessionId);
+      check(
+        'standard: touchCancel clears steer without stuck',
+        !!held && held.touch.steer === 1 && !!cancelled && cancelled.touch.steer === 0 && cancelled.touch.pointers === 0,
+        cancelled ? JSON.stringify(cancelled.touch) : 'missing',
+      );
+
+      await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft)]);
+      await delay(80);
+      const beforeBlur = await readFullState(cdp, sessionId);
+      await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('blur'))");
+      await delay(100);
+      const afterBlur = await readFullState(cdp, sessionId);
+      await sendTouch(cdp, sessionId, 'touchEnd', []);
+      await delay(60);
+      check(
+        'standard: window blur cancels held steer',
+        !!beforeBlur &&
+          beforeBlur.touch.steer === 1 &&
+          !!afterBlur &&
+          afterBlur.touch.steer === 0 &&
+          afterBlur.touch.controls.length === 0,
+        afterBlur ? JSON.stringify(afterBlur.touch) : 'missing',
+      );
+    }
+
+    const pause = await elementPoint(cdp, sessionId, '#touch-pause');
+    const resumeVisible = `(() => {
+      const pause = document.getElementById('duel-pause');
+      const root = document.getElementById('touch-controls');
+      const resume = document.getElementById('resume-btn');
+      return {
+        pauseHidden: pause ? pause.hidden : null,
+        rootDisplay: root ? getComputedStyle(root).display : null,
+        resume: resume ? resume.getBoundingClientRect().toJSON() : null,
+      };
+    })()`;
+    if (pause) {
+      await touchTap(cdp, sessionId, pause);
+      await delay(140);
+      const paused = await readFullState(cdp, sessionId);
+      const overlay = await tryEvaluate<{ pauseHidden: boolean; rootDisplay: string }>(cdp, sessionId, resumeVisible);
+      check(
+        'standard: touch pause opens overlay and clears input',
+        !!paused &&
+          paused.paused === true &&
+          paused.touch.pointers === 0 &&
+          paused.touch.steer === 0 &&
+          !paused.fireHeld,
+        paused ? JSON.stringify({ paused: paused.paused, touch: paused.touch }) : 'missing',
+      );
+      check(
+        'standard: touch overlay hidden under pause overlay',
+        !!overlay && overlay.pauseHidden === false && overlay.rootDisplay === 'none',
+        overlay ? JSON.stringify(overlay) : 'missing',
+      );
+      await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+      await delay(140);
+      const resumed = await readFullState(cdp, sessionId);
+      const resumedOverlay = await tryEvaluate<{ pauseHidden: boolean; rootDisplay: string }>(cdp, sessionId, resumeVisible);
+      check(
+        'standard: resume restores touch overlay',
+        !!resumed &&
+          resumed.paused === false &&
+          !!resumedOverlay &&
+          resumedOverlay.pauseHidden === true &&
+          resumedOverlay.rootDisplay !== 'none',
+        resumed ? JSON.stringify({ paused: resumed.paused, overlay: resumedOverlay }) : 'missing',
+      );
+
+      await touchTap(cdp, sessionId, pause);
+      await delay(100);
+      await evaluate(cdp, sessionId, "document.getElementById('setting-casual')?.click()");
+      await delay(80);
+      await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+      await delay(120);
+      const toggled = await readFullState(cdp, sessionId);
+      const toggledLayout = await readLayout(cdp, sessionId);
+      check(
+        'standard: pause casual toggle keeps current-attempt controls consistent',
+        !!toggled &&
+          toggled.touch.scheme === 'standard' &&
+          toggledLayout?.items['touch-throttle']?.visible === true &&
+          toggledLayout?.items['touch-boost']?.visible === false,
+        toggled
+          ? JSON.stringify({
+              scheme: toggled.touch.scheme,
+              slider: toggledLayout?.items['touch-throttle']?.visible,
+              boost: toggledLayout?.items['touch-boost']?.visible,
+            })
+          : 'missing',
+      );
+      await touchTap(cdp, sessionId, pause);
+      await delay(100);
+      await evaluate(cdp, sessionId, "document.getElementById('setting-casual')?.click()");
+      await delay(80);
+      await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+      await delay(120);
+    }
+
+    const cameraBtn = await elementPoint(cdp, sessionId, '#touch-camera');
+    const cameraResetBtn = await elementPoint(cdp, sessionId, '#touch-camera-reset');
+    if (cameraBtn && cameraResetBtn) {
+      const beforeCam = await readFullState(cdp, sessionId);
+      await touchTap(cdp, sessionId, cameraBtn);
+      await delay(100);
+      const cycled = await readFullState(cdp, sessionId);
+      await touchTap(cdp, sessionId, cameraResetBtn);
+      await delay(100);
+      const resetCam = await readFullState(cdp, sessionId);
+      check(
+        'standard: touch camera cycles mode',
+        !!beforeCam &&
+          !!cycled &&
+          cycled.camera.mode !== beforeCam.camera.mode &&
+          cycled.touch.cameraCycle === beforeCam.touch.cameraCycle + 1,
+        beforeCam && cycled
+          ? `${beforeCam.camera.mode}->${cycled.camera.mode} cycle=${cycled.touch.cameraCycle}`
+          : 'missing',
+      );
+      check(
+        'standard: touch camera reset returns chase',
+        !!resetCam && resetCam.camera.mode === 'chase' && resetCam.camera.lookYaw === 0 && resetCam.camera.zoom === 1,
+        resetCam ? JSON.stringify(resetCam.camera) : 'missing',
+      );
+    }
+
+    const restartBtn = await elementPoint(cdp, sessionId, '#touch-restart');
+    if (restartBtn) {
+      const beforeRestart = await readFullState(cdp, sessionId);
+      await touchTap(cdp, sessionId, restartBtn);
+      const armed = await readFullState(cdp, sessionId);
+      check(
+        'standard: first restart tap arms confirm only',
+        !!beforeRestart &&
+          !!armed &&
+          armed.touch.restartArmed === true &&
+          armed.stageStarts === beforeRestart.stageStarts &&
+          armed.restartLabel === 'CONFIRM?',
+        armed ? `armed=${armed.touch.restartArmed} label=${armed.restartLabel} stageStarts=${armed.stageStarts}` : 'missing',
+      );
+      await touchTap(cdp, sessionId, restartBtn);
+      const restarted = await readFullState(cdp, sessionId);
+      check(
+        'standard: second restart tap restarts',
+        !!beforeRestart &&
+          !!restarted &&
+          restarted.stageStarts === beforeRestart.stageStarts + 1 &&
+          restarted.touch.restartArmed === false &&
+          restarted.restartLabel === 'RESTART' &&
+          restarted.phase === 'countdown',
+        restarted
+          ? JSON.stringify({
+              stageStarts: restarted.stageStarts,
+              phase: restarted.phase,
+              armed: restarted.touch.restartArmed,
+              label: restarted.restartLabel,
+            })
+          : 'missing',
+      );
+    }
+    return {};
+  }
+
+  if (scenario === 'run-touch') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('run-touch: reached racing phase', !!racing);
+    if (!racing) return {};
+    check('run-touch: mode is run', racing.mode === 'run', racing.mode);
+    check('run-touch: overlay visible', racing.touch.overlay === true);
+    check('run-touch: scheme is standard', racing.touch.scheme === 'standard', racing.touch.scheme);
+    checkLayout(check, 'run-touch', await readLayout(cdp, sessionId), 'standard');
+
+    const slider70 = await elementPoint(cdp, sessionId, '#touch-throttle', 0.7);
+    const steerRight = await elementPoint(cdp, sessionId, '#touch-steer-right');
+    const fire = await elementPoint(cdp, sessionId, '#touch-fire');
+    const pause = await elementPoint(cdp, sessionId, '#touch-pause');
+    const camera = await elementPoint(cdp, sessionId, '#touch-camera');
+    const cameraReset = await elementPoint(cdp, sessionId, '#touch-camera-reset');
+    const restart = await elementPoint(cdp, sessionId, '#touch-restart');
+    check(
+      'run-touch: control points resolved',
+      !!slider70 && !!steerRight && !!fire && !!pause && !!camera && !!cameraReset && !!restart,
+    );
+    if (!slider70 || !steerRight || !fire || !pause || !camera || !cameraReset || !restart) return {};
+
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, slider70)]);
+    await delay(60);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(80);
+    const throttle = await readFullState(cdp, sessionId);
+    check(
+      'run-touch: slider sets persistent throttle',
+      !!throttle && throttle.touch.throttle !== null && Math.abs(throttle.touch.throttle - 0.7) <= 0.08,
+      throttle ? JSON.stringify(throttle.touch) : 'missing',
+    );
+
+    await prepareShot(cdp, sessionId);
+    const beforeCombo = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerRight), touchPoint(1, fire)]);
+    await delay(140);
+    const combo = await readFullState(cdp, sessionId);
+    await sendTouch(cdp, sessionId, 'touchEnd', []);
+    const afterCombo = beforeCombo
+      ? await waitForSalvos(cdp, sessionId, beforeCombo.salvos)
+      : await readFullState(cdp, sessionId);
+    check(
+      'run-touch: steer-right + fire simultaneous active',
+      !!combo &&
+        combo.touch.steer === -1 &&
+        combo.touch.fireHeld === true &&
+        combo.touch.pointers === 2 &&
+        combo.fireHeld === true,
+      combo ? JSON.stringify(combo.touch) : 'missing',
+    );
+    check(
+      'run-touch: release queues one salvo and clears state',
+      !!beforeCombo &&
+        !!afterCombo &&
+        afterCombo.touch.steer === 0 &&
+        afterCombo.fireHeld === false &&
+        afterCombo.salvos === beforeCombo.salvos + 1 &&
+        afterCombo.shotsByType.normal + afterCombo.shotsByType.double ===
+          beforeCombo.shotsByType.normal + beforeCombo.shotsByType.double + 1,
+      beforeCombo && afterCombo
+        ? `salvos ${beforeCombo.salvos}->${afterCombo.salvos}`
+        : 'missing',
+    );
+
+    await touchTap(cdp, sessionId, pause);
+    await delay(140);
+    const paused = await readFullState(cdp, sessionId);
+    check(
+      'run-touch: pause touch opens pause overlay',
+      !!paused && paused.paused === true && paused.touch.pointers === 0,
+      paused ? JSON.stringify({ paused: paused.paused, touch: paused.touch }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "document.getElementById('resume-btn')?.click()");
+    await delay(140);
+    const resumed = await readFullState(cdp, sessionId);
+    check('run-touch: resume closes pause', !!resumed && resumed.paused === false);
+
+    const beforeCam = await readFullState(cdp, sessionId);
+    await touchTap(cdp, sessionId, camera);
+    await delay(100);
+    const cycled = await readFullState(cdp, sessionId);
+    await touchTap(cdp, sessionId, cameraReset);
+    await delay(100);
+    const resetCam = await readFullState(cdp, sessionId);
+    check(
+      'run-touch: camera cycle and reset work',
+      !!beforeCam &&
+        !!cycled &&
+        cycled.camera.mode !== beforeCam.camera.mode &&
+        !!resetCam &&
+        resetCam.camera.mode === 'chase' &&
+        resetCam.touch.cameraCycle === beforeCam.touch.cameraCycle + 1,
+      cycled && resetCam ? `${beforeCam?.camera.mode}->${cycled.camera.mode}->${resetCam.camera.mode}` : 'missing',
+    );
+
+    const beforeRestart = await readFullState(cdp, sessionId);
+    await touchTap(cdp, sessionId, restart);
+    const armed = await readFullState(cdp, sessionId);
+    await touchTap(cdp, sessionId, restart);
+    const afterRestart = await readFullState(cdp, sessionId);
+    check(
+      'run-touch: restart confirms current stage only',
+      !!beforeRestart &&
+        !!armed &&
+        armed.touch.restartArmed === true &&
+        armed.stageStarts === beforeRestart.stageStarts &&
+        !!afterRestart &&
+        afterRestart.touch.restartArmed === false &&
+        afterRestart.stageStarts === beforeRestart.stageStarts + 1 &&
+        afterRestart.runStage === beforeRestart.runStage &&
+        (afterRestart.phase === 'countdown' || afterRestart.phase === 'racing'),
+      beforeRestart && afterRestart
+        ? JSON.stringify({
+            armed: armed?.touch.restartArmed,
+            stageStarts: [beforeRestart.stageStarts, afterRestart.stageStarts],
+            runStage: afterRestart.runStage,
+            phase: afterRestart.phase,
+            afterArmed: afterRestart.touch.restartArmed,
+          })
+        : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'rotation') {
+    const before = await readFullState(cdp, sessionId);
+    check('rotation: initial state readable', !!before);
+    if (!before) return {};
+    checkLayout(check, 'rotation-portrait', await readLayout(cdp, sessionId), 'standard');
+    const steerLeft = await elementPoint(cdp, sessionId, '#touch-steer-left');
+    if (steerLeft) {
+      await sendTouch(cdp, sessionId, 'touchStart', [touchPoint(0, steerLeft)]);
+      await delay(100);
+    }
+    const rotatedHold = await readFullState(cdp, sessionId);
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      {
+        width: 844,
+        height: 390,
+        deviceScaleFactor: 3,
+        mobile: true,
+        screenWidth: 844,
+        screenHeight: 390,
+        screenOrientation: { type: 'landscapePrimary', angle: 90 },
+      },
+      sessionId,
+    );
+    await evaluate(cdp, sessionId, "window.dispatchEvent(new Event('orientationchange'))");
+    await delay(350);
+    if (steerLeft) await sendTouch(cdp, sessionId, 'touchEnd', []);
+    await delay(100);
+    const after = await readFullState(cdp, sessionId);
+    const layout = await readLayout(cdp, sessionId);
+    check(
+      'rotation: steer cancelled on orientationchange',
+      !!rotatedHold &&
+        rotatedHold.touch.steer === 1 &&
+        !!after &&
+        after.touch.steer === 0 &&
+        after.touch.pointers === 0,
+      after ? JSON.stringify(after.touch) : 'missing',
+    );
+    check(
+      'rotation: viewport rotated to 844x390',
+      !!layout && layout.viewport.w === 844 && layout.viewport.h === 390,
+      layout ? JSON.stringify(layout.viewport) : 'missing',
+    );
+    checkLayout(check, 'rotation-landscape', layout, 'standard');
+    return { screenshotWidth: 844 * 3, screenshotHeight: 390 * 3 };
+  }
+
+  if (scenario === 'desktop-input') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('desktop: reached racing phase', !!racing);
+    if (!racing) return {};
+    const expectedMode = spec.expectPath === '/run' ? 'run' : 'duel';
+    check('desktop: mode matches route', racing.mode === expectedMode, racing.mode);
+    check('desktop: touch overlay flag false', racing.touch.overlay === false);
+    const layout = await readLayout(cdp, sessionId);
+    check(
+      'desktop: touch overlay hidden in DOM',
+      !!layout && !!layout.root && (layout.root.hidden || layout.root.display === 'none'),
+      layout?.root ? JSON.stringify(layout.root) : 'missing',
+    );
+
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    await delay(140);
+    const paused = await readFullState(cdp, sessionId);
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    await delay(140);
+    const resumed = await readFullState(cdp, sessionId);
+    check(
+      'desktop: Escape toggles pause',
+      !!paused && paused.paused === true && !!resumed && resumed.paused === false,
+      paused && resumed ? `paused=${paused.paused}->${resumed.paused}` : 'missing',
+    );
+
+    const beforeCam = await readFullState(cdp, sessionId);
+    await keyboardDownUp(cdp, sessionId, 'KeyC', 'c', 67);
+    await delay(100);
+    const cycled = await readFullState(cdp, sessionId);
+    await keyboardDownUp(cdp, sessionId, 'KeyV', 'v', 86);
+    await delay(100);
+    const resetCam = await readFullState(cdp, sessionId);
+    check(
+      'desktop: C cycles and V resets camera',
+      !!beforeCam &&
+        !!cycled &&
+        cycled.camera.mode !== beforeCam.camera.mode &&
+        !!resetCam &&
+        resetCam.camera.mode === 'chase' &&
+        resetCam.camera.lookYaw === 0 &&
+        resetCam.camera.zoom === 1,
+      beforeCam && cycled && resetCam
+        ? `${beforeCam.camera.mode}->${cycled.camera.mode}->${resetCam.camera.mode}`
+        : 'missing',
+    );
+
+    await prepareShot(cdp, sessionId);
+    const beforeSpace = await readFullState(cdp, sessionId);
+    await dispatchKey(cdp, sessionId, 'keyDown', 'Space', ' ', 32);
+    await delay(100);
+    const spaceHeld = await readFullState(cdp, sessionId);
+    await dispatchKey(cdp, sessionId, 'keyUp', 'Space', ' ', 32);
+    const afterSpace = beforeSpace
+      ? await waitForSalvos(cdp, sessionId, beforeSpace.salvos)
+      : await readFullState(cdp, sessionId);
+    check(
+      'desktop: Space hold fires single',
+      !!spaceHeld &&
+        spaceHeld.fireHeld === true &&
+        !!afterSpace &&
+        afterSpace.fireHeld === false &&
+        !!beforeSpace &&
+        afterSpace.salvos === beforeSpace.salvos + 1 &&
+        afterSpace.shotsByType.normal === beforeSpace.shotsByType.normal + 1,
+      beforeSpace && afterSpace
+        ? `fireHeld=${spaceHeld?.fireHeld} salvos ${beforeSpace.salvos}->${afterSpace.salvos}`
+        : 'missing',
+    );
+
+    const canvasPoint = layout ? { x: layout.viewport.w / 2, y: layout.viewport.h * 0.45 } : null;
+    if (canvasPoint) {
+      await prepareShot(cdp, sessionId);
+      const beforeMouse = await readFullState(cdp, sessionId);
+      await dispatchMouse(cdp, sessionId, 'mousePressed', canvasPoint);
+      await delay(100);
+      const mouseHeld = await readFullState(cdp, sessionId);
+      await dispatchMouse(cdp, sessionId, 'mouseReleased', canvasPoint);
+      const afterMouse = beforeMouse
+        ? await waitForSalvos(cdp, sessionId, beforeMouse.salvos)
+        : await readFullState(cdp, sessionId);
+      check(
+        'desktop: mouse hold fires single',
+        !!mouseHeld &&
+          mouseHeld.fireHeld === true &&
+          !!afterMouse &&
+          afterMouse.fireHeld === false &&
+          !!beforeMouse &&
+          afterMouse.salvos === beforeMouse.salvos + 1 &&
+          afterMouse.shotsByType.normal === beforeMouse.shotsByType.normal + 1,
+        beforeMouse && afterMouse
+          ? `fireHeld=${mouseHeld?.fireHeld} salvos ${beforeMouse.salvos}->${afterMouse.salvos}`
+          : 'missing',
+      );
+    }
+    if (canvasPoint) {
+      await prepareShot(cdp, sessionId);
+      const beforePen = await readFullState(cdp, sessionId);
+      await dispatchMouse(cdp, sessionId, 'mousePressed', canvasPoint, 'pen');
+      await delay(100);
+      const penHeld = await readFullState(cdp, sessionId);
+      await dispatchMouse(cdp, sessionId, 'mouseReleased', canvasPoint, 'pen');
+      await delay(120);
+      const afterPen = await readFullState(cdp, sessionId);
+      check(
+        'desktop: pen pointer does not fire',
+        !!beforePen &&
+          !!penHeld &&
+          penHeld.fireHeld === false &&
+          !!afterPen &&
+          afterPen.fireHeld === false &&
+          afterPen.salvos === beforePen.salvos &&
+          afterPen.shotsByType.normal === beforePen.shotsByType.normal,
+        beforePen && afterPen
+          ? `fireHeld=${penHeld?.fireHeld} salvos ${beforePen.salvos}->${afterPen.salvos}`
+          : 'missing',
+      );
+    }
+    const finalState = await readFullState(cdp, sessionId);
+    check(
+      'desktop: overlay remains hidden after input',
+      !!finalState && finalState.touch.overlay === false,
+      finalState ? String(finalState.touch.overlay) : 'missing',
+    );
+    return {};
+  }
+
+  return {};
+}
 
 // --- lane runner -----------------------------------------------------------
 
@@ -1074,6 +2420,7 @@ async function runLane(
   let snapshot: DebugSnapshotLite | null = null;
   let screenshot: string | null = null;
   let finalState: { path: string; search: string; ready: string } = { path: '', search: '', ready: '' };
+  let scenarioResult: ScenarioResult = {};
 
   try {
     const ctx = await cdp.send<{ browserContextId: string }>('Target.createBrowserContext', {
@@ -1098,6 +2445,9 @@ async function runLane(
     const emu = await applyEmulation(cdp, sessionId, spec.profile);
     emulation.media = emu.media;
     if (emu.mediaError) emulation.mediaError = emu.mediaError;
+    if (spec.preScript) {
+      await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: spec.preScript }, sessionId);
+    }
 
     serverLog = server.beginLane();
     const nav = await cdp.send<{ errorText?: string }>('Page.navigate', { url: server.origin + spec.path }, sessionId);
@@ -1204,7 +2554,8 @@ async function runLane(
         check('debug snapshot exists', snap !== null);
 
         if (snap) {
-          check('snapshot mode is duel', snap.mode === 'duel', String(snap.mode));
+          const expectedMode = spec.expectPath === '/run' ? 'run' : 'duel';
+          check(`snapshot mode is ${expectedMode}`, snap.mode === expectedMode, String(snap.mode));
           check('snapshot seed matches', snap.seed === Number(SEED), String(snap.seed));
           check(
             'existing snapshot keys preserved',
@@ -1233,7 +2584,7 @@ async function runLane(
           check(
             'maxTouchPoints matches profile',
             !!snap.device &&
-              (spec.profile === 'phone' ? snap.device.maxTouchPoints >= 1 : snap.device.maxTouchPoints === 0),
+              (cfg.touch > 0 ? snap.device.maxTouchPoints >= 1 : snap.device.maxTouchPoints === 0),
             snap.device ? String(snap.device.maxTouchPoints) : 'missing',
           );
           check(
@@ -1246,7 +2597,7 @@ async function runLane(
             !!snap.device && typeof snap.device.lowCores === 'boolean',
             snap.device ? String(snap.device.lowCores) : 'missing',
           );
-          if (spec.profile === 'phone' && emulation.media) {
+          if (cfg.touch > 0 && emulation.media) {
             check(
               'coarse pointer emulated',
               !!snap.device && snap.device.coarsePointer === true,
@@ -1284,6 +2635,10 @@ async function runLane(
       }
     }
 
+    if (spec.scenario) {
+      scenarioResult = await runScenario(cdp, sessionId, spec, check);
+    }
+
     if (spec.screenshot) {
       try {
         const shot = await cdp.send<{ data?: string }>(
@@ -1297,8 +2652,8 @@ async function runLane(
         if (!isPng) throw new Error('screenshot was not a PNG');
         const width = buf.readUInt32BE(16);
         const height = buf.readUInt32BE(20);
-        const expectedW = cfg.width * cfg.dpr;
-        const expectedH = cfg.height * cfg.dpr;
+        const expectedW = scenarioResult.screenshotWidth ?? cfg.width * cfg.dpr;
+        const expectedH = scenarioResult.screenshotHeight ?? cfg.height * cfg.dpr;
         if (width !== expectedW || height !== expectedH) {
           throw new Error(`unexpected screenshot size ${width}x${height}, expected ${expectedW}x${expectedH}`);
         }
@@ -1516,22 +2871,34 @@ async function main(): Promise<number> {
     const chromePath = await findChrome(options.chrome);
     await validateDist(distDir);
     server = await startStaticServer(distDir);
-    chrome = await launchChrome(chromePath, (cleanup) => {
+    const launched = await launchChrome(chromePath, (cleanup) => {
       cleanupChrome = cleanup;
     });
+    if (shuttingDown) {
+      try {
+        await launched.close();
+      } catch {
+        // cleanup already in progress
+      }
+      return 130;
+    }
+    chrome = launched;
     for (const spec of LANES) {
-      const lane = await runLane(chrome.cdp, server, outDir, spec);
+      if (shuttingDown) return 130;
+      const lane = await runLane(launched.cdp, server, outDir, spec);
+      if (shuttingDown) return 130;
       lanes[spec.name] = lane;
       for (const c of lane.checks) {
         if (c.ok) passed++;
         else failed++;
       }
     }
+    if (shuttingDown) return 130;
 
     const totalConsole = Object.values(lanes).reduce((sum, lane) => sum + lane.consoleErrors.length, 0);
     const totalExceptions = Object.values(lanes).reduce((sum, lane) => sum + lane.exceptions.length, 0);
     const report = {
-      env: envInfo(chrome.version.product),
+      env: envInfo(launched.version.product),
       lanes,
       summary: {
         checks: passed + failed,
@@ -1557,6 +2924,7 @@ async function main(): Promise<number> {
     console.log(`browsersmoke: evidence -> ${join(outDir, 'smoke.json')}`);
     exitCode = failed > 0 || totalConsole > 0 || totalExceptions > 0 ? 1 : 0;
   } catch (err) {
+    if (shuttingDown) return 130;
     const message = errorText(err);
     console.error(`browsersmoke: fatal: ${message}`);
     const totalConsole = Object.values(lanes).reduce((sum, lane) => sum + lane.consoleErrors.length, 0);

@@ -99,6 +99,38 @@
       </div>
     </div>
 
+    <div id="touch-controls" class="touch-controls" aria-hidden="true" hidden>
+      <div class="touch-top">
+        <button id="touch-pause" class="touch-btn touch-top-btn" type="button" tabindex="-1" aria-label="Pause">PAUSE</button>
+        <button id="touch-camera" class="touch-btn touch-top-btn" type="button" tabindex="-1" aria-label="Cycle camera">CAM</button>
+        <button id="touch-camera-reset" class="touch-btn touch-top-btn" type="button" tabindex="-1" aria-label="Reset camera">⟲</button>
+        <button id="touch-restart" class="touch-btn touch-top-btn" type="button" tabindex="-1" aria-label="Restart">RESTART</button>
+      </div>
+      <div class="touch-left">
+        <div
+          id="touch-throttle"
+          class="touch-throttle-slider"
+          data-touch-control="throttle"
+          tabindex="-1"
+          aria-label="Throttle"
+        >
+          <div id="touch-throttle-fill" class="touch-throttle-fill"></div>
+          <span id="touch-throttle-label" class="touch-throttle-label">50%</span>
+        </div>
+        <div id="touch-casual-controls" class="touch-casual-controls" hidden>
+          <button id="touch-boost" class="touch-btn touch-casual-btn" type="button" tabindex="-1" data-touch-control="boost" aria-label="Boost">BOOST</button>
+          <button id="touch-brake" class="touch-btn touch-casual-btn" type="button" tabindex="-1" data-touch-control="brake" aria-label="Brake">BRAKE</button>
+        </div>
+        <div class="touch-steer">
+          <button id="touch-steer-left" class="touch-btn touch-steer-btn" type="button" tabindex="-1" data-touch-control="steer-left" aria-label="Steer left">◀</button>
+          <button id="touch-steer-right" class="touch-btn touch-steer-btn" type="button" tabindex="-1" data-touch-control="steer-right" aria-label="Steer right">▶</button>
+        </div>
+      </div>
+      <div class="touch-fire-wrap">
+        <button id="touch-fire" class="touch-btn touch-fire-btn" type="button" tabindex="-1" data-touch-control="fire" aria-label="Fire">FIRE</button>
+      </div>
+    </div>
+
     <div id="countdown" class="duel-countdown" hidden>READY</div>
 
     <div id="duel-pause" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="pause-title">
