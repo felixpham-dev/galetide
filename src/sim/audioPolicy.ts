@@ -100,8 +100,9 @@ export class AudioLifecycle {
       return;
     }
     this.hiddenSuspendInFlight = true;
-    this.opSeq++;
+    const seq = ++this.opSeq;
     const done = (): void => {
+      if (seq !== this.opSeq) return;
       this.hiddenSuspendInFlight = false;
       if (this.hiddenSuspendAgain) {
         this.hiddenSuspendAgain = false;
@@ -143,7 +144,15 @@ export class AudioLifecycle {
 
   start(): void {
     if (this.hiddenFlag) return;
+    const hadHiddenSuspend = this.hiddenSuspended || this.hiddenSuspendInFlight;
     this.hiddenSuspended = false;
+    this.hiddenSuspendAgain = false;
+    if (hadHiddenSuspend) {
+      this.hiddenSuspendInFlight = false;
+      this.opSeq++;
+      this.clearTimer();
+      this.pending = false;
+    }
     if (!this.ctx) {
       let created: AudioContextLike | null = null;
       try {
@@ -160,7 +169,14 @@ export class AudioLifecycle {
     }
     if (!this.ctx) return;
     if (this.ctx.state === 'closed') {
+      this.opSeq++;
+      this.clearTimer();
+      this.pending = false;
       this.setState('failed');
+      return;
+    }
+    if (hadHiddenSuspend) {
+      this.attemptResume(true);
       return;
     }
     if (this.ctx.state === 'running') {
@@ -170,9 +186,9 @@ export class AudioLifecycle {
     this.attemptResume();
   }
 
-  private attemptResume(): void {
+  private attemptResume(force = false): void {
     if (!this.ctx || this.pending || this.hiddenFlag) return;
-    if (this.ctx.state === 'running') {
+    if (this.ctx.state === 'running' && !force) {
       this.sync();
       return;
     }

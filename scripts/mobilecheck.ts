@@ -5,6 +5,7 @@ import {
   FALLBACK_RETRY_MAX_LENGTH,
   buildFallbackUrl,
   parseFallbackReason,
+  redirectToFallback,
   sanitizeRetryTarget,
 } from '../src/deviceGate.ts';
 
@@ -169,6 +170,89 @@ for (const [raw, expected] of SAFE_RETRY_TARGETS.slice(0, 6)) {
   const url = buildFallbackUrl({ pathname: expected.split('?')[0] ?? '/duel', search: expected.includes('?') ? `?${expected.split('?')[1]}` : '', hash: '' }, 'webgl2', ORIGIN);
   const parsed = new URL(url, ORIGIN);
   ok(sanitizeRetryTarget(parsed.searchParams.get('retry'), ORIGIN) === expected, `safe target round-trip: ${raw}`);
+}
+
+// --- redirectToFallback: loop guard, URL build, replace call ---
+{
+  const calls: string[] = [];
+  const loc = {
+    origin: ORIGIN,
+    pathname: '/duel',
+    search: '?seed=42&debug=1',
+    hash: CHALLENGE_HASH,
+    replace(url: string) {
+      calls.push(url);
+    },
+  };
+  ok(redirectToFallback('load', loc as unknown as Location) === true, 'redirectToFallback returns true on game paths');
+  const replaced = calls[0];
+  ok(
+    calls.length === 1 &&
+      typeof replaced === 'string' &&
+      replaced.startsWith('/mobile?reason=load&retry=') &&
+      new URL(replaced, ORIGIN).searchParams.get('retry') === `/duel?seed=42&debug=1${CHALLENGE_HASH}`,
+    'redirectToFallback replaces with /mobile reason + sanitized retry',
+  );
+  let mobileCalled = false;
+  const mobileLoc = {
+    origin: ORIGIN,
+    pathname: '/mobile',
+    search: '?reason=webgl2',
+    hash: '',
+    replace() {
+      mobileCalled = true;
+    },
+  };
+  ok(redirectToFallback('init', mobileLoc as unknown as Location) === false, 'redirectToFallback refuses /mobile loop');
+  ok(!mobileCalled, 'redirectToFallback loop guard does not call replace');
+  const noOrigin = {
+    origin: '',
+    pathname: '/duel',
+    search: '',
+    hash: '',
+    replace() {
+      throw new Error('should not replace without origin');
+    },
+  };
+  ok(redirectToFallback('webgl2', noOrigin as unknown as Location) === false, 'redirectToFallback needs a location origin');
+  const runCalls: string[] = [];
+  const runLoc = {
+    origin: ORIGIN,
+    pathname: '/run/',
+    search: '?low=1',
+    hash: '',
+    replace(url: string) {
+      runCalls.push(url);
+    },
+  };
+  ok(
+    redirectToFallback('init', runLoc as unknown as Location) === true &&
+      runCalls.length === 1,
+    'redirectToFallback rewrites /run/ once',
+  );
+  const runReplaced = runCalls[0];
+  ok(
+    typeof runReplaced === 'string' &&
+      new URL(runReplaced, ORIGIN).searchParams.get('reason') === 'init' &&
+      new URL(runReplaced, ORIGIN).searchParams.get('retry') === '/run?low=1',
+    'redirectToFallback normalizes /run/ retry and sets reason',
+  );
+  const hostileCalls: string[] = [];
+  const hostileLoc = {
+    origin: ORIGIN,
+    pathname: '/duel',
+    search: `?next=${encodeURIComponent('https://evil.example')}&x=${'z'.repeat(FALLBACK_RETRY_MAX_LENGTH)}`,
+    hash: '',
+    replace(url: string) {
+      hostileCalls.push(url);
+    },
+  };
+  ok(
+    redirectToFallback('webgl2', hostileLoc as unknown as Location) === true &&
+      hostileCalls.length === 1 &&
+      hostileCalls[0] === '/mobile?reason=webgl2',
+    'redirectToFallback omits retry when original URL cannot round-trip safely',
+  );
 }
 
 console.log(`mobilecheck: ${checks} assertions passed`);

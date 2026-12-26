@@ -4597,6 +4597,87 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   await Promise.resolve();
   ok(hiddenSafe.state === 'running' && hsc !== null && hsc.resumeCalls === 1, 'audio gesture recovers after hidden-cycle suspension');
 
+  // Gesture arriving while a hidden re-suspend is still pending must win and force a resume.
+  let raceCtx: FakeCtx | null = null;
+  const suspendResolvers: Array<() => void> = [];
+  const resumeResolvers: Array<() => void> = [];
+  const race = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.state = 'running';
+      c.suspendImpl = () =>
+        new Promise<void>((res) => {
+          suspendResolvers.push(() => {
+            c.state = 'suspended';
+            res();
+          });
+        });
+      c.resumeImpl = () =>
+        new Promise<void>((res) => {
+          resumeResolvers.push(() => {
+            c.state = 'running';
+            res();
+          });
+        });
+      raceCtx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+  });
+  race.start();
+  race.setHidden(true);
+  race.setHidden(false);
+  race.start();
+  const rc = raceCtx as unknown as FakeCtx | null;
+  ok(rc !== null && rc.resumeCalls === 1 && resumeResolvers.length === 1, 'audio gesture during pending hidden re-suspend forces resume');
+  for (const resolve of suspendResolvers.splice(0)) resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  for (const resolve of resumeResolvers.splice(0)) resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  ok(
+    race.state === 'running' && race.running && rc !== null && rc.state === 'running' && !race.hidden,
+    'audio late hidden suspend resolution cannot silence explicit gesture resume',
+  );
+
+  // Closed context during a pending hidden suspend must stay failed after late resolution.
+  let closedCtx: FakeCtx | null = null;
+  const closedSuspends: Array<() => void> = [];
+  const closed = new AudioLifecycle({
+    create: () => {
+      const c = new FakeCtx();
+      c.state = 'running';
+      c.suspendImpl = () =>
+        new Promise<void>((res) => {
+          closedSuspends.push(() => {
+            c.state = 'suspended';
+            res();
+          });
+        });
+      closedCtx = c;
+      return c;
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    resumeTimeoutMs: 500,
+  });
+  closed.start();
+  closed.setHidden(true);
+  closed.setHidden(false);
+  const clc = closedCtx as unknown as FakeCtx | null;
+  if (clc) clc.state = 'closed';
+  closed.start();
+  for (const resolve of closedSuspends.splice(0)) resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  ok(
+    closed.state === 'failed' && !closed.running && !closed.needsGesture && clc !== null && clc.resumeCalls === 0,
+    'audio closed-context start invalidates late hidden suspend',
+  );
+
   // Interrupted statechange during a pending resume clears pending so next gesture retries.
   let interCtx: FakeCtx | null = null;
   const inter = new AudioLifecycle({
@@ -5072,7 +5153,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   );
   ok(
     duelMainSrc.includes('Hold ◀ / ▶ to steer; drag THROTTLE to set speed.') &&
-      duelMainSrc.includes('Hold ◀ / ▶ to steer; hold BOOST to speed up, BRAKE to slow.') &&
+      duelMainSrc.includes('Hold ◀ / ▶ to steer; hold BOOST / BRAKE on the right.') &&
       duelMainSrc.includes('When a gun panel says FIRE, tap FIRE.') &&
       duelMainSrc.includes('Hold FIRE 0.45s, then release, to fire a double-shot.'),
     'M5 coach has touch copy for standard/casual stages',
@@ -5092,6 +5173,122 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     !duelMainSrc.includes('if (!isRun) hideCoachLine();') &&
       /pauseGame[\s\S]{0,1200}hideCoachLine\(\);/.test(duelMainSrc),
     'M5 pause hides coach line on both duel and run',
+  );
+}
+
+// --- M6 audit hardening, accessibility and copy ---
+{
+  const readText = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+  const duelHtml = readText('duel.html');
+  const runHtml = readText('run.html');
+  const mobileHtml = readText('mobile.html');
+  const indexHtml = readText('index.html');
+  const notFoundHtml = readText('public/404.html');
+  const headers = readText('public/_headers');
+  const css = readText('src/styles.css');
+  const duelMainSrc = readText('src/duelMain.ts');
+  const mobileSrc = readText('src/deviceGate.ts');
+  const readme = readText('README.md');
+  const pkg = JSON.parse(readText('package.json')) as { description?: string };
+  const pages = [
+    ['duel.html', duelHtml],
+    ['run.html', runHtml],
+    ['mobile.html', mobileHtml],
+    ['index.html', indexHtml],
+    ['public/404.html', notFoundHtml],
+  ] as const;
+  for (const [name, html] of pages) {
+    ok(/<link[^>]+rel="icon"/.test(html), `M6 ${name} declares a favicon link`);
+  }
+  ok(headers.includes('X-Frame-Options: DENY'), 'M6 _headers denies framing');
+  ok(
+    !/@import\s+(?:url\()?['"]?https?:/i.test(css) && !/url\(\s*['"]?https?:/i.test(css),
+    'M6 stylesheet has no external @import or remote url()',
+  );
+  const mobileInline = (mobileHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '');
+  ok(mobileInline.length > 100, 'M6 /mobile inline script extracted');
+  ok(
+    !/(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\s*\(|new Function|setTimeout\s*\(\s*['"]|javascript:)/.test(mobileInline),
+    'M6 /mobile inline script avoids DOM/JS sinks and javascript: URLs',
+  );
+  for (const [name, html, mode] of [
+    ['duel.html', duelHtml, 'duel'],
+    ['run.html', runHtml, 'run'],
+  ] as const) {
+    ok(
+      new RegExp(`<canvas[^>]*id="scene"[^>]*role="img"[^>]*aria-label="[^"]+"[^>]*aria-describedby="scene-desc"[^>]*tabindex="-1"`).test(html) ||
+        (/<canvas[^>]*id="scene"/.test(html) &&
+          /role="img"/.test(html) &&
+          /aria-label="[^"]+"/.test(html) &&
+          /aria-describedby="scene-desc"/.test(html) &&
+          /tabindex="-1"/.test(html)),
+      `M6 ${name} canvas exposes role, label, description and programmatic focus`,
+    );
+    ok(
+      html.includes('id="scene-desc"') &&
+        html.includes('class="sr-only"') &&
+        html.includes(mode === 'duel' ? '<h1 class="sr-only">GALETIDE — Broadside Duel</h1>' : '<h1 class="sr-only">GALETIDE — Storm Run</h1>'),
+      `M6 ${name} adds hidden h1 and scene description`,
+    );
+  }
+  ok(
+    duelHtml.includes('THROTTLE</strong> — drag slider (Standard) or hold BOOST / BRAKE on the right (Casual)') &&
+      runHtml.includes('THROTTLE</strong> — drag slider (Standard) or hold BOOST / BRAKE on the right (Casual)'),
+    'M6 touch help places BOOST/BRAKE on the right',
+  );
+  ok(
+    [duelHtml, runHtml].every(
+      (html) =>
+        html.includes('<div class="touch-right">') &&
+        html.indexOf('class="touch-left"') < html.indexOf('class="touch-right"') &&
+        html.indexOf('class="touch-right"') < html.indexOf('id="touch-casual-controls"') &&
+        html.indexOf('id="touch-casual-controls"') < html.indexOf('id="touch-fire"'),
+    ),
+    'M6 duel/run parity keeps casual controls in the right cluster before FIRE',
+  );
+  ok(
+    duelMainSrc.includes('Hold ◀ / ▶ to steer; hold BOOST / BRAKE on the right.'),
+    'M6 casual touch coach places BOOST/BRAKE on the right',
+  );
+  ok(
+    duelHtml.includes('R — instant rematch') && runHtml.includes('R — new run'),
+    'M6 result keyboard line matches duel rematch vs run new run',
+  );
+  ok(
+    duelMainSrc.includes("window.addEventListener('pagehide'") &&
+      duelMainSrc.includes("window.addEventListener('pageshow'") &&
+      duelMainSrc.includes("document.addEventListener('freeze'") &&
+      duelMainSrc.includes("document.addEventListener('resume'") &&
+      /const onAppHidden[\s\S]{0,600}pauseGame\('hidden'\)/.test(duelMainSrc) &&
+      /const onAppVisible[\s\S]{0,120}if \(document\.hidden\) return;/.test(duelMainSrc) &&
+      /const onAppVisible[\s\S]{0,600}resetFrameClock\(\)/.test(duelMainSrc),
+    'M6 hidden/visible lifecycle is shared across visibility, pagehide/pageshow and freeze/resume',
+  );
+  ok(
+    /syncModalState[\s\S]{0,1600}el\('canvas'\)\.focus/.test(duelMainSrc) ||
+      /else \{[\s\S]{0,400}el\('canvas'\)\?\.focus/.test(duelMainSrc) ||
+      /previousFocus = null;[\s\S]{0,500}canvas[\s\S]{0,200}focus/.test(duelMainSrc),
+    'M6 modal close falls back to focusing the scene canvas',
+  );
+  ok(
+    typeof pkg.description === 'string' &&
+      /tall-ship/i.test(pkg.description) &&
+      /Broadside Duel/i.test(pkg.description) &&
+      !/boat racing/i.test(pkg.description),
+    'M6 package description matches tall-ship duel game',
+  );
+  ok(
+    /BOOST \/ BRAKE on the right/i.test(readme) || /on the right near FIRE/i.test(readme),
+    'M6 README places BOOST/BRAKE on the right',
+  );
+  ok(
+    /404\.html/.test(readme),
+    'M6 README dist notes 404.html',
+  );
+  ok(
+    mobileSrc.includes("target.pathname === '/mobile'") &&
+      mobileSrc.includes('target.replace(url)'),
+    'M6 deviceGate redirect guard and replace stay wired',
   );
 }
 
