@@ -3,6 +3,29 @@ import { PLUME_NOISE_SIZE, fillPlumeNoise } from '../sim/volumePlume.ts';
 
 // Procedural canvas textures shared by ships and FX — no external image assets.
 const cache = new Map<string, THREE.Texture>();
+const anisotropic = new Set<THREE.Texture>();
+let anisotropyLevel = 4;
+
+export function getTextureAnisotropy(): number {
+  return anisotropyLevel;
+}
+
+/** Applies the tier cap to every texture that opted into anisotropic filtering. */
+export function setTextureAnisotropy(level: number): void {
+  const safe = Number.isFinite(level) ? Math.max(1, Math.min(4, Math.round(level))) : 1;
+  if (safe === anisotropyLevel) return;
+  anisotropyLevel = safe;
+  for (const tex of anisotropic) {
+    tex.anisotropy = safe;
+    tex.needsUpdate = true;
+  }
+}
+
+export function disposeTextureCache(): void {
+  for (const tex of cache.values()) tex.dispose();
+  cache.clear();
+  anisotropic.clear();
+}
 
 function makeCanvas(w: number, h: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
   const canvas = document.createElement('canvas');
@@ -289,21 +312,22 @@ function plankTexture(key: string, base: string, dark: string, light: string, se
     ctx.fillRect(bx - br, by - br, br * 2, br * 2);
   }
   const tex = finish(canvas, true);
-  tex.anisotropy = 4;
+  tex.anisotropy = anisotropyLevel;
+  anisotropic.add(tex);
   cache.set(key, tex);
   return tex;
 }
 
 export function getHullTexture(albedoHex: string, darkHex: string, lightHex: string, seed: number): THREE.CanvasTexture {
-  return plankTexture(`hull-${albedoHex}-${seed}`, albedoHex, darkHex, lightHex, seed);
+  return plankTexture(`hull-${albedoHex}-${darkHex}-${lightHex}-${seed}`, albedoHex, darkHex, lightHex, seed);
 }
 
 export function getDeckTexture(seed = 7): THREE.CanvasTexture {
-  return plankTexture('deck', '#2a2620', '#15120f', '#3d372c', seed);
+  return plankTexture(`deck-${seed}`, '#2a2620', '#15120f', '#3d372c', seed);
 }
 
 export function getSailTexture(base: string, seam: string, emblem: 'star' | 'chevron', accent: string): THREE.CanvasTexture {
-  const key = `sail-${base}-${emblem}-${accent}`;
+  const key = `sail-${base}-${seam}-${emblem}-${accent}`;
   const hit = cache.get(key);
   if (hit) return hit as THREE.CanvasTexture;
   const { canvas, ctx } = makeCanvas(256, 256);
@@ -370,13 +394,14 @@ export function getSailTexture(base: string, seam: string, emblem: 'star' | 'che
   const tex = finish(canvas, true);
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.anisotropy = 4;
+  tex.anisotropy = anisotropyLevel;
+  anisotropic.add(tex);
   cache.set(key, tex);
   return tex;
 }
 
 export function getFlagTexture(field: string, keyline: string, glyph: string, count: number, kind: 'star' | 'chevron'): THREE.CanvasTexture {
-  const key = `flag-${field}-${count}-${kind}`;
+  const key = `flag-${field}-${keyline}-${glyph}-${count}-${kind}`;
   const hit = cache.get(key);
   if (hit) return hit as THREE.CanvasTexture;
   const { canvas, ctx } = makeCanvas(192, 112);

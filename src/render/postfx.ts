@@ -135,10 +135,19 @@ class SoftScenePass extends Pass {
   }
 
   dispose(): void {
+    this.sceneRT.depthTexture?.dispose();
     this.sceneRT.dispose();
     this.copyMat.dispose();
     this.fsQuad.dispose();
   }
+}
+
+/** HDR composer targets need float or half-float color-buffer support. */
+export function postfxSupported(renderer: THREE.WebGLRenderer): boolean {
+  return (
+    renderer.extensions.has('EXT_color_buffer_float') ||
+    renderer.extensions.has('EXT_color_buffer_half_float')
+  );
 }
 
 export interface SoftInfo {
@@ -163,12 +172,14 @@ export class PostFX {
   private composer: EffectComposer;
   private bloom: UnrealBloomPass;
   private whiteoutPass: ShaderPass;
+  private outputPass: OutputPass;
   private renderPass: RenderPass;
   private softPass: SoftScenePass | null = null;
   private softAvailable = false;
   private fx: FxSystem | null;
   private camera: THREE.PerspectiveCamera;
   private enabled = true;
+  private disposed = false;
   private lastW = -1;
   private lastH = -1;
   private lastDpr = -1;
@@ -199,11 +210,13 @@ export class PostFX {
     this.composer.addPass(this.bloom);
     this.whiteoutPass = new ShaderPass(WhiteoutShader);
     this.composer.addPass(this.whiteoutPass);
-    this.composer.addPass(new OutputPass());
+    this.outputPass = new OutputPass();
+    this.composer.addPass(this.outputPass);
     this.setEnabled(true);
   }
 
   setCues(cues: VfxCues): void {
+    if (this.disposed) return;
     const bloom = Number.isFinite(cues.bloomSpike) ? clamp(cues.bloomSpike, 0, VFX_CUE_CAPS.bloomSpike) : 0;
     const whiteout = Number.isFinite(cues.whiteout) ? clamp(cues.whiteout, 0, VFX_CUE_CAPS.whiteout) : 0;
     this.bloom.strength = baseBloomStrength + bloomSpikeGain * bloom;
@@ -211,19 +224,24 @@ export class PostFX {
   }
 
   setSize(w: number, h: number, dpr: number): void {
-    const sizeChanged = w !== this.lastW || h !== this.lastH;
-    const dprChanged = dpr !== this.lastDpr;
+    if (this.disposed) return;
+    const safeW = Math.max(1, Math.floor(Number.isFinite(w) ? w : 1));
+    const safeH = Math.max(1, Math.floor(Number.isFinite(h) ? h : 1));
+    const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    const sizeChanged = safeW !== this.lastW || safeH !== this.lastH;
+    const dprChanged = safeDpr !== this.lastDpr;
     if (!sizeChanged && !dprChanged) return;
-    this.lastW = w;
-    this.lastH = h;
-    this.lastDpr = dpr;
+    this.lastW = safeW;
+    this.lastH = safeH;
+    this.lastDpr = safeDpr;
     // shortcut: EffectComposer.setPixelRatio resizes too, so both changing at once still resizes twice; no combined API, revisit if resize hitch shows up.
-    if (dprChanged) this.composer.setPixelRatio(dpr);
-    if (sizeChanged) this.composer.setSize(w, h);
+    if (dprChanged) this.composer.setPixelRatio(safeDpr);
+    if (sizeChanged) this.composer.setSize(safeW, safeH);
     this.syncSoft();
   }
 
   setEnabled(on: boolean): void {
+    if (this.disposed) return;
     this.enabled = on;
     if (on && this.fx && this.softAvailable && this.softPass) {
       this.softPass.enabled = true;
@@ -236,7 +254,7 @@ export class PostFX {
   }
 
   private syncSoft(): void {
-    if (!this.fx) return;
+    if (!this.fx || this.disposed) return;
     if (this.enabled && this.softAvailable && this.softPass) {
       this.fx.setSoftDepth(
         true,
@@ -253,16 +271,16 @@ export class PostFX {
 
   getSoftInfo(): SoftInfo {
     return {
-      available: this.softAvailable,
-      enabled: this.softAvailable && this.enabled,
-      width: this.softPass ? this.softPass.width : 0,
-      height: this.softPass ? this.softPass.height : 0,
+      available: !this.disposed && this.softAvailable,
+      enabled: !this.disposed && this.softAvailable && this.enabled,
+      width: !this.disposed && this.softPass ? this.softPass.width : 0,
+      height: !this.disposed && this.softPass ? this.softPass.height : 0,
     };
   }
 
   /** Depth state for manual-clipped FX such as the V7 volume plume; never serialized. */
   getSoftDepth(): SoftDepthState {
-    const on = this.enabled && this.softAvailable && this.softPass !== null;
+    const on = !this.disposed && this.enabled && this.softAvailable && this.softPass !== null;
     return {
       enabled: on,
       depth: on && this.softPass ? this.softPass.depthTexture : null,
@@ -274,14 +292,20 @@ export class PostFX {
   }
 
   render(): void {
-    if (!this.enabled) return;
+    if (this.disposed || !this.enabled) return;
     this.composer.render();
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.enabled = false;
+    this.fx?.setSoftDepth(false, null, 1, 1, this.camera.near, this.camera.far);
     this.composer.dispose();
     this.bloom.dispose();
     this.whiteoutPass.dispose();
+    this.outputPass.dispose();
     this.softPass?.dispose();
+    this.softPass = null;
   }
 }

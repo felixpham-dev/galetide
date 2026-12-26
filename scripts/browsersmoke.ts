@@ -51,7 +51,13 @@ type M1Scenario =
   | 'm3-poster'
   | 'm3-poster-fail'
   | 'm3-challenge'
-  | 'm3-desktop';
+  | 'm3-desktop'
+  | 'm4-mobile-low'
+  | 'm4-mobile-medium'
+  | 'm4-loop'
+  | 'm4-context'
+  | 'm4-memory'
+  | 'm4-desktop';
 
 interface LaneSpec {
   name: string;
@@ -269,6 +275,24 @@ const POSTER_FAIL_SCRIPT = `(() => {
       return;
     }
   };
+})()`;
+
+const LOW_CORES_SCRIPT = `(() => {
+  try { Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', { configurable: true, get: () => 4 }); } catch {}
+})()`;
+const HIGH_CORES_SCRIPT = `(() => {
+  try { Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', { configurable: true, get: () => 8 }); } catch {}
+})()`;
+const NO_HDR_SCRIPT = `(() => {
+  try {
+    const proto = window.WebGL2RenderingContext && WebGL2RenderingContext.prototype;
+    if (!proto || typeof proto.getExtension !== 'function') return;
+    const orig = proto.getExtension;
+    proto.getExtension = function (name) {
+      if (name === 'EXT_color_buffer_float' || name === 'EXT_color_buffer_half_float') return null;
+      return orig.call(this, name);
+    };
+  } catch {}
 })()`;
 
 const LANES: LaneSpec[] = [
@@ -573,6 +597,68 @@ const LANES: LaneSpec[] = [
     screenshot: 'm3-desktop-1280x720.png',
     scenario: 'm3-desktop',
     preScript: AUDIO_STUB_SCRIPT + ';\n' + SHARE_STUB_SCRIPT,
+  },
+  {
+    name: 'm4-mobile-low',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm4-mobile-low-844x390.png',
+    desktopOverride: true,
+    scenario: 'm4-mobile-low',
+    preScript: LOW_CORES_SCRIPT + ';\n' + NO_HDR_SCRIPT,
+  },
+  {
+    name: 'm4-mobile-medium',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm4-mobile-medium-844x390.png',
+    desktopOverride: true,
+    scenario: 'm4-mobile-medium',
+    preScript: HIGH_CORES_SCRIPT + ';\n' + NO_HDR_SCRIPT,
+  },
+  {
+    name: 'm4-loop',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm4-loop-844x390.png',
+    desktopOverride: true,
+    scenario: 'm4-loop',
+    preScript: HIGH_CORES_SCRIPT,
+  },
+  {
+    name: 'm4-context',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm4-context-844x390.png',
+    desktopOverride: true,
+    scenario: 'm4-context',
+    preScript: HIGH_CORES_SCRIPT + ';\n' + AUDIO_STUB_SCRIPT,
+  },
+  {
+    name: 'm4-memory',
+    kind: 'game',
+    profile: 'desktop',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm4-memory-1280x720.png',
+    scenario: 'm4-memory',
+  },
+  {
+    name: 'm4-desktop',
+    kind: 'game',
+    profile: 'desktop',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'm4-desktop-1280x720.png',
+    scenario: 'm4-desktop',
   },
 ];
 
@@ -1704,6 +1790,52 @@ interface FullGameState {
   player: { speed: number; yaw: number; x: number; z: number };
   enemy: { x: number; z: number };
   restartLabel: string | null;
+  quality: {
+    tier: string;
+    pref: string;
+    pending: string | null;
+    changes: number;
+    downgrades: number;
+    upgrades: number;
+    outliers: number;
+    samples: number;
+    slowWindows: number;
+    fastWindows: number;
+    warmup: boolean;
+    fpsCap: number;
+    postfx: boolean;
+    pixelRatio: number;
+    anisotropy: number;
+    contextLost: boolean;
+    renderPath: string;
+    lod: {
+      skyWidthSegments: number;
+      skyHeightSegments: number;
+      skyCloudOctaves: number;
+      skyScudOctaves: number;
+      oceanRings: number;
+      oceanSectors: number;
+      oceanVertices: number;
+      skyVertices: number;
+    };
+  };
+  loop: {
+    running: boolean;
+    rendered: number;
+    gated: number;
+    cap: number;
+    lastDtMs: number;
+    tickMs: number;
+  };
+  context: { lost: boolean };
+  device: {
+    coarsePointer: boolean;
+    lowCores: boolean;
+    highPostfxSupported: boolean;
+    viewport: { width: number; height: number; dpr: number };
+    maxTouchPoints: number;
+    gate: { mobile: boolean; desktopOverride: boolean };
+  };
 }
 
 interface TouchPointInput {
@@ -1742,6 +1874,10 @@ const FULL_STATE_EXPR = `(() => {
     player: { speed: s.player.speed, yaw: s.player.yaw, x: s.player.x, z: s.player.z },
     enemy: { x: s.enemy.x, z: s.enemy.z },
     restartLabel: document.getElementById('touch-restart')?.textContent ?? null,
+    quality: s.quality,
+    loop: s.loop,
+    context: s.context,
+    device: s.device,
   };
 })()`;
 
@@ -1785,7 +1921,7 @@ async function waitForPhase(
   cdp: CdpClient,
   sessionId: string,
   phase: string,
-  timeoutMs = 6000,
+  timeoutMs = 12000,
 ): Promise<FullGameState | null> {
   const deadline = Date.now() + timeoutMs;
   let state: FullGameState | null = null;
@@ -2415,6 +2551,80 @@ async function waitForState(
     await delay(60);
   }
   return state;
+}
+
+interface PerfInfo {
+  calls: number;
+  triangles: number;
+  points: number;
+  textures: number;
+  geometries: number;
+}
+
+interface FxTelemetryInfo {
+  tier: string;
+  low: boolean;
+  particles: { alpha: number; add: number; pending: number };
+  softDepth: { available: boolean; enabled: boolean; width: number; height: number };
+  volumePlume: { available: boolean; failed: boolean; enabled: boolean; active: number; steps: number; pool: number };
+  waterImpact: { segments: number; crownRows: number };
+}
+
+interface ContextUiInfo {
+  hidden: boolean | null;
+  display: string | null;
+  buttonDisabled: boolean | null;
+  buttonText: string;
+  sr: string;
+  active: string;
+  activeInOverlay: boolean;
+}
+
+async function readPerf(cdp: CdpClient, sessionId: string): Promise<PerfInfo | null> {
+  return (
+    (await tryEvaluate<PerfInfo>(
+      cdp,
+      sessionId,
+      `(() => { const d = window.__galetideDebug; return d && typeof d.perf === 'function' ? d.perf() : null; })()`,
+    )) ?? null
+  );
+}
+
+async function readFxTelemetry(cdp: CdpClient, sessionId: string): Promise<FxTelemetryInfo | null> {
+  return (
+    (await tryEvaluate<FxTelemetryInfo>(
+      cdp,
+      sessionId,
+      `(() => { const d = window.__galetideDebug; return d && typeof d.fx === 'function' ? d.fx() : null; })()`,
+    )) ?? null
+  );
+}
+
+async function readContextUi(cdp: CdpClient, sessionId: string): Promise<ContextUiInfo | null> {
+  return (
+    (await tryEvaluate<ContextUiInfo>(
+      cdp,
+      sessionId,
+      `(() => {
+        const overlay = document.getElementById('context-overlay');
+        const btn = document.getElementById('context-resume-btn');
+        const cs = overlay ? getComputedStyle(overlay) : null;
+        return {
+          hidden: overlay ? overlay.hidden : null,
+          display: cs ? cs.display : null,
+          buttonDisabled: btn ? btn.disabled : null,
+          buttonText: btn ? (btn.textContent || '').trim() : '',
+          sr: document.getElementById('sr-status')?.textContent ?? '',
+          active: document.activeElement instanceof HTMLElement ? document.activeElement.id || document.activeElement.tagName : '',
+          activeInOverlay: overlay ? overlay.contains(document.activeElement) : false,
+        };
+      })()`,
+    )) ?? null
+  );
+}
+
+function contextOverlayShown(ui: ContextUiInfo | null): boolean {
+  return !!ui && ui.hidden === false && ui.display !== 'none';
 }
 
 interface AudioStubInfo {
@@ -6597,6 +6807,874 @@ async function runScenario(
         styles: downloadUi?.styles,
         stub: desktopPosterStub,
       }),
+    );
+    return {};
+  }
+
+  if (scenario === 'm4-mobile-low') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('m4-mobile-low: reached racing phase', !!racing);
+    if (!racing) return {};
+    const st = await waitForState(cdp, sessionId, (s) => s.quality.tier === 'low' && s.loop.running && s.quality.renderPath === 'direct', 4000);
+    const lod = st?.quality.lod;
+    check(
+      'm4-mobile-low: coarse low-core device boots Low',
+      !!st &&
+        st.device.lowCores === true &&
+        st.device.coarsePointer === true &&
+        st.device.highPostfxSupported === false &&
+        st.quality.tier === 'low' &&
+        st.quality.pref === 'auto',
+      st ? JSON.stringify({ device: st.device, quality: st.quality }) : 'missing',
+    );
+    check(
+      'm4-mobile-low: Low DPR cap, anisotropy, FPS cap and LOD',
+      !!st &&
+        st.quality.pixelRatio === 0.75 &&
+        st.quality.postfx === false &&
+        st.quality.renderPath === 'direct' &&
+        st.quality.anisotropy === 1 &&
+        st.quality.fpsCap === 30 &&
+        st.loop.cap === 30 &&
+        !!lod &&
+        lod.skyWidthSegments === 24 &&
+        lod.skyHeightSegments === 14 &&
+        lod.skyCloudOctaves === 3 &&
+        lod.skyScudOctaves === 2 &&
+        lod.oceanRings === 80 &&
+        lod.oceanSectors === 64 &&
+        lod.oceanVertices === 81 * 65 &&
+        lod.skyVertices === 25 * 15,
+      st ? JSON.stringify({ quality: st.quality, loop: st.loop }) : 'missing',
+    );
+    const lowWin0 = await evaluate<{ now: number; rendered: number; gated: number; cap: number }>(
+      cdp,
+      sessionId,
+      `(() => { const l = window.__galetideDebug.snapshot().loop; return { now: performance.now(), rendered: l.rendered, gated: l.gated, cap: l.cap }; })()`,
+    );
+    await delay(650);
+    const lowWin1 = await evaluate<{ now: number; rendered: number; gated: number; cap: number }>(
+      cdp,
+      sessionId,
+      `(() => { const l = window.__galetideDebug.snapshot().loop; return { now: performance.now(), rendered: l.rendered, gated: l.gated, cap: l.cap }; })()`,
+    );
+    const lowWinMs = lowWin0 && lowWin1 ? lowWin1.now - lowWin0.now : 0;
+    const lowWinFrames = lowWin0 && lowWin1 ? lowWin1.rendered - lowWin0.rendered : 0;
+    check(
+      'm4-mobile-low: rendered frames in wall window stay under 30fps cap',
+      !!lowWin0 &&
+        !!lowWin1 &&
+        lowWin0.cap === 30 &&
+        lowWinMs > 0 &&
+        lowWinFrames > 0 &&
+        lowWinFrames <= Math.floor((lowWinMs / 1000) * lowWin0.cap) + 2,
+      JSON.stringify({ ms: lowWinMs, frames: lowWinFrames, gated: (lowWin1?.gated ?? 0) - (lowWin0?.gated ?? 0), cap: lowWin0?.cap }),
+    );
+    const fx = await readFxTelemetry(cdp, sessionId);
+    check(
+      'm4-mobile-low: no PostFX, soft depth or plume allocated',
+      !!fx &&
+        fx.tier === 'low' &&
+        fx.low === true &&
+        fx.softDepth.available === false &&
+        fx.softDepth.enabled === false &&
+        fx.volumePlume.available === false &&
+        fx.volumePlume.enabled === false,
+      JSON.stringify(fx),
+    );
+    const highDisabled = await evaluate<boolean>(cdp, sessionId, "document.getElementById('quality-high')?.disabled === true");
+    const clamped = await evaluate<string>(cdp, sessionId, "window.__galetideDebug.setQuality('high')");
+    const afterClamp = await readFullState(cdp, sessionId);
+    check(
+      'm4-mobile-low: explicit High clamps to Medium without HDR',
+      clamped === 'medium' &&
+        !!afterClamp &&
+        afterClamp.quality.tier === 'medium' &&
+        afterClamp.quality.pref === 'medium' &&
+        afterClamp.quality.postfx === false &&
+        highDisabled === true,
+      JSON.stringify({ clamped, highDisabled, quality: afterClamp?.quality }),
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('auto')");
+    const autoCommit = await evaluate<{ tier: string; pending: string | null }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const d = window.__galetideDebug;
+        d.feedQuality(Array(480).fill(10), performance.now() + 11000);
+        return d.commitQuality();
+      })()`,
+    );
+    check(
+      'm4-mobile-low: coarse auto monitor never promotes to High',
+      !!autoCommit && autoCommit.tier === 'medium' && autoCommit.pending === null,
+      JSON.stringify(autoCommit),
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('low')");
+    await waitForState(cdp, sessionId, (s) => s.quality.tier === 'low', 1500);
+    return {};
+  }
+
+  if (scenario === 'm4-mobile-medium') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('m4-mobile-medium: reached racing phase', !!racing);
+    if (!racing) return {};
+    const st = await waitForState(cdp, sessionId, (s) => s.quality.tier === 'medium' && s.loop.running && s.quality.renderPath === 'direct', 4000);
+    const lod = st?.quality.lod;
+    check(
+      'm4-mobile-medium: coarse high-core device boots Medium',
+      !!st &&
+        st.device.lowCores === false &&
+        st.device.coarsePointer === true &&
+        st.device.highPostfxSupported === false &&
+        st.quality.tier === 'medium' &&
+        st.quality.pref === 'auto',
+      st ? JSON.stringify({ device: st.device, quality: st.quality }) : 'missing',
+    );
+    check(
+      'm4-mobile-medium: Medium DPR cap, anisotropy, FPS cap and LOD',
+      !!st &&
+        st.quality.pixelRatio === 1 &&
+        st.quality.postfx === false &&
+        st.quality.renderPath === 'direct' &&
+        st.quality.anisotropy === 2 &&
+        st.quality.fpsCap === 60 &&
+        st.loop.cap === 60 &&
+        !!lod &&
+        lod.skyWidthSegments === 32 &&
+        lod.skyHeightSegments === 20 &&
+        lod.skyCloudOctaves === 4 &&
+        lod.skyScudOctaves === 3 &&
+        lod.oceanRings === 112 &&
+        lod.oceanSectors === 96 &&
+        lod.oceanVertices === 113 * 97 &&
+        lod.skyVertices === 33 * 21,
+      st ? JSON.stringify({ quality: st.quality, loop: st.loop }) : 'missing',
+    );
+    const fx = await readFxTelemetry(cdp, sessionId);
+    check(
+      'm4-mobile-medium: no PostFX, soft depth or plume allocated',
+      !!fx &&
+        fx.tier === 'medium' &&
+        fx.low === false &&
+        fx.softDepth.available === false &&
+        fx.softDepth.enabled === false &&
+        fx.volumePlume.available === false &&
+        fx.volumePlume.enabled === false,
+      JSON.stringify(fx),
+    );
+    const highDisabled = await evaluate<boolean>(cdp, sessionId, "document.getElementById('quality-high')?.disabled === true");
+    const clamped = await evaluate<string>(cdp, sessionId, "window.__galetideDebug.setQuality('high')");
+    check(
+      'm4-mobile-medium: explicit High clamps and disables High button',
+      clamped === 'medium' && highDisabled === true,
+      JSON.stringify({ clamped, highDisabled }),
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('low')");
+    const low = await waitForState(cdp, sessionId, (s) => s.quality.tier === 'low', 1500);
+    const fxLow = await readFxTelemetry(cdp, sessionId);
+    check(
+      'm4-mobile-medium: switching to Low updates DPR/LOD/anisotropy/FPS cap',
+      !!low &&
+        low.quality.pixelRatio === 0.75 &&
+        low.quality.anisotropy === 1 &&
+        low.quality.lod.oceanRings === 80 &&
+        low.quality.lod.skyWidthSegments === 24 &&
+        low.loop.cap === 30 &&
+        fxLow?.tier === 'low' &&
+        fxLow.low === true,
+      low ? JSON.stringify({ quality: low.quality, loop: low.loop, fx: fxLow }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('medium')");
+    const mid = await waitForState(cdp, sessionId, (s) => s.quality.tier === 'medium' && s.quality.renderPath === 'direct', 2500);
+    check(
+      'm4-mobile-medium: switching back to Medium restores DPR/LOD/anisotropy/FPS cap',
+      !!mid &&
+        mid.quality.pixelRatio === 1 &&
+        mid.quality.anisotropy === 2 &&
+        mid.quality.lod.oceanRings === 112 &&
+        mid.quality.lod.oceanSectors === 96 &&
+        mid.loop.cap === 60,
+      mid ? JSON.stringify({ quality: mid.quality, loop: mid.loop }) : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'm4-loop') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('m4-loop: reached racing phase', !!racing);
+    if (!racing) return {};
+    const s0 = await waitForState(cdp, sessionId, (s) => s.loop.running, 1500);
+    await delay(350);
+    const s1 = await readFullState(cdp, sessionId);
+    check(
+      'm4-loop: running loop renders and clamps dt',
+      !!s0 &&
+        !!s1 &&
+        s1.loop.running === true &&
+        s1.loop.rendered > s0.loop.rendered &&
+        s1.loop.lastDtMs > 0 &&
+        s1.loop.lastDtMs <= 50.001,
+      s1 ? JSON.stringify({ before: s0?.loop, after: s1.loop }) : 'missing',
+    );
+    const loopWin0 = await evaluate<{ now: number; rendered: number; gated: number; cap: number }>(
+      cdp,
+      sessionId,
+      `(() => { const l = window.__galetideDebug.snapshot().loop; return { now: performance.now(), rendered: l.rendered, gated: l.gated, cap: l.cap }; })()`,
+    );
+    await delay(650);
+    const loopWin1 = await evaluate<{ now: number; rendered: number; gated: number; cap: number }>(
+      cdp,
+      sessionId,
+      `(() => { const l = window.__galetideDebug.snapshot().loop; return { now: performance.now(), rendered: l.rendered, gated: l.gated, cap: l.cap }; })()`,
+    );
+    const loopWinMs = loopWin0 && loopWin1 ? loopWin1.now - loopWin0.now : 0;
+    const loopWinFrames = loopWin0 && loopWin1 ? loopWin1.rendered - loopWin0.rendered : 0;
+    check(
+      'm4-loop: rendered frames in wall window stay under 60fps cap',
+      !!loopWin0 &&
+        !!loopWin1 &&
+        loopWin0.cap === 60 &&
+        loopWinMs > 0 &&
+        loopWinFrames > 0 &&
+        loopWinFrames <= Math.floor((loopWinMs / 1000) * loopWin0.cap) + 2,
+      JSON.stringify({ ms: loopWinMs, frames: loopWinFrames, cap: loopWin0?.cap }),
+    );
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const p0 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused === true && s.loop.running === false && s.lifecycle.modal === 'duel-pause',
+      2500,
+    );
+    await delay(350);
+    const p1 = await readFullState(cdp, sessionId);
+    check(
+      'm4-loop: pause cancels rAF and freezes sim/render counters',
+      !!p0 &&
+        !!p1 &&
+        p0.paused === true &&
+        p0.loop.running === false &&
+        p1.loop.running === false &&
+        p1.loop.rendered === p0.loop.rendered &&
+        p1.loop.gated === p0.loop.gated &&
+        p1.t === p0.t &&
+        p1.quality.samples === 0 &&
+        p1.quality.slowWindows === 0 &&
+        p1.quality.fastWindows === 0,
+      p1 ? JSON.stringify({ pause: p0?.loop, later: p1.loop, t: [p0?.t, p1.t], quality: p1.quality }) : 'missing',
+    );
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const r0 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused === false && s.loop.running === true && s.lifecycle.modal === null,
+      2500,
+    );
+    await delay(300);
+    const r1 = await readFullState(cdp, sessionId);
+    check(
+      'm4-loop: resume restarts rAF, resets warmup window and keeps dt clamped',
+      !!r0 &&
+        !!r1 &&
+        r1.loop.running === true &&
+        r1.loop.rendered > r0.loop.rendered &&
+        r1.loop.lastDtMs <= 50.001 &&
+        r0.quality.warmup === true &&
+        r0.quality.samples === 0,
+      r1 ? JSON.stringify({ resume: r0?.loop, warmup: r0?.quality.warmup, samples: r0?.quality.samples, later: r1.loop }) : 'missing',
+    );
+    await setSyntheticHidden(cdp, sessionId, true);
+    const h0 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused === true && s.lifecycle.pauseReason === 'hidden' && s.loop.running === false,
+      2500,
+    );
+    await delay(300);
+    const h1 = await readFullState(cdp, sessionId);
+    check(
+      'm4-loop: visibility hidden stops rAF and freezes counters',
+      !!h0 &&
+        !!h1 &&
+        h1.loop.running === false &&
+        h1.loop.rendered === h0.loop.rendered &&
+        h1.loop.gated === h0.loop.gated &&
+        h1.t === h0.t &&
+        h1.quality.samples === 0 &&
+        h1.quality.slowWindows === 0 &&
+        h1.quality.fastWindows === 0,
+      h1 ? JSON.stringify({ hidden: h0?.loop, later: h1.loop, t: [h0?.t, h1.t], quality: h1.quality }) : 'missing',
+    );
+    await setSyntheticHidden(cdp, sessionId, false);
+    await delay(250);
+    const h2 = await readFullState(cdp, sessionId);
+    check(
+      'm4-loop: visibility visible stays paused until deliberate resume',
+      !!h2 && h2.paused === true && h2.loop.running === false && h2.lifecycle.modal === 'duel-pause',
+      h2 ? JSON.stringify({ lifecycle: h2.lifecycle, loop: h2.loop }) : 'missing',
+    );
+    const resumedClick = await clickElement(cdp, sessionId, '#resume-btn');
+    const r2 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.paused === false && s.loop.running === true && s.lifecycle.modal === null,
+      2500,
+    );
+    await delay(300);
+    const r3 = await readFullState(cdp, sessionId);
+    check(
+      'm4-loop: resume button restarts loop after hidden pause',
+      resumedClick === true && !!r2 && !!r3 && !!h1 && r3.loop.running === true && r3.loop.rendered > h1.loop.rendered,
+      r3 ? JSON.stringify({ click: resumedClick, loop: r3.loop }) : 'missing',
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('low')");
+    const cadenceBase = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.quality.tier === 'low' && s.quality.renderPath === 'direct' && s.loop.running,
+      2500,
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('auto')");
+    const cadence = await evaluate<{
+      pending: string | null;
+      fastWindows: number;
+      slowWindows: number;
+      samples: number;
+      tier: string;
+      pref: string;
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const d = window.__galetideDebug;
+        d.feedQuality(Array(480).fill(1000 / 60), performance.now() + 11000);
+        const q = d.snapshot().quality;
+        return { pending: q.pending, fastWindows: q.fastWindows, slowWindows: q.slowWindows, samples: q.samples, tier: q.tier, pref: q.pref };
+      })()`,
+    );
+    check(
+      'm4-loop: capped 60fps cadence at Low stays neutral for monitor',
+      !!cadenceBase &&
+        !!cadence &&
+        cadence.tier === 'low' &&
+        cadence.pref === 'auto' &&
+        cadence.pending === null &&
+        cadence.fastWindows === 0 &&
+        cadence.slowWindows === 0 &&
+        cadence.samples === 0,
+      JSON.stringify({ base: cadenceBase?.quality.tier, cadence }),
+    );
+    return {};
+  }
+
+  if (scenario === 'm4-context') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing');
+    check('m4-context: reached racing phase', !!racing);
+    if (!racing) return {};
+    const initial = await waitForState(cdp, sessionId, (s) => s.loop.running && !s.context.lost, 1500);
+    const ui0 = await readContextUi(cdp, sessionId);
+    check(
+      'm4-context: overlay hidden and context alive before loss',
+      !!initial && !!ui0 && initial.context.lost === false && ui0.hidden === true,
+      JSON.stringify({ context: initial?.context, ui: ui0 }),
+    );
+    const queued = await evaluate<{ tier: string; pending: string | null }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const d = window.__galetideDebug;
+        d.feedQuality(Array(60).fill(40), performance.now() + 11000);
+        const q = d.snapshot().quality;
+        return { tier: q.tier, pending: q.pending };
+      })()`,
+    );
+    check(
+      'm4-context: pending downgrade queued before loss',
+      !!queued && queued.tier === 'medium' && queued.pending === 'low',
+      JSON.stringify(queued),
+    );
+    const lose = await evaluate<boolean>(cdp, sessionId, 'window.__galetideDebug.loseContext()');
+    check('m4-context: loseContext debug helper accepted', lose === true, String(lose));
+    const lost = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.context.lost === true && s.paused === true && s.loop.running === false && s.lifecycle.modal === 'context-overlay',
+      3000,
+    );
+    const uiLost = await readContextUi(cdp, sessionId);
+    check(
+      'm4-context: loss pauses loop, keeps pending quality, shows context overlay',
+      !!lost &&
+        lost.context.lost === true &&
+        lost.quality.contextLost === true &&
+        lost.quality.tier === 'medium' &&
+        lost.quality.pending === 'low' &&
+        lost.paused === true &&
+        lost.loop.running === false &&
+        lost.lifecycle.modal === 'context-overlay' &&
+        contextOverlayShown(uiLost) &&
+        uiLost?.activeInOverlay === true &&
+        uiLost?.buttonDisabled === true &&
+        (uiLost?.buttonText ?? '').includes('RESTORING') &&
+        (uiLost?.sr ?? '').includes('Graphics context lost'),
+      lost ? JSON.stringify({ context: lost.context, quality: lost.quality, loop: lost.loop, ui: uiLost }) : 'missing',
+    );
+    if (!lost) return {};
+    await delay(300);
+    const lostLater = await readFullState(cdp, sessionId);
+    check(
+      'm4-context: loop stays stopped while context is lost',
+      !!lostLater &&
+        lostLater.loop.running === false &&
+        lostLater.loop.rendered === lost.loop.rendered &&
+        lostLater.t === lost.t,
+      lostLater ? JSON.stringify({ loop: lostLater.loop, t: lostLater.t }) : 'missing',
+    );
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    await delay(150);
+    const afterEscape = await readFullState(cdp, sessionId);
+    check(
+      'm4-context: Escape does not dismiss overlay or resume while lost',
+      !!afterEscape &&
+        afterEscape.context.lost === true &&
+        afterEscape.paused === true &&
+        afterEscape.loop.running === false &&
+        afterEscape.lifecycle.modal === 'context-overlay',
+      afterEscape ? JSON.stringify({ context: afterEscape.context, lifecycle: afterEscape.lifecycle }) : 'missing',
+    );
+    const restore = await evaluate<boolean>(cdp, sessionId, 'window.__galetideDebug.restoreContext()');
+    check('m4-context: restoreContext debug helper accepted', restore === true, String(restore));
+    const restored = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.context.lost === false && s.paused === true && s.loop.running === false && s.lifecycle.modal === 'context-overlay',
+      5000,
+    );
+    const uiRestored = await readContextUi(cdp, sessionId);
+    check(
+      'm4-context: restore clears lost flag, applies pending tier, focuses tap-to-resume, keeps loop paused',
+      !!restored &&
+        restored.context.lost === false &&
+        restored.quality.contextLost === false &&
+        restored.quality.tier === 'low' &&
+        restored.quality.pending === null &&
+        restored.paused === true &&
+        restored.loop.running === false &&
+        restored.lifecycle.modal === 'context-overlay' &&
+        contextOverlayShown(uiRestored) &&
+        uiRestored?.buttonDisabled === false &&
+        uiRestored?.activeInOverlay === true &&
+        uiRestored?.active === 'context-resume-btn' &&
+        (uiRestored?.buttonText ?? '').includes('TAP TO RESUME') &&
+        (uiRestored?.sr ?? '').includes('Graphics restored'),
+      restored ? JSON.stringify({ context: restored.context, quality: restored.quality, loop: restored.loop, ui: uiRestored }) : 'missing',
+    );
+    if (!restored) return {};
+    const click = await clickElement(cdp, sessionId, '#context-resume-btn');
+    const resumed = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.context.lost === false &&
+        s.paused === false &&
+        s.loop.running === true &&
+        s.lifecycle.modal === null &&
+        s.loop.rendered > restored.loop.rendered,
+      4000,
+    );
+    await delay(120);
+    const after = (await waitForState(cdp, sessionId, (s) => s.loop.rendered > restored.loop.rendered, 2000)) ?? (await readFullState(cdp, sessionId));
+    const uiAfter = await readContextUi(cdp, sessionId);
+    const perf = await readPerf(cdp, sessionId);
+    check(
+      'm4-context: tap-to-resume restarts loop and renders again',
+      click === true &&
+        !!resumed &&
+        !!after &&
+        after.context.lost === false &&
+        after.paused === false &&
+        after.loop.running === true &&
+        after.loop.rendered > restored.loop.rendered &&
+        after.t > restored.t &&
+        after.lifecycle.modal === null &&
+        uiAfter?.hidden === true &&
+        !!perf &&
+        perf.calls > 0,
+      after ? JSON.stringify({ click, loop: after.loop, ui: uiAfter, perf }) : 'missing',
+    );
+    const beforeRestartStages = after?.stageStarts ?? 0;
+    await evaluate(cdp, sessionId, 'window.__galetideDebug.restart()');
+    const restarted = await waitForPhase(cdp, sessionId, 'racing', 12000);
+    check(
+      'm4-context: restart after restore reaches racing with loop running',
+      !!restarted &&
+        restarted.stageStarts >= beforeRestartStages + 1 &&
+        restarted.loop.running === true &&
+        restarted.context.lost === false,
+      restarted ? JSON.stringify({ stages: [beforeRestartStages, restarted.stageStarts], loop: restarted.loop }) : 'missing',
+    );
+    if (!restarted) return {};
+    await evaluate(cdp, sessionId, 'window.__galetideDebug.loseContext()');
+    const lost2 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.context.lost === true && s.paused === true && s.loop.running === false && s.lifecycle.modal === 'context-overlay',
+      3000,
+    );
+    await evaluate(cdp, sessionId, 'window.__galetideDebug.restoreContext()');
+    const restored2 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.context.lost === false && s.paused === true && s.loop.running === false && s.lifecycle.modal === 'context-overlay',
+      5000,
+    );
+    const click2 = await clickElement(cdp, sessionId, '#context-resume-btn');
+    const resumed2 = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.context.lost === false &&
+        s.paused === false &&
+        s.loop.running === true &&
+        s.lifecycle.modal === null &&
+        s.loop.rendered > restarted.loop.rendered,
+      4000,
+    );
+    check(
+      'm4-context: second loss/restore after restart resumes cleanly',
+      !!lost2 && !!restored2 && click2 === true && !!resumed2 && resumed2.loop.running === true,
+      JSON.stringify({ lost: lost2?.context, restored: restored2?.context, click2, loop: resumed2?.loop }),
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('medium')");
+    await waitForState(cdp, sessionId, (s) => s.quality.tier === 'medium' && s.loop.running, 3000);
+    return {};
+  }
+
+  if (scenario === 'm4-memory') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing', 12000);
+    check('m4-memory: reached racing phase', !!racing);
+    if (!racing) return {};
+    const s0 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.quality.tier === 'high' && s.quality.postfx && s.quality.renderPath === 'postfx' && s.loop.running,
+      5000,
+    );
+    const fx0 = await readFxTelemetry(cdp, sessionId);
+    const perf0 = await readPerf(cdp, sessionId);
+    check(
+      'm4-memory: desktop High starts with PostFX, soft depth, plume and high LOD',
+      !!s0 &&
+        s0.quality.tier === 'high' &&
+        s0.quality.pref === 'auto' &&
+        s0.quality.postfx === true &&
+        s0.quality.anisotropy === 4 &&
+        s0.quality.fpsCap === 60 &&
+        s0.quality.lod.skyWidthSegments === 32 &&
+        s0.quality.lod.skyHeightSegments === 20 &&
+        s0.quality.lod.skyCloudOctaves === 4 &&
+        s0.quality.lod.skyScudOctaves === 3 &&
+        s0.quality.lod.oceanRings === 150 &&
+        s0.quality.lod.oceanSectors === 128 &&
+        s0.quality.lod.oceanVertices === 151 * 129 &&
+        s0.quality.lod.skyVertices === 33 * 21 &&
+        !!fx0 &&
+        fx0.softDepth.available === true &&
+        fx0.softDepth.enabled === true &&
+        fx0.softDepth.width > 0 &&
+        fx0.softDepth.height > 0 &&
+        fx0.volumePlume.available === true,
+      JSON.stringify({ quality: s0?.quality, fx: fx0 }),
+    );
+    check(
+      'm4-memory: initial renderer.info has live calls/geometries/textures',
+      !!perf0 && perf0.calls > 0 && perf0.geometries > 0 && perf0.textures > 0,
+      JSON.stringify(perf0),
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('medium')");
+    const med = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.quality.tier === 'medium' && s.quality.postfx === false && s.quality.renderPath === 'direct',
+      4000,
+    );
+    await delay(120);
+    const fxMed = await readFxTelemetry(cdp, sessionId);
+    const perfMed = await readPerf(cdp, sessionId);
+    check(
+      'm4-memory: High to Medium disposes PostFX/plume and updates LOD/anisotropy',
+      !!med &&
+        !!fxMed &&
+        !!perfMed &&
+        !!perf0 &&
+        med.quality.postfx === false &&
+        med.quality.anisotropy === 2 &&
+        med.quality.lod.oceanRings === 112 &&
+        med.quality.lod.oceanSectors === 96 &&
+        fxMed.softDepth.available === false &&
+        fxMed.volumePlume.available === false &&
+        perfMed.textures < perf0.textures &&
+        perfMed.geometries <= perf0.geometries + 2,
+      JSON.stringify({ quality: med?.quality, fx: fxMed, perf0, perfMed }),
+    );
+    await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('high')");
+    const high1 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.quality.tier === 'high' && s.quality.postfx === true && s.quality.renderPath === 'postfx',
+      5000,
+    );
+    await delay(120);
+    const fxHigh1 = await readFxTelemetry(cdp, sessionId);
+    const perfHigh1 = await readPerf(cdp, sessionId);
+    check(
+      'm4-memory: Medium back to High recreates PostFX/plume without growth',
+      !!high1 &&
+        !!fxHigh1 &&
+        !!perfHigh1 &&
+        !!perf0 &&
+        high1.quality.anisotropy === 4 &&
+        high1.quality.lod.oceanRings === 150 &&
+        fxHigh1.softDepth.available === true &&
+        fxHigh1.softDepth.enabled === true &&
+        fxHigh1.volumePlume.available === true &&
+        perfHigh1.textures <= perf0.textures + 2 &&
+        perfHigh1.geometries <= perf0.geometries + 2,
+      JSON.stringify({ quality: high1?.quality, fx: fxHigh1, perf0, perfHigh1 }),
+    );
+    for (let i = 0; i < 2; i++) {
+      await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('medium')");
+      await waitForState(
+        cdp,
+        sessionId,
+        (s) => s.quality.tier === 'medium' && s.quality.postfx === false && s.quality.renderPath === 'direct',
+        4000,
+      );
+      await evaluate(cdp, sessionId, "window.__galetideDebug.setQuality('high')");
+      await waitForState(
+        cdp,
+        sessionId,
+        (s) => s.quality.tier === 'high' && s.quality.postfx === true && s.quality.renderPath === 'postfx',
+        5000,
+      );
+    }
+    await delay(120);
+    const perfCycle = await readPerf(cdp, sessionId);
+    check(
+      'm4-memory: repeated High/Medium cycles keep renderer.info bounded',
+      !!perfCycle &&
+        !!perf0 &&
+        perfCycle.textures <= perf0.textures + 2 &&
+        perfCycle.geometries <= perf0.geometries + 2 &&
+        perfCycle.calls > 0 &&
+        perfCycle.calls <= perf0.calls + 10,
+      JSON.stringify({ perf0, perfCycle }),
+    );
+    const base = await readFullState(cdp, sessionId);
+    const perfBase = await readPerf(cdp, sessionId);
+    const baseStages = base?.stageStarts ?? 0;
+    let restarted = 0;
+    for (let i = 1; i <= 5; i++) {
+      await evaluate(cdp, sessionId, 'window.__galetideDebug.restart()');
+      const st = await waitForState(
+        cdp,
+        sessionId,
+        (s) =>
+          s.stageStarts >= baseStages + i &&
+          (s.phase === 'countdown' || s.phase === 'racing') &&
+          s.quality.renderPath === 'postfx',
+        5000,
+      );
+      if (st) restarted++;
+      await delay(60);
+    }
+    const afterRestart = await readFullState(cdp, sessionId);
+    const perfRestart = await readPerf(cdp, sessionId);
+    check(
+      'm4-memory: five restarts reuse scene resources without unbounded growth',
+      restarted === 5 &&
+        !!afterRestart &&
+        afterRestart.stageStarts === baseStages + 5 &&
+        afterRestart.loop.running === true &&
+        !!perfBase &&
+        !!perfRestart &&
+        perfRestart.textures <= perfBase.textures + 2 &&
+        perfRestart.geometries <= perfBase.geometries + 2 &&
+        perfRestart.calls > 0 &&
+        perfRestart.calls <= perfBase.calls + 10,
+      JSON.stringify({ restarted, perfBase, perfRestart }),
+    );
+    const beforeResize = await readFullState(cdp, sessionId);
+    const resizeBase = beforeResize?.layout.resizeCount ?? -1;
+    await setViewport(cdp, sessionId, 1024, 768, 1, false);
+    const resizedSmall = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.layout.resizeCount === resizeBase + 1 &&
+        Math.abs(s.layout.width - 1024) <= 1 &&
+        Math.abs(s.layout.height - 768) <= 1 &&
+        s.quality.postfx === true &&
+        s.quality.renderPath === 'postfx',
+      4000,
+    );
+    const fxResized = await readFxTelemetry(cdp, sessionId);
+    check(
+      'm4-memory: High resize debounces once and keeps PostFX intact',
+      !!resizedSmall &&
+        resizedSmall.quality.postfx === true &&
+        !!fxResized &&
+        fxResized.softDepth.available === true &&
+        fxResized.softDepth.enabled === true &&
+        fxResized.softDepth.width > 0 &&
+        fxResized.volumePlume.available === true,
+      JSON.stringify({ resized: resizedSmall?.layout, quality: resizedSmall?.quality, fx: fxResized }),
+    );
+    await setViewport(cdp, sessionId, 1280, 720, 1, false);
+    const resizedBack = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        !!resizedSmall &&
+        s.layout.resizeCount === resizedSmall.layout.resizeCount + 1 &&
+        Math.abs(s.layout.width - 1280) <= 1 &&
+        Math.abs(s.layout.height - 720) <= 1 &&
+        s.quality.postfx === true &&
+        s.quality.renderPath === 'postfx',
+      4000,
+    );
+    await delay(100);
+    const perfAfterResize = await readPerf(cdp, sessionId);
+    check(
+      'm4-memory: desktop 1280x720 High PostFX restored after resize with bounded draw calls',
+      !!resizedBack &&
+        !!perf0 &&
+        !!perfAfterResize &&
+        resizedBack.quality.tier === 'high' &&
+        resizedBack.quality.anisotropy === 4 &&
+        resizedBack.loop.running === true &&
+        perfAfterResize.calls > 0 &&
+        perfAfterResize.calls <= perf0.calls + 10 &&
+        perfAfterResize.textures <= perf0.textures + 2,
+      resizedBack
+        ? JSON.stringify({ layout: resizedBack.layout, quality: resizedBack.quality, perf0, perfAfterResize })
+        : 'missing',
+    );
+    return {};
+  }
+
+  if (scenario === 'm4-desktop') {
+    const racing = await waitForPhase(cdp, sessionId, 'racing', 12000);
+    check('m4-desktop: reached racing phase', !!racing);
+    if (!racing) return {};
+    const s0 = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.quality.tier === 'high' && s.quality.postfx && s.quality.renderPath === 'postfx' && s.loop.running,
+      5000,
+    );
+    const fx0 = await readFxTelemetry(cdp, sessionId);
+    const perf0 = await readPerf(cdp, sessionId);
+    check(
+      'm4-desktop: High desktop keeps postfx, soft depth, plume, LOD and anisotropy',
+      !!s0 &&
+        s0.device.coarsePointer === false &&
+        s0.device.highPostfxSupported === true &&
+        s0.quality.tier === 'high' &&
+        s0.quality.pref === 'auto' &&
+        s0.quality.pixelRatio === 1 &&
+        s0.quality.postfx === true &&
+        s0.quality.renderPath === 'postfx' &&
+        s0.quality.anisotropy === 4 &&
+        s0.quality.fpsCap === 60 &&
+        s0.loop.cap === 60 &&
+        s0.quality.lod.skyWidthSegments === 32 &&
+        s0.quality.lod.skyHeightSegments === 20 &&
+        s0.quality.lod.skyCloudOctaves === 4 &&
+        s0.quality.lod.skyScudOctaves === 3 &&
+        s0.quality.lod.oceanRings === 150 &&
+        s0.quality.lod.oceanSectors === 128 &&
+        s0.quality.lod.oceanVertices === 151 * 129 &&
+        s0.quality.lod.skyVertices === 33 * 21 &&
+        !!fx0 &&
+        fx0.softDepth.available === true &&
+        fx0.softDepth.enabled === true &&
+        fx0.volumePlume.available === true &&
+        !!perf0 &&
+        perf0.calls > 0,
+      JSON.stringify({ quality: s0?.quality, fx: fx0, perf: perf0 }),
+    );
+    const lose = await evaluate<boolean>(cdp, sessionId, 'window.__galetideDebug.loseContext()');
+    const lost = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.context.lost === true && s.paused === true && s.loop.running === false && s.lifecycle.modal === 'context-overlay',
+      3000,
+    );
+    const restore = await evaluate<boolean>(cdp, sessionId, 'window.__galetideDebug.restoreContext()');
+    const restored = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.context.lost === false && s.paused === true && s.loop.running === false && s.lifecycle.modal === 'context-overlay',
+      5000,
+    );
+    const uiRestored = await readContextUi(cdp, sessionId);
+    check(
+      'm4-desktop: High PostFX context loss/restore arms tap-to-resume',
+      lose === true &&
+        !!lost &&
+        restore === true &&
+        !!restored &&
+        restored.quality.postfx === true &&
+        contextOverlayShown(uiRestored) &&
+        uiRestored?.buttonDisabled === false &&
+        uiRestored?.activeInOverlay === true &&
+        uiRestored?.active === 'context-resume-btn' &&
+        (uiRestored?.buttonText ?? '').includes('TAP TO RESUME'),
+      JSON.stringify({ lose, lost: lost?.context, restore, restored: restored?.context, ui: uiRestored }),
+    );
+    if (!restored) return {};
+    await keyboardDownUp(cdp, sessionId, 'Escape', 'Escape', 27);
+    const resumed = await waitForState(
+      cdp,
+      sessionId,
+      (s) =>
+        s.context.lost === false &&
+        s.paused === false &&
+        s.loop.running === true &&
+        s.lifecycle.modal === null &&
+        s.loop.rendered > restored!.loop.rendered &&
+        s.quality.renderPath === 'postfx',
+      5000,
+    );
+    await delay(120);
+    const after = await waitForState(
+      cdp,
+      sessionId,
+      (s) => s.loop.rendered > restored!.loop.rendered && s.quality.renderPath === 'postfx',
+      3000,
+    );
+    const fxAfter = await readFxTelemetry(cdp, sessionId);
+    const perfAfter = await readPerf(cdp, sessionId);
+    check(
+      'm4-desktop: Escape resumes and High PostFX/soft depth/plume render again after restore',
+      !!resumed &&
+        !!after &&
+        after.quality.tier === 'high' &&
+        after.quality.postfx === true &&
+        after.quality.renderPath === 'postfx' &&
+        after.quality.anisotropy === 4 &&
+        after.quality.lod.oceanRings === 150 &&
+        after.loop.running === true &&
+        after.loop.rendered > restored!.loop.rendered &&
+        !!fxAfter &&
+        fxAfter.softDepth.available === true &&
+        fxAfter.softDepth.enabled === true &&
+        fxAfter.volumePlume.available === true &&
+        !!perfAfter &&
+        perfAfter.calls > 0,
+      JSON.stringify({ quality: after?.quality, loop: after?.loop, fx: fxAfter, perf: perfAfter }),
     );
     return {};
   }

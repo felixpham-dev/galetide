@@ -72,6 +72,8 @@ import {
   DUEL_MUTE_KEY,
   DUEL_ONBOARDED_KEY,
   bootQuality,
+  clampFrameDt,
+  clampQualityPref,
   commitPendingQuality,
   effectiveReduceMotion,
   encodeCasualMode,
@@ -89,7 +91,10 @@ import {
   parseShakePref,
   parseSoundVolume,
   parseMuted,
+  fpsFrameDue,
+  qualityFpsCap,
   qualityPostfx,
+  resetQualityWindow,
   setQualityPreference,
   shakeScale,
   type DuelMotionPref,
@@ -195,6 +200,8 @@ const ids = {
   srStatus: 'sr-status',
   rotateOverlay: 'rotate-overlay',
   rotatePauseBtn: 'rotate-pause-btn',
+  contextOverlay: 'context-overlay',
+  contextResumeBtn: 'context-resume-btn',
 } as const;
 function el(id: keyof typeof ids): HTMLElement {
   const found = document.getElementById(ids[id]);
@@ -231,13 +238,8 @@ const bundleSrc = (() => {
 const lowCores =
   ((navigator as Navigator & { hardwareConcurrency?: number }).hardwareConcurrency ?? 8) <= 4;
 let qualityPref: DuelQualityPref = parseQualityPref(readStoredRaw(DUEL_QUALITY_KEY));
-if (lowOverride) qualityPref = 'low';
-let currentQualityTier: DuelQualityTier = bootQuality(qualityPref, {
-  lowOverride,
-  coarse: coarsePointer,
-  lowCores,
-});
-const qualityMonitor = makeQualityMonitor(qualityPref, currentQualityTier);
+let currentQualityTier: DuelQualityTier = 'high';
+let qualityMonitor = makeQualityMonitor('auto', 'high');
 let motionPref: DuelMotionPref = parseMotionPref(readStoredRaw(DUEL_MOTION_KEY));
 let shakePref: DuelShakePref = parseShakePref(readStoredRaw(DUEL_SHAKE_KEY));
 let soundVolume = parseSoundVolume(readStoredRaw(DUEL_SOUND_KEY));
@@ -256,8 +258,24 @@ let attemptCasual = !isRun && casualMode;
 
 const waves = makeDuelWaveSet(seed);
 const view = new GameView(el('canvas') as unknown as HTMLCanvasElement, waves, seed);
+const highPostfxSupported = view.supportsHighPostfx();
+if (lowOverride) qualityPref = 'low';
+else qualityPref = clampQualityPref(qualityPref, { coarse: coarsePointer, canHigh: highPostfxSupported });
+currentQualityTier = bootQuality(qualityPref, {
+  lowOverride,
+  coarse: coarsePointer,
+  lowCores,
+  canHigh: highPostfxSupported,
+});
+qualityMonitor = makeQualityMonitor(qualityPref, currentQualityTier, {
+  coarse: coarsePointer,
+  canHigh: highPostfxSupported,
+});
 view.enableDuel({ low: currentQualityTier === 'low', postfx: qualityPostfx(currentQualityTier) });
-view.setDuelQuality(currentQualityTier);
+const loseContextExt = view.renderer.getContext().getExtension('WEBGL_lose_context') as {
+  loseContext(): void;
+  restoreContext(): void;
+} | null;
 const audio = new GameAudio();
 
 const STORM = 0.85;
@@ -300,6 +318,18 @@ let countdown = 1.5;
 let countdownTotal = 1.5;
 let paused = false;
 let pauseReason: AutoPauseReason | null = null;
+let contextLost = false;
+let contextOverlayOpen = false;
+let loopRunning = false;
+let rafId = 0;
+let framesRendered = 0;
+let framesGated = 0;
+let lastRender = 0;
+let lastDtMs = 0;
+let lastFrameAt = performance.now();
+let lastRafAt = 0;
+let rafTickMs = 0;
+let frameHandler: ((now: number) => void) | null = null;
 let skipAudioAfterPause = false;
 let lastAutoPauseReason: AutoPauseReason | null = null;
 let throttleTarget = 0.5;
@@ -432,10 +462,13 @@ function finishPractice(): void {
 }
 
 function flushPendingQuality(): void {
-  const next = commitPendingQuality(qualityMonitor, performance.now());
+  const when = performance.now();
+  const next = commitPendingQuality(qualityMonitor, when);
   if (!next) return;
   currentQualityTier = next;
   view.setDuelQuality(next);
+  resetFrameClock();
+  qualityWarmupUntil = when + 500;
   if (phase === 'over' || phase === 'racing') showToast(`QUALITY: ${next.toUpperCase()}`);
   updatePauseUI();
 }
@@ -1077,10 +1110,11 @@ function updatePauseUI(): void {
     ['qualityMedium', 'medium'],
     ['qualityLow', 'low'],
   ];
+  const highAllowed = view.supportsHighPostfx();
   for (const [key, pref] of qualityButtons) {
     const btn = el(key) as HTMLButtonElement;
     setPressed(btn, qPref === pref);
-    btn.disabled = lowOverride;
+    btn.disabled = lowOverride || (pref === 'high' && !highAllowed);
   }
   const motionButtons: [keyof typeof ids, DuelMotionPref][] = [
     ['motionAuto', 'auto'],
@@ -1104,12 +1138,16 @@ function updatePauseUI(): void {
 
 function chooseQuality(pref: DuelQualityPref): void {
   if (lowOverride) return;
-  qualityPref = pref;
-  writeStoredRaw(DUEL_QUALITY_KEY, encodeQualityPref(pref));
-  const tier = setQualityPreference(qualityMonitor, pref, performance.now());
+  const safePref = clampQualityPref(pref, { coarse: coarsePointer, canHigh: view.supportsHighPostfx() });
+  qualityPref = safePref;
+  writeStoredRaw(DUEL_QUALITY_KEY, encodeQualityPref(safePref));
+  const when = performance.now();
+  const tier = setQualityPreference(qualityMonitor, safePref, when);
   if (tier) {
     currentQualityTier = tier;
     view.setDuelQuality(tier);
+    resetFrameClock();
+    qualityWarmupUntil = when + 500;
   }
   updatePauseUI();
 }
@@ -1349,24 +1387,50 @@ function syncOverlayVisibility(): void {
   const size = readViewportSize();
   const rotate = el('rotateOverlay');
   const pause = el('pause');
+  const context = el('contextOverlay');
   const rotateWasVisible = !rotate.hidden;
   const pauseWasVisible = !pause.hidden;
-  const rotateVisible = shouldShowRotateOverlay(
-    touchCapable,
-    size.width,
-    size.height,
-    phase,
-    paused,
-    pauseReason,
-  );
+  const contextVisible = contextLost || contextOverlayOpen;
+  const rotateVisible =
+    !contextVisible &&
+    shouldShowRotateOverlay(
+      touchCapable,
+      size.width,
+      size.height,
+      phase,
+      paused,
+      pauseReason,
+    );
   rotate.hidden = !rotateVisible;
-  const pauseVisible = paused && !rotateVisible;
+  const pauseVisible = paused && !rotateVisible && !contextVisible;
   pause.hidden = !pauseVisible;
+  context.hidden = !contextVisible;
   if (rotateVisible && !rotateWasVisible) {
     srAnnounce('Rotate device to landscape to play. Game paused.');
   } else if (pauseVisible && !pauseWasVisible) {
     srAnnounce('Game paused. Tap Resume to continue.');
   }
+}
+
+function syncContextUi(): void {
+  const btn = el('contextResumeBtn') as HTMLButtonElement;
+  btn.disabled = contextLost;
+  btn.textContent = contextLost ? 'RESTORING GRAPHICS…' : 'TAP TO RESUME';
+}
+
+function resumeFromContext(): void {
+  if (contextLost) return;
+  contextOverlayOpen = false;
+  if (paused) {
+    if (pauseReason === 'user') {
+      syncOverlayVisibility();
+      return;
+    }
+    if (!resumeGame()) syncOverlayVisibility();
+    return;
+  }
+  syncOverlayVisibility();
+  if (frameHandler && !document.hidden) startLoop();
 }
 
 function cancelHold(): void {
@@ -1399,6 +1463,7 @@ function finishSink(): void {
 }
 
 function startStage(initial = false): void {
+  if (!contextLost) contextOverlayOpen = false;
   flushPendingQuality();
   stageStarts++;
   attemptCasual = practiceMode ? true : useCasualForAttempt();
@@ -1509,6 +1574,7 @@ function startStage(initial = false): void {
   updateHud();
   syncOrientationState();
   (document.activeElement as HTMLElement | null)?.blur?.();
+  if (frameHandler && !paused && !contextLost && !contextOverlayOpen && !document.hidden) startLoop();
 }
 
 function restart(initial = false): void {
@@ -2104,7 +2170,8 @@ function pauseGame(reason: AutoPauseReason): boolean {
   pauseReason = reason;
   skipAudioAfterPause = true;
   if (reason !== 'user') lastAutoPauseReason = reason;
-  flushPendingQuality();
+  // Pending quality is applied after context restore instead (GL is unusable while lost).
+  if (!contextLost) flushPendingQuality();
   keys.clear();
   cancelHold();
   cancelTouchInput('pause');
@@ -2112,13 +2179,14 @@ function pauseGame(reason: AutoPauseReason): boolean {
   fireQueuedDouble = false;
   if (!isRun) hideCoachLine();
   audio.suspend();
+  stopLoop();
   updatePauseUI();
   syncOverlayVisibility();
   return true;
 }
 
 function resumeGame(): boolean {
-  if (!paused) return false;
+  if (!paused || contextLost || contextOverlayOpen) return false;
   const size = readViewportSize();
   if (!canResume(touchCapable, size.width, size.height, phase)) {
     if (pauseReason === 'user') pauseReason = 'rotate';
@@ -2132,11 +2200,13 @@ function resumeGame(): boolean {
   qualityWarmupUntil = performance.now() + 500;
   const current = document.activeElement;
   if (current instanceof HTMLElement) current.blur();
+  if (!document.hidden) startLoop();
   srAnnounce('Resumed.');
   return true;
 }
 
 function syncOrientationState(): void {
+  if (contextLost || contextOverlayOpen) return;
   const size = readViewportSize();
   if (
     touchCapable &&
@@ -2151,6 +2221,7 @@ function syncOrientationState(): void {
 }
 
 function togglePause(): void {
+  if (contextLost || contextOverlayOpen) return;
   if (paused) {
     resumeGame();
     return;
@@ -2253,6 +2324,16 @@ function bindInput(): void {
     const isTextInput = !!(target?.closest?.(
       'input, select, textarea, [contenteditable="true"]',
     ));
+    if (contextLost || contextOverlayOpen) {
+      if (contextOverlayOpen && !contextLost && e.code === 'Escape') {
+        e.preventDefault();
+        audio.start();
+        resumeFromContext();
+        return;
+      }
+      if (!interactive) e.preventDefault();
+      return;
+    }
     if (isControl(e.code) && !interactive) e.preventDefault();
     audio.start();
     if (!interactive) keys.add(e.code);
@@ -2388,6 +2469,10 @@ function bindInput(): void {
     audio.start();
     togglePause();
   });
+  el('contextResumeBtn').addEventListener('click', () => {
+    audio.start();
+    resumeFromContext();
+  });
   el('rotatePauseBtn').addEventListener('click', () => {
     audio.start();
     if (!paused || el('rotateOverlay').hidden) return;
@@ -2515,7 +2600,7 @@ function updateTouchThrottleFromX(clientX: number): void {
 }
 
 function handleTouchRestart(): void {
-  if (paused || phase === 'refit' || !el('rotateOverlay').hidden) return;
+  if (contextLost || contextOverlayOpen || paused || phase === 'refit' || !el('rotateOverlay').hidden) return;
   if (!touchControls.requestRestart(performance.now())) {
     syncTouchUi();
     clearTouchRestartTimer();
@@ -2674,6 +2759,30 @@ function bindTouchControls(): void {
   root.addEventListener('lostpointercapture', cancelPointer, true);
 }
 
+function resetFrameClock(): void {
+  lastFrameAt = performance.now();
+  lastRender = 0;
+  lastDtMs = 0;
+  lastRafAt = 0;
+  rafTickMs = 0;
+}
+
+function startLoop(): void {
+  if (loopRunning || !frameHandler || paused || contextLost || contextOverlayOpen || document.hidden) return;
+  loopRunning = true;
+  resetFrameClock();
+  rafId = requestAnimationFrame(frameHandler);
+}
+
+function stopLoop(): void {
+  loopRunning = false;
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+  resetQualityWindow(qualityMonitor);
+}
+
 async function init(): Promise<void> {
   await loadIncomingChallenge();
   applyComfort();
@@ -2688,6 +2797,31 @@ async function init(): Promise<void> {
     }
   });
   modalObserver.observe(document.body, { attributes: true, attributeFilter: ['hidden'], subtree: true });
+  view.onContextLost = () => {
+    if (contextLost) return;
+    contextLost = true;
+    contextOverlayOpen = true;
+    syncContextUi();
+    stopLoop();
+    if (!paused) pauseGame('blur');
+    syncOverlayVisibility();
+    srAnnounce('Graphics context lost. Game paused.');
+  };
+  view.onContextRestored = () => {
+    if (!contextLost) return;
+    contextLost = false;
+    flushPendingQuality();
+    qualityWarmupUntil = performance.now() + 500;
+    syncContextUi();
+    syncOverlayVisibility();
+    srAnnounce('Graphics restored. Tap to resume.');
+    if (activeModal?.id === ids.contextOverlay) {
+      (el('contextResumeBtn') as HTMLButtonElement).focus({ preventScroll: true });
+    }
+  };
+  // Reconcile a context lost between GameView construction and callback wiring.
+  if (view.getDuelQuality().contextLost) view.onContextLost?.();
+  syncContextUi();
   syncModalState();
   bindInput();
   bindTouchControls();
@@ -2718,7 +2852,24 @@ async function init(): Promise<void> {
           pref: qualityPref,
           pending: qualityMonitor.pending,
           changes: qualityMonitor.changes,
+          downgrades: qualityMonitor.downgrades,
+          upgrades: qualityMonitor.upgrades,
+          outliers: qualityMonitor.outliers,
+          samples: qualityMonitor.samples.length,
+          slowWindows: qualityMonitor.slowWindows,
+          fastWindows: qualityMonitor.fastWindows,
+          warmup: performance.now() < qualityWarmupUntil,
+          fpsCap: qualityFpsCap(currentQualityTier),
         },
+        loop: {
+          running: loopRunning,
+          rendered: framesRendered,
+          gated: framesGated,
+          cap: qualityFpsCap(currentQualityTier),
+          lastDtMs,
+          tickMs: rafTickMs,
+        },
+        context: { lost: contextLost },
         comfort: {
           motionPref,
           reduceMotion: reducedMotionActive,
@@ -2805,6 +2956,7 @@ async function init(): Promise<void> {
           maxTouchPoints: navigator.maxTouchPoints ?? 0,
           coarsePointer,
           lowCores,
+          highPostfxSupported: view.supportsHighPostfx(),
           gate: { mobile: isMobileGate(gateProbe), desktopOverride: gateProbe.desktopParam === '1' },
           bundle: { src: bundleSrc },
         },
@@ -2908,6 +3060,31 @@ async function init(): Promise<void> {
         chooseQuality(pref);
         return currentQualityTier;
       },
+      commitQuality: () => {
+        flushPendingQuality();
+        return {
+          tier: currentQualityTier,
+          pending: qualityMonitor.pending,
+          changes: qualityMonitor.changes,
+          upgrades: qualityMonitor.upgrades,
+          downgrades: qualityMonitor.downgrades,
+        };
+      },
+      restart: () => {
+        if (contextLost || contextOverlayOpen) return false;
+        restart();
+        return true;
+      },
+      loseContext: () => {
+        if (!loseContextExt) return false;
+        loseContextExt.loseContext();
+        return true;
+      },
+      restoreContext: () => {
+        if (!loseContextExt) return false;
+        loseContextExt.restoreContext();
+        return true;
+      },
       setCasual: (on: boolean) => {
         if (isRun || linkCasualLock !== null || practiceMode) return false;
         casualMode = on;
@@ -2946,13 +3123,14 @@ async function init(): Promise<void> {
     };
   }
 
-  let last = performance.now();
   window.addEventListener('pagehide', () => {
     audio.setHidden(true);
     closePosterModal();
+    stopLoop();
   });
   window.addEventListener('pageshow', () => {
     audio.setHidden(false);
+    if (!paused && !contextLost && !contextOverlayOpen && !document.hidden) startLoop();
   });
   window.addEventListener('hashchange', () => {
     if (isRun) return;
@@ -2968,11 +3146,13 @@ async function init(): Promise<void> {
       fireQueuedDouble = false;
       hideCoachLine();
       pauseGame('hidden');
+      stopLoop();
     } else {
       audio.setHidden(false);
-      last = performance.now();
-      qualityWarmupUntil = last + 800;
+      qualityWarmupUntil = performance.now() + 800;
+      resetFrameClock();
       syncOrientationState();
+      if (!paused && !contextLost && !contextOverlayOpen && !document.hidden) startLoop();
     }
   });
   osMotionQuery.addEventListener('change', () => {
@@ -2982,9 +3162,23 @@ async function init(): Promise<void> {
     }
   });
   const frame = (now: number): void => {
-    const rawMs = Math.max(0, now - last);
-    const dt = Math.min(0.1, rawMs / 1000);
-    last = now;
+    if (!loopRunning) return;
+    if (lastRafAt > 0) {
+      const tick = now - lastRafAt;
+      if (tick > 0 && tick < 100) rafTickMs = rafTickMs > 0 ? rafTickMs * 0.8 + tick * 0.2 : tick;
+    }
+    lastRafAt = now;
+    if (!fpsFrameDue(lastRender, now, qualityFpsCap(currentQualityTier))) {
+      framesGated++;
+      rafId = requestAnimationFrame(frame);
+      return;
+    }
+    lastRender = now;
+    framesRendered++;
+    const rawMs = Math.max(0, now - lastFrameAt);
+    const dt = clampFrameDt(rawMs);
+    lastFrameAt = now;
+    lastDtMs = dt * 1000;
     sessionTime += dt;
     observeQualityFrame(
       qualityMonitor,
@@ -2992,8 +3186,10 @@ async function init(): Promise<void> {
       now,
       phase === 'racing' &&
         !paused &&
+        !contextLost &&
         document.visibilityState === 'visible' &&
         now >= qualityWarmupUntil,
+      rafTickMs > 0 ? rafTickMs : undefined,
     );
 
     let hitStopping = false;
@@ -3156,9 +3352,10 @@ async function init(): Promise<void> {
       audio.update(stormCur, duel.player.speed, false, false, false, adt, false);
       if (phase === 'racing' || phase === 'sinking') audio.hullStress(duel.player.hull, adt);
     }
-    requestAnimationFrame(frame);
+    if (loopRunning) rafId = requestAnimationFrame(frame);
   };
-  requestAnimationFrame(frame);
+  frameHandler = frame;
+  startLoop();
 }
 
 void init();

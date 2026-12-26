@@ -230,13 +230,21 @@ import {
   parseOnboarded,
   effectiveReduceMotion,
   bootQuality,
+  clampQualityPref,
   qualityDpr,
   qualityPostfx,
   qualityFxScale,
+  qualityFpsCap,
+  fpsFrameDue,
+  clampFrameDt,
+  MAX_FRAME_DT_SECONDS,
+  qualityAnisotropy,
+  qualityLod,
   makeQualityMonitor,
   observeQualityFrame,
   commitPendingQuality,
   setQualityPreference,
+  resetQualityWindow,
   type QualityMonitor,
 } from '../src/sim/duelSettings.ts';
 
@@ -3716,9 +3724,23 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(
     bootQuality('auto', { coarse: true }) === 'medium' &&
       bootQuality('auto', { lowCores: true }) === 'medium' &&
-      bootQuality('auto', { coarse: true, lowCores: true }) === 'medium' &&
+      bootQuality('auto', { coarse: true, lowCores: false }) === 'medium' &&
+      bootQuality('auto', { coarse: true, lowCores: true }) === 'low' &&
       bootQuality('auto', {}) === 'high',
     'boot quality auto heuristics',
+  );
+  ok(
+    clampQualityPref('high', { coarse: true, canHigh: false }) === 'medium' &&
+      clampQualityPref('high', { coarse: true, canHigh: true }) === 'high' &&
+      clampQualityPref('high', { coarse: false, canHigh: false }) === 'medium' &&
+      clampQualityPref('medium', { coarse: true, canHigh: false }) === 'medium' &&
+      bootQuality('high', { coarse: true, canHigh: false }) === 'medium' &&
+      bootQuality('high', { coarse: false, canHigh: false }) === 'medium' &&
+      bootQuality('high', { coarse: true, canHigh: true }) === 'high' &&
+      bootQuality('auto', { coarse: true, lowCores: true, canHigh: false }) === 'low' &&
+      bootQuality('auto', { canHigh: false }) === 'medium' &&
+      bootQuality('auto', { canHigh: true }) === 'high',
+    'boot quality High requires HDR capability guard',
   );
 
   ok(
@@ -3752,8 +3774,8 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   const median = makeQualityMonitor('auto', 'high');
   for (const bad of [NaN, 0, -1, 251, Infinity]) observeQualityFrame(median, bad, 0, true);
   ok(
-    median.samples.length === 0 && median.slowWindows === 0 && median.fastWindows === 0,
-    'quality monitor ignores invalid frame times',
+    median.samples.length === 0 && median.slowWindows === 0 && median.fastWindows === 0 && median.outliers === 1,
+    'quality monitor ignores invalid frame times and records outliers',
   );
 
   feed(median, 30, 30);
@@ -3850,9 +3872,21 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(auto.pending === null && auto.tier === 'medium', 'cooldown blocks auto downgrade before expiry');
   feed(auto, 40, 60, 11000);
   ok(auto.pending === 'low', 'auto downgrade allowed at cooldown boundary');
-  ok(commitPendingQuality(auto, 11000) === 'low' && auto.changes === 2, 'second auto change applies and fills budget');
+  ok(
+    commitPendingQuality(auto, 11000) === 'low' &&
+      auto.changes === 2 &&
+      auto.downgrades === 2 &&
+      auto.upgrades === 0,
+    'second auto downgrade applies and records direction counters',
+  );
   feed(auto, 10, 60 * 8, 50000);
-  ok(auto.pending === null && auto.tier === 'low', 'auto upgrade blocked after two changes');
+  ok(auto.pending === 'medium', 'auto recovery is not hard-locked after two changes');
+  ok(commitPendingQuality(auto, 50000) === 'medium' && auto.upgrades === 1, 'recovery upgrade applies after cooldown');
+  feed(auto, 10, 60 * 8, 60000);
+  ok(auto.pending === 'high', 'second cautious upgrade queues at medium');
+  ok(commitPendingQuality(auto, 60000) === 'high' && auto.upgrades === 2, 'second upgrade applies');
+  feed(auto, 10, 60 * 8, 70000);
+  ok(auto.pending === null && auto.tier === 'high', 'third auto upgrade is blocked by cautious cap');
 
   const idle = makeQualityMonitor('auto', 'high');
   feed(idle, 40, 60, 0);
@@ -3897,6 +3931,208 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(
     setQualityPreference(pref, 'auto', 20000) === null && pref.tier === 'medium' && pref.cooldownUntil === 20000,
     'switching back to auto keeps current tier',
+  );
+}
+
+// --- M4 performance policy, FPS gate, LOD and monitor hardening ---
+{
+  const feedM4 = (m: QualityMonitor, frameMs: number, frames: number, nowMs = 0, active = true): void => {
+    for (let i = 0; i < frames; i++) observeQualityFrame(m, frameMs, nowMs, active);
+  };
+
+  ok(
+    qualityFpsCap('low') === 30 &&
+      qualityFpsCap('medium') === 60 &&
+      qualityFpsCap('high') === 60,
+    'M4 FPS caps: low 30, medium/high 60',
+  );
+
+  ok(MAX_FRAME_DT_SECONDS === 0.05, 'M4 max frame dt constant is 50ms');
+  ok(
+    clampFrameDt(1000) === 0.05 &&
+      clampFrameDt(50) === 0.05 &&
+      clampFrameDt(49.9) === 0.0499 &&
+      clampFrameDt(16.6667) === 0.0166667 &&
+      clampFrameDt(0) === 0 &&
+      clampFrameDt(-5) === 0 &&
+      clampFrameDt(Number.NaN) === 0 &&
+      clampFrameDt(Number.POSITIVE_INFINITY) === 0,
+    'M4 clampFrameDt caps at 50ms and sanitizes invalid values',
+  );
+
+  const runGate = (cap: 30 | 60, hz: number, frames: number): number[] => {
+    const accepted: number[] = [];
+    let last = 0;
+    for (let i = 0; i < frames; i++) {
+      const now = 1000 + (i * 1000) / hz;
+      if (fpsFrameDue(last, now, cap)) {
+        accepted.push(i);
+        last = now;
+      }
+    }
+    return accepted;
+  };
+  ok(
+    JSON.stringify(runGate(60, 120, 12)) === JSON.stringify([0, 2, 4, 6, 8, 10]) &&
+      JSON.stringify(runGate(30, 120, 12)) === JSON.stringify([0, 4, 8]) &&
+      JSON.stringify(runGate(60, 60, 6)) === JSON.stringify([0, 1, 2, 3, 4, 5]) &&
+      JSON.stringify(runGate(30, 60, 6)) === JSON.stringify([0, 2, 4]),
+    'M4 fpsFrameDue gates 120Hz/60Hz displays to 60/30fps',
+  );
+  ok(
+    fpsFrameDue(0, 5, 60) === true &&
+      fpsFrameDue(1000, 1015, 60) === false &&
+      fpsFrameDue(1000, 1015.6667, 60) === true &&
+      fpsFrameDue(1000, 1032.3334, 30) === true &&
+      fpsFrameDue(1000, 1032, 30) === false &&
+      fpsFrameDue(1000, Number.NaN, 60) === false &&
+      fpsFrameDue(1000, 5000, 0) === true &&
+      fpsFrameDue(1000, 5000, Number.NaN) === true,
+    'M4 fpsFrameDue 1ms tolerance and invalid inputs',
+  );
+
+  const intervalsFrom = (cap: 30 | 60, hz: number, frames: number): { tick: number; ms: number[] } => {
+    const accepted = runGate(cap, hz, frames);
+    const ms: number[] = [];
+    for (let i = 1; i < accepted.length; i++) ms.push(((accepted[i] - accepted[i - 1]) * 1000) / hz);
+    return { tick: 1000 / hz, ms };
+  };
+  const beat75 = intervalsFrom(60, 75, 8);
+  const m75 = makeQualityMonitor('auto', 'high');
+  for (let i = 0; i < 60; i++) observeQualityFrame(m75, beat75.ms[i % beat75.ms.length], i * 26.667, true, beat75.tick);
+  ok(
+    beat75.ms.length > 0 &&
+      beat75.ms.every((ms) => Math.abs(ms - 26.6667) < 0.01) &&
+      m75.slowWindows === 0 &&
+      m75.fastWindows === 0 &&
+      m75.pending === null,
+    'M4 75Hz gate-paced 26.7ms beat is neutral for monitor',
+  );
+  const beat80 = intervalsFrom(60, 80, 8);
+  const m80 = makeQualityMonitor('auto', 'high');
+  for (let i = 0; i < 60; i++) observeQualityFrame(m80, beat80.ms[i % beat80.ms.length], i * 25, true, beat80.tick);
+  ok(
+    beat80.ms.length > 0 &&
+      beat80.ms.every((ms) => Math.abs(ms - 25) < 0.01) &&
+      m80.slowWindows === 0 &&
+      m80.fastWindows === 0 &&
+      m80.pending === null,
+    'M4 80Hz gate-paced 25ms beat is neutral for monitor',
+  );
+  const beatLow = intervalsFrom(30, 75, 8);
+  const mLowBeat = makeQualityMonitor('auto', 'low', { coarse: true, canHigh: true });
+  for (let i = 0; i < 60; i++) observeQualityFrame(mLowBeat, beatLow.ms[i % beatLow.ms.length], i * 40, true, beatLow.tick);
+  ok(
+    beatLow.ms.length > 0 &&
+      beatLow.ms.every((ms) => Math.abs(ms - 40) < 0.01) &&
+      mLowBeat.slowWindows === 0 &&
+      mLowBeat.pending === null,
+    'M4 Low 30fps cap at 75Hz paces at 40ms without slow window',
+  );
+  const realSlow75 = makeQualityMonitor('auto', 'high');
+  for (let i = 0; i < 60; i++) observeQualityFrame(realSlow75, 30, i * 30, true, 1000 / 75);
+  ok(
+    realSlow75.slowWindows === 1 && realSlow75.pending === null,
+    'M4 30ms frames on 75Hz tick are slow, not beat-paced',
+  );
+  for (let i = 0; i < 60; i++) observeQualityFrame(realSlow75, 30, 600 + i * 30, true, 1000 / 75);
+  ok(realSlow75.pending === 'medium', 'M4 sustained 30ms frames on 75Hz still queue downgrade');
+  const verySlow75 = makeQualityMonitor('auto', 'high');
+  for (let i = 0; i < 60; i++) observeQualityFrame(verySlow75, 40, i * 40, true, 1000 / 75);
+  ok(
+    verySlow75.slowWindows === 1 && verySlow75.pending === 'medium',
+    'M4 40ms 3-tick frames on 75Hz are very slow, not the 2-tick cap beat',
+  );
+  const slow120 = makeQualityMonitor('auto', 'high');
+  for (let i = 0; i < 60; i++) observeQualityFrame(slow120, 25, i * 25, true, 1000 / 120);
+  ok(
+    slow120.slowWindows === 1 && slow120.pending === null,
+    'M4 25ms 3-tick frames on 120Hz are slow, not the 2-tick cap beat',
+  );
+  for (let i = 0; i < 60; i++) observeQualityFrame(slow120, 25, 1500 + i * 25, true, 1000 / 120);
+  ok(slow120.pending === 'medium', 'M4 sustained 25ms frames on 120Hz queue downgrade');
+
+  ok(
+    qualityAnisotropy('low') === 1 &&
+      qualityAnisotropy('medium') === 2 &&
+      qualityAnisotropy('high') === 4,
+    'M4 anisotropy caps per tier',
+  );
+  const highLod = qualityLod('high');
+  const mediumLod = qualityLod('medium');
+  const lowLod = qualityLod('low');
+  ok(
+    highLod.skyWidthSegments === 32 &&
+      highLod.skyHeightSegments === 20 &&
+      highLod.skyCloudOctaves === 4 &&
+      highLod.skyScudOctaves === 3 &&
+      highLod.oceanRings === 150 &&
+      highLod.oceanSectors === 128,
+    'M4 High LOD preserves legacy sky/ocean constants',
+  );
+  ok(
+    mediumLod.skyWidthSegments === 32 &&
+      mediumLod.skyHeightSegments === 20 &&
+      mediumLod.skyCloudOctaves === 4 &&
+      mediumLod.skyScudOctaves === 3 &&
+      mediumLod.oceanRings === 112 &&
+      mediumLod.oceanSectors === 96,
+    'M4 Medium LOD trims ocean grid only',
+  );
+  ok(
+    lowLod.skyWidthSegments === 24 &&
+      lowLod.skyHeightSegments === 14 &&
+      lowLod.skyCloudOctaves === 3 &&
+      lowLod.skyScudOctaves === 2 &&
+      lowLod.oceanRings === 80 &&
+      lowLod.oceanSectors === 64,
+    'M4 Low LOD trims sky octaves/grid and ocean grid',
+  );
+
+  const coarseAuto = makeQualityMonitor('auto', 'medium', { coarse: true, canHigh: true });
+  feedM4(coarseAuto, 10, 60 * 8, 0);
+  ok(coarseAuto.pending === null && coarseAuto.fastWindows === 8, 'M4 coarse auto monitor never queues High');
+  const coarseFromLow = makeQualityMonitor('auto', 'low', { coarse: true, canHigh: true });
+  feedM4(coarseFromLow, 10, 60 * 8, 0);
+  ok(coarseFromLow.pending === 'medium', 'M4 coarse auto may recover Low to Medium');
+  const noCapAuto = makeQualityMonitor('auto', 'medium', { coarse: false, canHigh: false });
+  feedM4(noCapAuto, 10, 60 * 8, 0);
+  ok(noCapAuto.pending === null, 'M4 missing HDR capability blocks auto High');
+  const desktopAuto = makeQualityMonitor('auto', 'medium', { coarse: false, canHigh: true });
+  feedM4(desktopAuto, 10, 60 * 8, 0);
+  ok(desktopAuto.pending === 'high', 'M4 desktop-capable auto can still queue High');
+
+  const postCap = makeQualityMonitor('auto', 'medium', { coarse: true, canHigh: true });
+  feedM4(postCap, 1000 / 60, 60 * 10, 0);
+  ok(postCap.pending === null && postCap.fastWindows === 0 && postCap.slowWindows === 0, 'M4 60fps-capped frames are neutral for monitor');
+  const outlier = makeQualityMonitor('auto', 'high');
+  feedM4(outlier, 251, 3, 0);
+  feedM4(outlier, 30, 60, 0);
+  ok(outlier.outliers === 3 && outlier.samples.length === 0 && outlier.slowWindows === 1, 'M4 >250ms frames count as outliers only');
+  const reset = makeQualityMonitor('auto', 'high');
+  feedM4(reset, 40, 60, 0);
+  ok(reset.pending === 'medium', 'M4 reset fixture queues pending');
+  resetQualityWindow(reset);
+  ok(
+    reset.samples.length === 0 && reset.slowWindows === 0 && reset.fastWindows === 0 && reset.pending === 'medium',
+    'M4 resetQualityWindow clears samples/windows and keeps pending',
+  );
+
+  const capUp = makeQualityMonitor('auto', 'low', { coarse: false, canHigh: true });
+  feedM4(capUp, 10, 60 * 8, 0);
+  ok(commitPendingQuality(capUp, 0) === 'medium' && capUp.upgrades === 1, 'M4 upgrade counter starts at one');
+  feedM4(capUp, 10, 60 * 8, 10000);
+  ok(commitPendingQuality(capUp, 10000) === 'high' && capUp.upgrades === 2, 'M4 second cautious upgrade reaches High');
+  feedM4(capUp, 10, 60 * 8, 25000);
+  ok(capUp.pending === null && capUp.tier === 'high', 'M4 third auto upgrade blocked by cautious cap');
+  ok(
+    setQualityPreference(capUp, 'auto', 30000) === null &&
+      capUp.upgrades === 0 &&
+      capUp.downgrades === 0 &&
+      capUp.changes === 0 &&
+      capUp.pending === null &&
+      capUp.samples.length === 0,
+    'M4 preference change resets auto budget and window',
   );
 }
 
@@ -4656,6 +4892,18 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ];
   ok(m3Hooks.every((hook) => duelHtml.includes(hook)), 'duel.html contains M3 dialog/share/mute a11y hooks');
   ok(m3Hooks.every((hook) => runHtml.includes(hook)), 'run.html contains M3 dialog/share/mute a11y hooks');
+  const m4Hooks = [
+    'id="context-overlay" class="overlay context-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="context-title" aria-describedby="context-desc"',
+    'class="panel context-panel" tabindex="-1"',
+    'id="context-resume-btn" class="primary" type="button" disabled',
+  ];
+  ok(m4Hooks.every((hook) => duelHtml.includes(hook)), 'duel.html contains M4 context-loss overlay hooks');
+  ok(m4Hooks.every((hook) => runHtml.includes(hook)), 'run.html contains M4 context-loss overlay hooks');
+  ok(
+    duelHtml.indexOf('id="context-overlay"') > duelHtml.indexOf('id="poster-modal"') &&
+      runHtml.indexOf('id="context-overlay"') > runHtml.indexOf('id="poster-modal"'),
+    'context overlay follows poster modal so it stacks on top',
+  );
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

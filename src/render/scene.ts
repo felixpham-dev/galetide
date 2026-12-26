@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { sampleWave, type WaveSet } from '../sim/waves.ts';
 import { ARENA_RADIUS, bearingTo, type BroadsideSide, type DuelState, type EnemyKind, type ShipState } from '../sim/duel.ts';
-import { qualityDpr, type DuelQualityTier } from '../sim/duelSettings.ts';
+import { qualityAnisotropy, qualityDpr, type DuelQualityTier } from '../sim/duelSettings.ts';
 import { LIGHTNING_RADIUS, LIGHTNING_TELEGRAPH, type Reef } from '../sim/hazards.ts';
 import { mulberry32 } from '../sim/rng.ts';
 import { RESIZE_DEBOUNCE_MS } from '../sim/viewportPolicy.ts';
@@ -20,10 +20,11 @@ import { VolumePlumeSystem, type PlumeShipState } from './volumePlume.ts';
 import { addCue, clampCuesReduced, createVfxCues, resetCues, stepCues, type VfxCueKind, type VfxCues } from './vfxCues.ts';
 import { createTallShip, type ShipEnv, type TallShipVisual } from './ship.ts';
 import { FxSystem } from './fx.ts';
-import { PostFX } from './postfx.ts';
+import { PostFX, postfxSupported } from './postfx.ts';
 import type { GhostSample } from '../sim/ghost.ts';
-import { createOcean, type OceanHandle } from './ocean.ts';
-import { createSky, type SkyHandle } from './sky.ts';
+import { createOcean, disposeOcean, setOceanLod, type OceanHandle } from './ocean.ts';
+import { createSky, disposeSky, setSkyLod, type SkyHandle } from './sky.ts';
+import { disposeTextureCache, getTextureAnisotropy, setTextureAnisotropy } from './textures.ts';
 
 export type DuelCameraMode = 'chase' | 'wide' | 'tactical';
 
@@ -391,6 +392,23 @@ export class GameView {
   private lastResizeHeight = 0;
   private lastResizeDpr = 0;
   private resizeCount = 0;
+  private contextLost = false;
+  private disposed = false;
+  private lastRenderPath: 'none' | 'direct' | 'postfx' = 'none';
+  onContextLost: (() => void) | null = null;
+  onContextRestored: (() => void) | null = null;
+  private readonly handleContextLost = (event: Event): void => {
+    event.preventDefault();
+    if (this.contextLost) return;
+    this.contextLost = true;
+    this.lastRenderPath = 'none';
+    this.onContextLost?.();
+  };
+  private readonly handleContextRestored = (): void => {
+    this.contextLost = false;
+    this.applyDuelQuality();
+    this.onContextRestored?.();
+  };
 
   constructor(canvas: HTMLCanvasElement, waves: WaveSet, visualSeed = 1) {
     this.waves = waves;
@@ -459,6 +477,8 @@ export class GameView {
     window.addEventListener('resize', this.scheduleResize);
     window.addEventListener('orientationchange', this.scheduleResize);
     window.visualViewport?.addEventListener('resize', this.scheduleResize);
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost, false);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored, false);
   }
 
   private readonly scheduleResize = (): void => {
@@ -494,6 +514,8 @@ export class GameView {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
       this.resizeTimer = null;
@@ -501,10 +523,40 @@ export class GameView {
     window.removeEventListener('resize', this.scheduleResize);
     window.removeEventListener('orientationchange', this.scheduleResize);
     window.visualViewport?.removeEventListener('resize', this.scheduleResize);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost, false);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored, false);
+    this.postfx?.dispose();
+    this.postfx = null;
+    this.volumePlume?.dispose();
+    this.volumePlume = null;
+    this.fx?.dispose();
+    this.fx = null;
+    this.skyLightning?.dispose();
+    this.strikeLightning?.dispose();
+    this.wakePlayer?.dispose();
+    this.wakeEnemy?.dispose();
+    this.waterImpact?.dispose();
+    this.clearReefs();
+    this.reefRockMat.dispose();
+    this.reefFoamGeo.dispose();
+    this.reefFoamMat.dispose();
+    disposeSky(this.sky);
+    disposeOcean(this.ocean);
+    disposeTextureCache();
+    this.renderer.dispose();
+  }
+
+  supportsHighPostfx(): boolean {
+    return postfxSupported(this.renderer);
   }
 
   private duelTierDpr(tier: DuelQualityTier): number {
     return qualityDpr(tier, typeof window !== 'undefined' ? window.devicePixelRatio : 1);
+  }
+
+  private duelTierAnisotropy(tier: DuelQualityTier): number {
+    const max = this.renderer.capabilities.getMaxAnisotropy();
+    return Math.min(qualityAnisotropy(tier), Number.isFinite(max) && max > 0 ? max : 1);
   }
 
   private emitCue(kind: VfxCueKind, amount: number): void {
@@ -513,7 +565,9 @@ export class GameView {
   }
 
   private applyDuelQuality(): void {
-    const dpr = this.duelTierDpr(this.duelQualityTier);
+    if (this.contextLost) return;
+    const tier = this.duelQualityTier;
+    const dpr = this.duelTierDpr(tier);
     const size = readViewportSize();
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(size.width, size.height);
@@ -522,30 +576,52 @@ export class GameView {
     this.lastResizeWidth = size.width;
     this.lastResizeHeight = size.height;
     this.lastResizeDpr = dpr;
-    const low = this.duelQualityTier === 'low';
+    setTextureAnisotropy(this.duelTierAnisotropy(tier));
+    setSkyLod(this.sky, tier);
+    setOceanLod(this.ocean, tier);
+    const low = tier === 'low';
     if (low !== this.duelLow) {
       this.duelLow = low;
       this.reefSignature = '';
     }
-    this.fx?.setTier(this.duelQualityTier);
-    this.skyLightning?.setTier(this.duelQualityTier);
-    this.strikeLightning?.setTier(this.duelQualityTier);
-    this.wakePlayer?.setTier(this.duelQualityTier);
-    this.wakeEnemy?.setTier(this.duelQualityTier);
-    this.waterImpact?.setTier(this.duelQualityTier);
-    this.volumePlume?.setTier(this.duelQualityTier);
-    const wantPost = this.duelQualityTier === 'high';
-    if (!wantPost) resetCues(this.cues);
-    if (wantPost && !this.postfx && this.duelShips) {
-      try {
-        this.postfx = new PostFX(this.renderer, this.scene, this.camera, this.fx);
-      } catch {
+    this.fx?.setTier(tier);
+    this.skyLightning?.setTier(tier);
+    this.strikeLightning?.setTier(tier);
+    this.wakePlayer?.setTier(tier);
+    this.wakeEnemy?.setTier(tier);
+    this.waterImpact?.setTier(tier);
+    this.volumePlume?.setTier(tier);
+    const wantPost = tier === 'high';
+    if (!wantPost) {
+      resetCues(this.cues);
+      if (this.postfx) {
+        this.postfx.dispose();
         this.postfx = null;
+      }
+      if (this.volumePlume) {
+        this.volumePlume.dispose();
+        this.volumePlume = null;
+      }
+      this.fx?.setSoftDepth(false, null, 1, 1, this.camera.near, this.camera.far);
+    } else if (this.duelShips) {
+      if (!this.volumePlume) {
+        try {
+          this.volumePlume = new VolumePlumeSystem(this.scene);
+        } catch {
+          this.volumePlume = null;
+        }
+      }
+      if (!this.postfx && this.supportsHighPostfx()) {
+        try {
+          this.postfx = new PostFX(this.renderer, this.scene, this.camera, this.fx);
+        } catch {
+          this.postfx = null;
+        }
       }
     }
     if (this.postfx) {
-      this.postfx.setEnabled(wantPost);
       this.postfx.setSize(size.width, size.height, this.renderer.getPixelRatio());
+      this.postfx.setEnabled(wantPost);
     }
     this.syncPlumeSoft();
   }
@@ -560,11 +636,41 @@ export class GameView {
     this.applyDuelQuality();
   }
 
-  getDuelQuality(): { tier: DuelQualityTier; pixelRatio: number; postfx: boolean } {
+  getDuelQuality(): {
+    tier: DuelQualityTier;
+    pixelRatio: number;
+    postfx: boolean;
+    anisotropy: number;
+    contextLost: boolean;
+    renderPath: 'none' | 'direct' | 'postfx';
+    lod: {
+      skyWidthSegments: number;
+      skyHeightSegments: number;
+      skyCloudOctaves: number;
+      skyScudOctaves: number;
+      oceanRings: number;
+      oceanSectors: number;
+      oceanVertices: number;
+      skyVertices: number;
+    };
+  } {
     return {
       tier: this.duelQualityTier,
       pixelRatio: this.renderer.getPixelRatio(),
       postfx: this.duelQualityTier === 'high' && this.postfx !== null,
+      anisotropy: getTextureAnisotropy(),
+      contextLost: this.contextLost,
+      renderPath: this.lastRenderPath,
+      lod: {
+        skyWidthSegments: this.sky.widthSegments,
+        skyHeightSegments: this.sky.heightSegments,
+        skyCloudOctaves: this.sky.cloudOctaves,
+        skyScudOctaves: this.sky.scudOctaves,
+        oceanRings: this.ocean.rings,
+        oceanSectors: this.ocean.sectors,
+        oceanVertices: (this.ocean.mesh.geometry.getAttribute('position') as THREE.BufferAttribute).count,
+        skyVertices: (this.sky.mesh.geometry.getAttribute('position') as THREE.BufferAttribute).count,
+      },
     };
   }
 
@@ -713,6 +819,7 @@ export class GameView {
   }
 
   private onResize(): void {
+    if (this.contextLost) return;
     const size = readViewportSize();
     const dpr = this.duelTierDpr(this.duelQualityTier);
     if (
@@ -737,13 +844,16 @@ export class GameView {
   }
 
   private renderFrame(): void {
+    if (this.contextLost) return;
     const high = this.duelQualityTier === 'high';
     this.renderer.toneMappingExposure = this.baseExposure * (high ? 1 + this.cues.exposureBoost : 1);
     const post = this.postfx;
     if (post && high) {
+      this.lastRenderPath = 'postfx';
       post.setCues(this.cues);
       post.render();
     } else {
+      this.lastRenderPath = 'direct';
       this.renderer.render(this.scene, this.camera);
     }
   }
@@ -871,6 +981,7 @@ export class GameView {
   enableDuel(opts: { postfx?: boolean; low?: boolean } = {}): void {
     this.duelLow = !!opts.low;
     this.duelQualityTier = opts.low ? 'low' : opts.postfx === false ? 'medium' : 'high';
+    setTextureAnisotropy(this.duelTierAnisotropy(this.duelQualityTier));
     this.duelCameraMode = 'chase';
     this.duelLookYaw = 0;
     this.duelZoom = 1;
@@ -910,7 +1021,6 @@ export class GameView {
 
     this.fx = new FxSystem(this.scene, { tier: this.duelQualityTier }, this.visualSeed);
     this.waterImpact = new WaterImpactSystem(this.scene, this.duelQualityTier);
-    this.volumePlume = new VolumePlumeSystem(this.scene);
     const prevShaderError = this.renderer.debug.onShaderError;
     this.renderer.debug.onShaderError = (gl, program, vs, fs) => {
       this.volumePlume?.markFailed();
@@ -961,14 +1071,6 @@ export class GameView {
     this.duelGhost = duelGhost;
 
     this.setDuelEnemyKind('duel');
-
-    if (opts.postfx !== false && this.duelQualityTier === 'high' && !this.postfx) {
-      try {
-        this.postfx = new PostFX(this.renderer, this.scene, this.camera, this.fx);
-      } catch {
-        this.postfx = null;
-      }
-    }
     this.applyDuelQuality();
 
     // Towering storm wall around the arena.
