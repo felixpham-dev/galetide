@@ -12,6 +12,7 @@
     "check:mobile": "node --experimental-strip-types scripts/mobilecheck.ts",
     "check:smoke": "node --experimental-strip-types scripts/browsersmoke.ts",
     "check:worker": "tsc --noEmit -p workers/net/tsconfig.json",
+    "check:net": "node --experimental-strip-types scripts/netcheck.ts",
     "net:spike": "node --experimental-strip-types scripts/net-spike.ts"
   },
   "dependencies": {
