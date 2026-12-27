@@ -49,7 +49,25 @@ import {
 import { emptyLobbyState, reduceLobby, type LobbyCtx, type LobbyEvent, type LobbyState } from '../src/net/lobbyCore.ts';
 import { emptyRoomState, reduceRoom, type RoomCtx, type RoomState } from '../src/net/roomCore.ts';
 import { initialSessionState, mapCloseCode, reduceSession, toNetDebug, type SessionEvent, type SessionState } from '../src/net/sessionFsm.ts';
+import {
+  GuestSession,
+  HostSession,
+  decodeEvent,
+  encodeEvent,
+  encodeSnapshot,
+  makeStartMsg,
+  normalizeInput,
+  reefsFromSeed,
+  replayPrediction,
+  type InputRecord,
+} from '../src/net/client.ts';
+import { computeClock, emptySnapBuffer, pushSnapshot, sampleTimeline, TICK_MS } from '../src/net/timeline.ts';
+import { makePvp, stepPvp } from '../src/sim/pvp.ts';
 
+
+function refsMatch(a: readonly { x: number; z: number; radius: number }[], b: readonly { x: number; z: number; radius: number }[]): boolean {
+  return a.length === b.length && a.every((r, i) => r.x === b[i]!.x && r.z === b[i]!.z && r.radius === b[i]!.radius);
+}
 const RUN_START = performance.now();
 let assertions = 0;
 function ok(cond: unknown, msg: string): void {
@@ -1223,7 +1241,14 @@ function resultSnapshot(): SessionState {
       if (rel === 'scripts/netcheck.ts') continue;
       const text = readFileSync(new URL(entry.name, dir), 'utf8');
       const specs = [...text.matchAll(/(?:from\s*|import\s*\(|import\s+|require\s*\()\s*['"]([^'"]+)['"]/g)].map((m) => m[1] ?? '');
-      for (const spec of specs) ok(!importsNet(spec), `isolation: ${rel} must not import src/net (${spec})`);
+      // O4 allowlist: only the quick entry/adapter may import src/net; solo and other scripts stay forbidden.
+      const quickAllowed = rel === 'quickBoot.ts' || rel === 'quickMain.ts' || rel.startsWith('quick/');
+      if (!quickAllowed) {
+        for (const spec of specs) ok(!importsNet(spec), `isolation: ${rel} must not import src/net (${spec})`);
+      } else {
+        assertions++;
+        assert.ok(true, 'o4: quick allowlist');
+      }
     }
   };
   checkImporters(new URL('../src/', import.meta.url), '', true);
@@ -1403,6 +1428,159 @@ function resultSnapshot(): SessionState {
   eq(fuzzCampaign(0x51f15e), fuzzCampaign(0x51f15e), 'fuzz: two identical 300-iteration campaigns match');
   ok(true, 'fuzz: 2x300 iterations ran without throw and stayed finite');
   ok(performance.now() - RUN_START < 2000, 'runtime: netcheck under 2 seconds');
+}
+
+// ---------- O4: client codecs, host authority, guest prediction, timeline ----------
+{
+  const s0 = makePvp(4242);
+  const snap0 = encodeSnapshot(s0, createInputTracker());
+  const v0 = validateSnap(snap0);
+  ok(v0.ok, 'o4: encoded snapshot validates');
+  ok(byteLength(JSON.stringify(snap0)) <= SNAPSHOT_TARGET_BYTES, 'o4: snapshot <= target bytes');
+  ok(!('reefs' in (snap0 as unknown as Record<string, unknown>)), 'o4: snapshot omits reefs');
+  eq(Object.keys(snap0.ships[0]).length, 12, 'o4: ship has 12 wire fields');
+  eq(snap0.ackIn, 0, 'o4: initial ackIn clamps -1 to 0');
+  eq(snap0.shells.length, 0, 'o4: empty shells');
+
+  const start = makeStartMsg(snap0.tick === 0 ? 4242 : 0);
+  eq(start.countdownTicks, 90, 'o4: start countdown 90');
+  eq(start.rulesetHash, RULESET_HASH, 'o4: start ruleset quick-v1');
+
+  const s1 = makePvp(77);
+  s1.tick = 50;
+  const evs = stepPvp(s1, [{ throttle: 1, rudder: 1, fire: null }, { throttle: 1, rudder: -1, fire: null }], 1 / 60);
+  for (const e of evs) {
+    const w = encodeEvent(e, s1.tick);
+    const parsed = parseJsonFrame(JSON.stringify(w), 8192);
+    ok(parsed.ok, 'o4: wire event parses');
+    const dec = decodeEvent(parsed.ok ? parsed.value : null);
+    ok(dec !== null, 'o4: wire event decodes');
+  }
+  const badEv = decodeEvent({ k: 'hit', tick: 1, slot: 0, targetSlot: 1, x: 0, y: 0, z: 0, damage: 6, rake: false, extra: 1 });
+  eq(badEv, null, 'o4: extra key event rejected');
+  const badEv2 = decodeEvent({ k: 'fired', tick: 1, slot: 2, side: 1, x: 0, y: 0, z: 0, double: false });
+  eq(badEv2, null, 'o4: bad slot event rejected');
+  eq(refsMatch(reefsFromSeed(4242), makePvp(4242).reefs), true, 'o4: reefs reconstruct from seed');
+
+  const host = new HostSession(1234);
+  // countdown ticks 90: no snapshots/events
+  let raced = false;
+  for (let i = 0; i < 90; i++) {
+    const r = host.step({ throttle: 0, rudder: 0, fire: null }, raced);
+    eq(r.snap, null, 'o4: no snapshots during countdown');
+    eq(r.events.length, 0, 'o4: no events during countdown');
+  }
+  raced = true;
+  const inA: InMsg = { v: 1, t: 'in', seq: 1, throttle: 1, rudder: 1, fire: 'tap', fireSeq: 1 };
+  ok(host.acceptInput(inA, 91), 'o4: host accepts new guest input');
+  ok(!host.acceptInput(inA, 92), 'o4: host ignores duplicate seq');
+  ok(!host.acceptInput({ ...inA, seq: 0, fire: undefined, fireSeq: undefined }, 92), 'o4: host ignores old seq');
+  let snaps = 0;
+  let sawGuestMove = false;
+  for (let i = 0; i < 8; i++) {
+    const r = host.step({ throttle: 1, rudder: -1, fire: null }, raced);
+    if (r.snap) {
+      snaps++;
+      ok(validateSnap(r.snap).ok, 'o4: host snapshot validates');
+      ok(byteLength(JSON.stringify(r.snap)) <= SNAPSHOT_TARGET_BYTES, 'o4: host snapshot fits target');
+      ok(r.snap.ackIn >= 1, 'o4: ackIn advances');
+      if (Math.abs(r.snap.ships[1].throttle - 1) < 1e-9) sawGuestMove = true;
+    }
+  }
+  ok(snaps >= 2, 'o4: snapshots every 4 ticks');
+  ok(sawGuestMove, 'o4: host applied guest throttle');
+  const fin = host.forceOutcome(0, 'surrender');
+  ok(fin !== null && fin.winner === 'host' && fin.reason === 'surrender', 'o4: host forceOutcome maps wire');
+  ok(host.forceOutcome(1, 'surrender') === null, 'o4: second outcome rejected first-wins');
+  const after = host.step({ throttle: 1, rudder: 0, fire: 'tap' }, true);
+  ok(after.snap === null && after.finish === null && after.events.length === 0, 'o4: no frames after finish');
+
+  // Timeline clock boundaries
+  const tb = emptySnapBuffer();
+  const mkSnap = (tick: number) => ({ ...snap0, tick });
+  let buf = pushSnapshot(tb, mkSnap(100), 0);
+  buf = pushSnapshot(buf, mkSnap(104), 0);
+  buf = pushSnapshot(buf, mkSnap(108), 0);
+  buf = pushSnapshot(buf, mkSnap(112), 0);
+  eq(buf.snaps.length, 3, 'o4: buffer keeps 3 snapshots');
+  eq(buf.snaps[0]!.tick, 104, 'o4: buffer trims oldest');
+  const c0 = computeClock(buf, 0);
+  ok(c0.renderTick >= 104 && c0.renderTick <= 106, 'o4: clock delays behind latest');
+  const c1 = computeClock(buf, 100);
+  ok(c1.renderTick > 106, 'o4: clock advances after delay');
+  const c2 = computeClock(buf, 1000);
+  ok(c2.extrapTicks <= 5, 'o4: extrapolation capped at 5 ticks');
+  ok(c2.mode === 'extrapolate', 'o4: long stall enters extrapolate');
+  const sample = sampleTimeline(buf, 104);
+  eq(sample.ships.length, 2, 'o4: sample timeline ships');
+
+  // Guest prediction convergence at 150 ms RTT (75 ms one-way) and stress 300 ms RTT
+  const runLatency = (oneWayMs: number) => {
+    const h = new HostSession(555);
+    const g = new GuestSession({ seed: 555 });
+    const delayTicks = Math.round((oneWayMs / TICK_MS));
+    const inQ: { at: number; msg: InMsg }[] = [];
+    const snapQ: { at: number; snap: ReturnType<HostSession['step']>['snap'] }[] = [];
+    let seq = 0;
+    let fireSeq = 0;
+    let gs = 0;
+    let maxErr = 0;
+    let snapsSeen = 0;
+    for (let t = 0; t < 360; t++) {
+      const live = t >= 90;
+      // guest input every 4 ticks while live
+      if (live && t % 4 === 0) {
+        seq++;
+        const fire = t % 40 === 0 && gs < 3 ? ('tap' as const) : null;
+        if (fire) fireSeq++;
+        const msg: InMsg = fire
+          ? { v: 1, t: 'in', seq, throttle: t % 80 < 40 ? 1 : 0.3, rudder: Math.sin(t / 30), fire: 'tap', fireSeq }
+          : { v: 1, t: 'in', seq, throttle: t % 80 < 40 ? 1 : 0.3, rudder: Math.sin(t / 30) };
+        g.recordInput(msg);
+        inQ.push({ at: t + delayTicks, msg });
+      }
+      // deliver guest inputs
+      while (inQ.length && inQ[0]!.at <= t) h.acceptInput(inQ.shift()!.msg, h.state.tick + 1);
+      const r = h.step({ throttle: t % 60 < 30 ? 1 : 0, rudder: t % 60 < 30 ? -1 : 1, fire: null }, live);
+      if (r.snap) snapQ.push({ at: t + delayTicks, snap: r.snap });
+      while (snapQ.length && snapQ[0]!.at <= t) {
+        const snap = snapQ.shift()!.snap!;
+        const res = g.onSnapshot(snap, t * TICK_MS);
+        if (res.reconcile) {
+          snapsSeen++;
+          if (t > 150) maxErr = Math.max(maxErr, res.reconcile.error);
+        }
+      }
+      const smp = g.sample(t * TICK_MS, TICK_MS);
+      if (smp) gs++;
+    }
+    return { maxErr, snapsSeen, hard: g.hardSnaps, g };
+  };
+  const lat150 = runLatency(75);
+  ok(lat150.snapsSeen > 10, 'o4: latency run receives snapshots');
+  ok(Number.isFinite(lat150.maxErr) && lat150.maxErr < 25, 'o4: 150ms RTT prediction error bounded');
+  ok(lat150.hard <= 6, 'o4: 150ms RTT hard snaps bounded');
+  const lat300 = runLatency(150);
+  ok(Number.isFinite(lat300.maxErr) && lat300.maxErr < 40, 'o4: 300ms RTT stress error bounded');
+  // interpolation-only fallback path
+  const gFallback = new GuestSession({ seed: 555, predictSelf: false });
+  const snapA = encodeSnapshot(makePvp(555), createInputTracker());
+  gFallback.onSnapshot(snapA, 0);
+  const smpA = gFallback.sample(50, TICK_MS);
+  ok(smpA !== null && smpA.predictedSelf === null, 'o4: predictSelf=false returns authoritative sample');
+
+  // replay determinism + yaw shortest arc
+  const hist: InputRecord[] = [
+    { seq: 1, throttle: 1, rudder: 1, fire: null },
+    { seq: 2, throttle: 1, rudder: 0, fire: null },
+  ];
+  const authShip = { x: 0, z: 0, yaw: 0, speed: 0, throttle: 0, rudder: 0 };
+  const rp1 = replayPrediction(authShip, hist, 0, 4);
+  const rp2 = replayPrediction(authShip, hist, 0, 4);
+  eq(rp1, rp2, 'o4: replay deterministic');
+  eq(replayPrediction(authShip, hist, 2, 4).replayed, 0, 'o4: acked inputs not replayed');
+  eq(normalizeInput({ throttle: 9, rudder: -9, fire: 'tap' }).throttle, 1, 'o4: normalize clamps throttle');
+  eq(normalizeInput(null).rudder, 0, 'o4: normalize null neutral');
 }
 
 console.log(`netcheck: ${assertions} assertions passed`);

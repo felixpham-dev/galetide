@@ -3,10 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "GALETIDE — Broadside Duel and Storm Run: storm-ocean tall-ship duels — static Three.js, free on Cloudflare Pages.",
+  "description": "GALETIDE \u2014 Broadside Duel and Storm Run: storm-ocean tall-ship duels \u2014 static Three.js, free on Cloudflare Pages.",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && vite build --config vite.quick.config.ts",
     "preview": "vite preview --port 4173",
     "check": "node --experimental-strip-types scripts/selfcheck.ts",
     "check:mobile": "node --experimental-strip-types scripts/mobilecheck.ts",
@@ -14,7 +14,8 @@
     "check:worker": "tsc --noEmit -p workers/net/tsconfig.json",
     "check:net": "node --experimental-strip-types scripts/netcheck.ts",
     "net:live": "node --experimental-strip-types scripts/net-live.ts",
-    "net:spike": "node --experimental-strip-types scripts/net-spike.ts"
+    "net:spike": "node --experimental-strip-types scripts/net-spike.ts",
+    "check:quick-smoke": "node --experimental-strip-types scripts/quickbrowsersmoke.ts"
   },
   "dependencies": {
     "three": "0.187.0"

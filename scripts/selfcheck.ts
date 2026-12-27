@@ -6416,41 +6416,39 @@ function approx(a: number, b: number, eps: number, msg: string): void {
 
     const quickMainSrc = readFileSync(new URL('src/quickMain.ts', root), 'utf8');
     const quickHtml = readFileSync(new URL('quick.html', root), 'utf8');
-    const quickImports = [...quickMainSrc.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1] ?? '').sort();
-    ok(
-      JSON.stringify(quickImports) === JSON.stringify(['./render/perspective.ts', './render/scene.ts', './sim/pvp.ts', './sim/waves.ts']),
-      `O3 harness imports only renderer/perspective/pvp/waves (${quickImports.join(',')})`,
-    );
-    ok(!/duelMain|duelBoot|selfcheck|\/net\//.test(quickMainSrc), 'O3 harness does not import duelMain/duelBoot/selfcheck/net');
-    ok(!/innerHTML|localStorage|fetch\s*\(|WebSocket|XMLHttpRequest|sendBeacon|eval\s*\(/.test(quickMainSrc), 'O3 harness avoids unsafe DOM/network/storage APIs');
-    ok(
-      quickMainSrc.includes('stepPvp(') &&
-        quickMainSrc.includes('toRenderDuel(') &&
-        quickMainSrc.includes('updateDuel(') &&
-        quickMainSrc.includes('extraRenderZones(') &&
-        quickMainSrc.includes('hudModel(') &&
-        quickMainSrc.includes('resultCopy('),
-      'O3 harness wires sim, perspective, renderer and HUD',
-    );
-    ok(
-      /delta > 250/.test(quickMainSrc) && /ticks < 4/.test(quickMainSrc) && /STEP_MS = 1000 \/ 60/.test(quickMainSrc),
-      'O3 harness fixed 60 Hz loop with 4-tick catch-up and >250 ms backlog drop',
-    );
-    ok(
-      /queueFire/.test(quickMainSrc) && /e\.repeat/.test(quickMainSrc) && /pointercancel/.test(quickMainSrc) && /addEventListener\('blur', clearInputs\)/.test(quickMainSrc),
-      'O3 harness fire edges ignore key repeat and release on pointercancel/blur',
-    );
-    ok(
-      /KeyW/.test(quickMainSrc) && /ArrowUp/.test(quickMainSrc) && /KeyF/.test(quickMainSrc) && /KeyG/.test(quickMainSrc) && /Enter/.test(quickMainSrc),
-      'O3 harness keyboard mappings for both local streams',
-    );
-    ok(/touch-action:\s*none/.test(quickHtml) && /env\(safe-area-inset/.test(quickHtml) && /name="viewport"/.test(quickHtml), 'O3 harness html mobile viewport/safe-area/touch rules');
-    ok(/<script type="module" src="\/src\/quickMain\.ts"><\/script>/.test(quickHtml) && !/https?:\/\//.test(quickHtml), 'O3 harness html loads only local module, no external URLs');
+    const quickBootSrc = readFileSync(new URL('src/quickBoot.ts', root), 'utf8');
+    const quickTransportSrc = readFileSync(new URL('src/quick/transport.ts', root), 'utf8');
+    const quickViewSrc = readFileSync(new URL('src/quick/view.ts', root), 'utf8');
+    const quickInputSrc = readFileSync(new URL('src/quick/input.ts', root), 'utf8');
+    const quickCss = readFileSync(new URL('src/quick/quick.css', root), 'utf8');
+    const quickConfig = readFileSync(new URL('vite.quick.config.ts', root), 'utf8');
+    const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8')) as { scripts?: Record<string, string>; dependencies?: Record<string, string> };
+    ok(quickMainSrc.includes('/net/client.ts') && quickMainSrc.includes('/quick/transport.ts'), 'O4 quickMain wires net client + transport');
+    ok(!/duelMain|duelBoot|selfcheck/.test(quickMainSrc), 'O4 quickMain does not import solo/boot/selfcheck');
+    ok(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\s*\(|new Function|sendBeacon|XMLHttpRequest/.test(quickMainSrc + quickTransportSrc + quickViewSrc + quickInputSrc), 'O4 quick sources avoid unsafe DOM/network APIs');
+    ok(quickMainSrc.includes('stepPvp') === false && quickMainSrc.includes('reduceSession(') && quickMainSrc.includes('toNetDebug('), 'O4 quickMain uses FSM + debug helper');
+    ok(!/demoCheck|viewBtn|restartBtn|setPerspective|__quickDebug\s*=\s*\{[^}]*step/s.test(quickMainSrc), 'O4 quickMain has no harness demo/toggle/step hooks');
+    ok(/galetide\.quick\.showRegion\.v1/.test(quickMainSrc) && !/localStorage\.setItem\([^)]*token/i.test(quickMainSrc), 'O4 localStorage stores only showRegion preference');
+    ok(/encodeTokenProtocols\(creds\.token\)/.test(quickTransportSrc) && !/\?token=/.test(quickTransportSrc + quickMainSrc), 'O4 token only via WebSocket subprotocol');
+    ok(/probeGeo\(\)/.test(quickTransportSrc) && /mode === 'on'/.test(quickTransportSrc), 'O4 geo preflight requires mode on');
+    ok(/get isOpen|send\(obj/.test(quickTransportSrc) && /onclose/.test(quickTransportSrc), 'O4 room socket close handling');
+    ok(quickMainSrc.includes('setDuelEnemyKind') === false && quickViewSrc.includes("setDuelEnemyKind('duel')") && quickViewSrc.includes('setDuelGhost(null)'), 'O4 view disables ghost/daily and sets duel enemy kind');
+    ok(/applyWireEvents/.test(quickViewSrc) && /skipSelfFired/.test(quickViewSrc) && /extraRenderZones/.test(quickViewSrc), 'O4 view maps authoritative events with local-fire dedupe');
+    ok(/44px/.test(quickCss) && /safe-area-inset/.test(quickCss) && /prefers-reduced-motion/.test(quickCss), 'O4 quick CSS mobile/a11y rules');
+    ok(/data-qc="left"/.test(quickHtml) && /id="qmTouch"/.test(quickHtml), 'O4 quick html single local touch control set');
+    ok(!/QUICK PVP HARNESS|demoCheck|viewBtn|restartBtn/.test(quickHtml), 'O4 quick html removed harness chrome');
+    ok(/<script type="module" src="\/src\/quickBoot\.ts"><\/script>/.test(quickHtml) && /<link rel="stylesheet" href="\/src\/quick\/quick\.css"/.test(quickHtml) && !/https?:\/\//.test(quickHtml), 'O4 quick html loads only local boot/css, no external URLs');
+    ok(quickHtml.includes('BROADSIDE QUICK MATCH') && quickHtml.includes('No accounts, chat or match history.') && /TRY AGAIN/.test(quickHtml), 'O4 preflight/error copy present');
+    ok(quickHtml.includes('FIND NEW RIVAL') && quickHtml.includes('SAIL SOLO') && /LEAVE DUEL\?/.test(quickHtml), 'O4 result/leave copy present');
+    ok(/webgl2Available/.test(quickBootSrc) && /import\('\.\/quickMain\.ts'\)/.test(quickBootSrc) && /redirectToFallback\('webgl2'\)/.test(quickBootSrc), 'O4 quickBoot gate + lazy main + fallback');
+    ok(/quick:\s*`\$\{root\}quick\.html`/.test(quickConfig) && /emptyOutDir:\s*false/.test(quickConfig), 'O4 separate quick Vite build config');
+    ok(pkg.scripts?.build?.includes('vite build --config vite.quick.config.ts') === true && typeof pkg.scripts?.['check:quick-smoke'] === 'string', 'O4 build chain + quick-smoke script');
+    ok(!!pkg.dependencies && Object.keys(pkg.dependencies).length === 1 && pkg.dependencies.three === '0.187.0', 'O4 no new dependencies');
     const viteCfg = readFileSync(new URL('vite.config.ts', root), 'utf8');
-    ok(!/quick/i.test(viteCfg), 'O3 quick harness is not a Vite build input');
+    ok(!/quick/i.test(viteCfg), 'O4 solo vite.config.ts unchanged (no quick entry)');
     for (const page of ['index.html', 'mobile.html', 'duel.html', 'run.html']) {
       const pageSrc = readFileSync(new URL(page, root), 'utf8');
-      ok(!/quick\.html|quickMain/.test(pageSrc), `O3 ${page} has no link to quick harness`);
+      ok(!/quick\.html|quickMain|\/quick\b/.test(pageSrc), `O4 ${page} does not expose quick by default`);
     }
   }
 }
