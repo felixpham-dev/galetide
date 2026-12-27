@@ -345,6 +345,7 @@ export class GameView {
   private zoneDisc!: THREE.Mesh;
   private zoneInner!: THREE.Mesh;
   private zoneBeam!: THREE.Mesh;
+  private extraZone: { group: THREE.Group; ring: THREE.Mesh; disc: THREE.Mesh; inner: THREE.Mesh; beam: THREE.Mesh } | null = null;
   private zoneRingMat!: THREE.MeshBasicMaterial;
   private zoneDiscMat!: THREE.MeshBasicMaterial;
   private zoneInnerMat!: THREE.MeshBasicMaterial;
@@ -1200,6 +1201,31 @@ export class GameView {
     this.zoneBeam.scale.set(LIGHTNING_RADIUS * 0.27, STRIKE_BEAM_HEIGHT, LIGHTNING_RADIUS * 0.27);
     this.zoneGroup.add(this.zoneBeam);
     this.scene.add(this.zoneGroup);
+    // Second telegraph group (PvP paired lightning) shares the same geometry/materials/progress.
+    const extraGroup = new THREE.Group();
+    extraGroup.visible = false;
+    const extraRing = new THREE.Mesh(zoneRingGeo, this.zoneRingMat);
+    extraRing.rotation.x = -Math.PI / 2;
+    extraRing.position.y = 0.24;
+    extraRing.frustumCulled = false;
+    extraGroup.add(extraRing);
+    const extraDisc = new THREE.Mesh(zoneDiscGeo, this.zoneDiscMat);
+    extraDisc.rotation.x = -Math.PI / 2;
+    extraDisc.position.y = 0.18;
+    extraDisc.frustumCulled = false;
+    extraGroup.add(extraDisc);
+    const extraInner = new THREE.Mesh(zoneInnerGeo, this.zoneInnerMat);
+    extraInner.rotation.x = -Math.PI / 2;
+    extraInner.position.y = 0.3;
+    extraInner.frustumCulled = false;
+    extraGroup.add(extraInner);
+    const extraBeam = new THREE.Mesh(zoneBeamGeo, this.zoneBeamMat);
+    extraBeam.position.y = STRIKE_BEAM_HEIGHT * 0.5;
+    extraBeam.frustumCulled = false;
+    extraBeam.scale.set(LIGHTNING_RADIUS * 0.27, STRIKE_BEAM_HEIGHT, LIGHTNING_RADIUS * 0.27);
+    extraGroup.add(extraBeam);
+    this.scene.add(extraGroup);
+    this.extraZone = { group: extraGroup, ring: extraRing, disc: extraDisc, inner: extraInner, beam: extraBeam };
 
     this.strikeLightning = new LightningRibbon(this.scene, 'strike', this.duelQualityTier);
     this.strikeGroup = new THREE.Group();
@@ -1485,6 +1511,7 @@ export class GameView {
   private hideZone(): void {
     if (!this.zoneGroup) return;
     this.zoneGroup.visible = false;
+    if (this.extraZone) this.extraZone.group.visible = false;
     this.zoneRingMat.opacity = 0;
     this.zoneDiscMat.opacity = 0;
     this.zoneInnerMat.opacity = 0;
@@ -1557,6 +1584,7 @@ export class GameView {
     ampScale: number,
     flash: number,
     tempest = false,
+    extraZone: { x: number; z: number; radius: number } | null = null,
   ): void {
     const p = duel.player;
     const e = duel.enemy;
@@ -1806,6 +1834,19 @@ export class GameView {
       this.zoneBeamMat.uniforms.uTime.value = time;
       this.zoneBeamMat.uniforms.uOpacity.value = (0.05 + 0.16 * progress) * (0.72 + 0.28 * pulse);
       this.zoneGroup.visible = true;
+      const extra = this.extraZone;
+      if (extra && extraZone) {
+        const extraSea = sampleWave(this.waves, extraZone.x, extraZone.z, time, ampScale).y;
+        extra.group.position.set(extraZone.x, extraSea, extraZone.z);
+        const er = extraZone.radius;
+        extra.ring.scale.set(er, er, 1);
+        extra.disc.scale.set(er * 0.98, er * 0.98, 1);
+        extra.inner.scale.set(er * shrink, er * shrink, 1);
+        extra.beam.scale.set(er * 0.27, STRIKE_BEAM_HEIGHT, er * 0.27);
+        extra.group.visible = true;
+      } else if (extra) {
+        extra.group.visible = false;
+      }
     } else {
       this.hideZone();
     }

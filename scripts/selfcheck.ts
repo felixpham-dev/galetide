@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import {
   TouchControls,
@@ -205,6 +206,7 @@ import {
   LIGHTNING_DAMAGE,
   LIGHTNING_RELOAD_PENALTY,
   LIGHTNING_MAX_STRIKES,
+  REEF_SLOW_MULT,
 } from '../src/sim/hazards.ts';
 import {
   DUEL_QUALITY_KEY,
@@ -247,6 +249,30 @@ import {
   resetQualityWindow,
   type QualityMonitor,
 } from '../src/sim/duelSettings.ts';
+
+import {
+  PVP_COUNTDOWN_TICKS,
+  PVP_MAX_FIGHT_TICKS,
+  PVP_RULES,
+  PVP_TIME_LIMIT_MS,
+  PVP_AMP_SCALE,
+  makePvp,
+  nextU32,
+  endPvp,
+  pvpOutcomeWire,
+  stepPvp,
+  type PvpEvent,
+  type PvpInput,
+  type PvpState,
+} from '../src/sim/pvp.ts';
+import {
+  perspectiveFor,
+  renderSideFor,
+  hudModel,
+  resultCopy,
+  toRenderDuel,
+  extraRenderZones,
+} from '../src/render/perspective.ts';
 
 let checks = 0;
 function ok(cond: boolean, msg: string): void {
@@ -5290,6 +5316,1143 @@ function approx(a: number, b: number, eps: number, msg: string): void {
       mobileSrc.includes('target.replace(url)'),
     'M6 deviceGate redirect guard and replace stay wired',
   );
+}
+
+// --- O3 PvP sim, solo trace hash, perspective, purity ---
+{
+  const dt = DUEL_FIXED_DT;
+  const neutral: PvpInput = { throttle: 0, rudder: 0, fire: null };
+  const finiteTree = (v: unknown): boolean => {
+    if (typeof v === 'number') return Number.isFinite(v);
+    if (typeof v === 'string' || typeof v === 'boolean' || v === null) return true;
+    if (Array.isArray(v)) return v.every(finiteTree);
+    if (typeof v === 'object') return Object.values(v as Record<string, unknown>).every(finiteTree);
+    return false;
+  };
+  const toLive = (seed: number, opts: Parameters<typeof makePvp>[1] = {}): PvpState => {
+    const s = makePvp(seed, opts);
+    for (let i = 0; i < PVP_COUNTDOWN_TICKS; i++) {
+      const ev = stepPvp(s, [neutral, neutral], dt);
+      ok(ev.length === 0, 'PvP countdown emits no events');
+    }
+    return s;
+  };
+  const broadside = (s: PvpState, dist: number, forStarboard = false): void => {
+    const a = s.ships[0];
+    const b = s.ships[1];
+    const sign = forStarboard ? -1 : 1;
+    a.x = (-dist / 2) * sign;
+    a.z = 0;
+    a.yaw = 0;
+    a.speed = 0;
+    a.reloadPort = 0;
+    a.reloadStar = 0;
+    b.x = (dist / 2) * sign;
+    b.z = 0;
+    b.yaw = Math.PI;
+    b.speed = 0;
+    b.reloadPort = 0;
+    b.reloadStar = 0;
+  };
+
+  // Pinned solo trace hash from main d25f8b7 (must stay byte-identical after helper extraction).
+  {
+    const seeds = [1, 7, 424242, 2147483646];
+    const TICKS = 900;
+    const scenarios: { seed: number; hazards: boolean; casual: boolean; lowHull: boolean }[] = [];
+    for (const seed of seeds) {
+      for (const hazards of [false, true]) {
+        for (const casual of [false, true]) scenarios.push({ seed, hazards, casual, lowHull: false });
+      }
+    }
+    for (const seed of seeds) {
+      for (const hazards of [false, true]) scenarios.push({ seed, hazards, casual: false, lowHull: true });
+    }
+    const combined = createHash('sha256');
+    const lines: string[] = [];
+    let lowHullLose = 0;
+    for (const sc of scenarios) {
+      const waves = makeDuelWaveSet(sc.seed);
+      const duel = makeDuel(waves, sc.seed, {
+        hazards: sc.hazards,
+        casual: sc.casual,
+        enemyKind: 'duel',
+        ...(sc.lowHull ? { playerHull: 12, enemyHull: 12 } : {}),
+      });
+      const h = createHash('sha256');
+      for (let tick = 0; tick < TICKS; tick++) {
+        const phase = Math.floor(tick / 45) % 4;
+        const input = {
+          throttle: 0.85,
+          rudder: phase === 0 ? 1 : phase === 2 ? -1 : 0,
+          fire: tick % 20 === 0,
+          doubleShot: tick % 80 === 0,
+          frozen: false,
+        };
+        const ev = stepDuel(duel, input, dt);
+        const snap = {
+          t: duel.t,
+          runT: duel.runT,
+          grace: duel.grace,
+          player: duel.player,
+          enemy: duel.enemy,
+          shells: duel.shells,
+          outcome: duel.outcome,
+          outcomeT: duel.outcomeT,
+          ai: duel.ai,
+          presetKind: duel.preset.kind,
+          mods: duel.mods,
+          playerCasual: duel.playerCasual,
+          hand: duel.hand,
+          firstHitUsed: duel.firstHitUsed,
+          enemyFuse: duel.enemyFuse,
+          reefs: duel.reefs,
+          reefCooldown: duel.reefCooldown,
+          lightning: duel.lightning,
+        };
+        const line = JSON.stringify({ snap, ev }) + '\n';
+        h.update(line);
+        combined.update(line);
+      }
+      if (sc.lowHull && duel.outcome === 'lose') lowHullLose++;
+      const label = `${sc.seed}/${sc.hazards ? 'hazards' : 'clear'}/${sc.casual ? 'casual' : 'standard'}/${sc.lowHull ? 'lowhull' : 'normal'}`;
+      lines.push(`${label} ticks=${TICKS} outcome=${duel.outcome ?? 'running'} sha256=${h.digest('hex')}`);
+    }
+    ok(scenarios.length === 24 && lines.length === 24, 'O3 solo trace matrix has 24 scenarios x 900 ticks');
+    ok(lowHullLose === 8, 'O3 solo trace low-hull scenarios keep solo outcome lose');
+    const digest = combined.digest('hex');
+    ok(
+      digest === '8b1e7c8a1ca7dab6e72238e836f5c6563012a9ec222b907d0c35ca48c32b8b79',
+      `O3 solo trace hash pinned byte-identical (got ${digest})`,
+    );
+  }
+
+  // quick-v1 constants and initial state.
+  {
+    ok(PVP_RULES.rulesetHash === 'quick-v1', 'PvP ruleset is quick-v1');
+    ok(PVP_COUNTDOWN_TICKS === 90 && PVP_MAX_FIGHT_TICKS === 6000 && PVP_TIME_LIMIT_MS === 100000, 'PvP timing constants match O1 config');
+    ok(PVP_AMP_SCALE === 1, 'PvP wave amp scale matches quick-v1 ampScale=1');
+    ok(PVP_RULES.ballDamage === 6 && PVP_RULES.broadsideReload === 5, 'PvP broadside 6 dmg / 5 s');
+    ok(PVP_RULES.doubleDamage === 5 && PVP_RULES.doubleReload === 7.5, 'PvP double 5 dmg / 7.5 s');
+    approx(PVP_RULES.doubleSpread, (6.5 * Math.PI) / 180, 1e-12, 'PvP double spread 6.5 deg');
+    ok(PVP_RULES.rakeDamageMult === 1.5, 'PvP rake x1.5');
+    ok(PVP_RULES.lowHullReloadMult === 0.76, 'PvP low-hull reload x0.76');
+    const s = makePvp(42);
+    ok(s.tick === 0 && s.outcome === null && s.timeLeftMs === 100000, 'PvP initial tick/time/outcome');
+    ok(s.ships[0].side === 'player' && s.ships[1].side === 'enemy', 'PvP ships keep legacy slot sides');
+    ok(s.ships[0].z === -55 && s.ships[1].z === 55, 'PvP spawns at +/-55 on z');
+    ok(s.ships[0].yaw === 0 && Math.abs(s.ships[1].yaw - Math.PI) < 1e-12, 'PvP spawns facing each other');
+    ok(s.ships[0].hull === 100 && s.ships[1].hull === 100, 'PvP starts at 100 hull');
+    ok(s.shells.length === 0 && s.lightning.zones.length === 0, 'PvP starts with no shells/zones');
+    ok(Number.isInteger(s.rngState.ship[0]) && s.rngState.ship[0] >= 0 && s.rngState.ship[0] <= 0xffffffff, 'PvP rng stream uint32');
+    approx(s.ships[0].y, s.ships[1].y, 1e-9, 'PvP symmetric spawn wave height');
+    const off = makePvp(42, { hazards: false });
+    ok(off.reefs.length === 0 && off.lightning.nextAtTick === null && off.lightning.roundsDone === 2, 'PvP hazards off disables reefs/lightning');
+    ok(off.ships[0].hull === 100 && off.ships[1].hull === 100, 'PvP hazards off still two ships');
+    const custom = makePvp(42, { playerHull: 30, enemyHull: 31 });
+    ok(custom.ships[0].hull === 30 && custom.ships[1].hull === 31, 'PvP init hull options');
+    const bad = makePvp(Number.NaN);
+    ok(Number.isInteger(bad.seed) && bad.seed >= 1 && bad.seed <= 0x7fffffff, 'PvP non-finite seed sanitized');
+    const tall = makePvp(42, { playerHull: 999, enemyHull: -5 });
+    ok(tall.ships[0].hull === 100 && tall.ships[1].hull === 0, 'PvP init hull options clamped');
+  }
+
+  // Pure RNG matches mulberry32 and reef layout is centrally symmetric/deterministic.
+  {
+    for (const seed of [1, 77, 0x9e3779b9]) {
+      const ref = mulberry32(seed);
+      let st = seed >>> 0;
+      for (let i = 0; i < 8; i++) {
+        const out = nextU32(st);
+        approx(out.value, ref(), 1e-12, 'PvP nextU32 matches mulberry32');
+        ok(Number.isInteger(out.state) && out.state >= 0 && out.state <= 0xffffffff, 'PvP nextU32 state uint32');
+        st = out.state;
+      }
+    }
+    for (const seed of [1, 11, 424242]) {
+      const a = makePvp(seed);
+      const b = makePvp(seed);
+      ok(JSON.stringify(a.reefs) === JSON.stringify(b.reefs), 'PvP reefs deterministic from seed');
+      ok(a.reefs.length === 4 && a.reefs.length % 2 === 0, 'PvP reefs come in pairs');
+      for (let i = 0; i < a.reefs.length; i += 2) {
+        const r = a.reefs[i];
+        const twin = a.reefs[i + 1];
+        ok(r !== undefined && twin !== undefined, 'PvP reef pair present');
+        if (!r || !twin) continue;
+        approx(r.x, -twin.x, 1e-9, 'PvP reef pair x mirrored');
+        approx(r.z, -twin.z, 1e-9, 'PvP reef pair z mirrored');
+        approx(r.radius, twin.radius, 1e-12, 'PvP reef pair same radius');
+        approx(r.height, twin.height, 1e-12, 'PvP reef pair same height');
+        ok(Math.hypot(r.x, r.z) <= ARENA_RADIUS - r.radius, 'PvP reef inside arena');
+        ok(Math.hypot(r.x, r.z + 55) >= REEF_SPAWN_CLEARANCE - 1e-9 || Math.hypot(r.x, r.z - 55) >= REEF_SPAWN_CLEARANCE - 1e-9, 'PvP reef clear of spawn');
+      }
+      const clone = JSON.parse(JSON.stringify(a)) as PvpState;
+      const rec = makePvp(clone.seed);
+      ok(JSON.stringify(rec.reefs) === JSON.stringify(clone.reefs), 'PvP reefs reconstruct from seed after JSON round-trip');
+    }
+  }
+
+  // Countdown, live timing, movement, arena clamp, unsafe input normalization.
+  {
+    const s = makePvp(5, { hazards: false });
+    const x0 = s.ships[0].x;
+    const z0 = s.ships[0].z;
+    const x1 = s.ships[1].x;
+    const z1 = s.ships[1].z;
+    for (let i = 0; i < PVP_COUNTDOWN_TICKS; i++) {
+      const ev = stepPvp(s, [{ throttle: 1, rudder: 1, fire: 'tap' }, { throttle: 1, rudder: -1, fire: 'double' }], dt);
+      ok(ev.length === 0, 'PvP inputs ignored during countdown');
+    }
+    ok(s.tick === 90, 'PvP tick 90 after countdown');
+    ok(s.timeLeftMs === 100000, 'PvP clock frozen during countdown');
+    approx(s.ships[0].x, x0, 1e-12, 'PvP countdown keeps x');
+    approx(s.ships[0].z, z0, 1e-12, 'PvP countdown keeps z');
+    approx(s.ships[1].x, x1, 1e-12, 'PvP countdown keeps slot1 x');
+    approx(s.ships[1].z, z1, 1e-12, 'PvP countdown keeps slot1 z');
+    ok(s.ships[0].reloadPort === 0 && s.ships[0].reloadStar === 0 && s.shells.length === 0, 'PvP no fire during countdown');
+    ok(Number.isFinite(s.ships[0].y) && Number.isFinite(s.ships[0].pitch), 'PvP buoyancy finite during countdown');
+    stepPvp(s, [neutral, neutral], dt);
+    ok(s.tick === 91 && s.timeLeftMs === 99983, 'PvP first live tick 91 and 99983 ms left');
+    const start0 = s.ships[0].z;
+    const start1 = s.ships[1].z;
+    for (let i = 0; i < 180; i++) stepPvp(s, [{ throttle: 1, rudder: 0 }, { throttle: 1, rudder: 0 }], dt);
+    ok(s.ships[0].z > start0 + 3, 'PvP slot0 advances forward');
+    ok(s.ships[1].z < start1 - 3, 'PvP slot1 advances forward');
+    ok(s.ships[0].speed > 0 && s.ships[0].speed <= SHIP_SPEED_MAX + 1e-9, 'PvP speed bounded');
+    ok(Math.hypot(s.ships[0].x - s.ships[1].x, s.ships[0].z - s.ships[1].z) >= 27 - 1e-6 || s.ships[0].dead || s.ships[1].dead, 'PvP ship collision keeps separation');
+    const wall = makePvp(5, { hazards: false });
+    for (let i = 0; i < 90; i++) stepPvp(wall, [neutral, neutral], dt);
+    wall.ships[0].x = 900;
+    wall.ships[0].z = 0;
+    stepPvp(wall, [neutral, neutral], dt);
+    ok(Math.hypot(wall.ships[0].x, wall.ships[0].z) <= ARENA_RADIUS + 1e-6, 'PvP arena clamp');
+    const bad = makePvp(5, { hazards: false });
+    for (let i = 0; i < 90; i++) stepPvp(bad, [neutral, neutral], dt);
+    const badEv = stepPvp(
+      bad,
+      [
+        { throttle: Number.NaN, rudder: Number.POSITIVE_INFINITY, fire: 'bogus' as unknown as null },
+        null as unknown as PvpInput,
+      ],
+      dt,
+    );
+    ok(badEv.length === 0 && bad.ships[0].throttle === 0 && bad.ships[0].rudder === 0, 'PvP non-finite input normalizes neutral');
+    ok(bad.ships[1].throttle === 0 && bad.ships[1].rudder === 0, 'PvP null input normalizes neutral');
+    ok(finiteTree(bad), 'PvP unsafe input never creates NaN/Infinity');
+    stepPvp(bad, [{ throttle: 9, rudder: -9 }, { throttle: -3, rudder: 7 }], dt);
+    ok(bad.ships[0].throttle === 1 && bad.ships[0].rudder === -1, 'PvP throttle/rudder clamp high/low slot0');
+    ok(bad.ships[1].throttle === 0 && bad.ships[1].rudder === 1, 'PvP throttle/rudder clamp high/low slot1');
+  }
+
+  // Fire edge, broadside volley, held-fire contract, double, low hull, port/starboard priority, rake.
+  {
+    const s = toLive(1, { hazards: false });
+    broadside(s, 26);
+    const ev0 = stepPvp(s, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    const fired0 = ev0.filter((e) => e.t === 'fired');
+    ok(fired0.length === 2, 'PvP tap fires once per slot');
+    ok(fired0.every((f) => f.t === 'fired' && f.side === 1 && !f.double), 'PvP tap fires port side once');
+    ok(s.shells.length === 8, 'PvP tap adds 4 shells per slot');
+    ok(s.shells.filter((sh) => sh.owner === 'player').length === 4 && s.shells.filter((sh) => sh.owner === 'enemy').length === 4, 'PvP shell owners by slot label');
+    ok(s.shells.every((sh) => sh.damage === 6), 'PvP tap shell damage 6');
+    approx(s.ships[0].reloadPort, 5, 1e-12, 'PvP tap reload port 5 s');
+    approx(s.ships[1].reloadPort, 5, 1e-12, 'PvP tap reload slot1 5 s');
+    ok(s.ships[0].reloadStar === 0 && s.ships[1].reloadStar === 0, 'PvP port priority leaves starboard ready');
+    const duringReload = stepPvp(s, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    ok(duringReload.every((e) => e.t !== 'fired'), 'PvP fire ignored while reloading');
+    let totalFired = fired0.length;
+    for (let i = 0; i < 360; i++) {
+      const ev = stepPvp(s, [neutral, neutral], dt);
+      totalFired += ev.filter((e) => e.t === 'fired').length;
+    }
+    ok(totalFired === 2, 'PvP tap is edge one-shot, never auto-fires when reload finishes');
+    ok(s.ships[0].reloadPort === 0 && s.ships[1].reloadPort === 0, 'PvP reload finishes but does not refire');
+    ok(s.ships[0].hull === 76 && s.ships[1].hull === 76, 'PvP broadside shells damage target hull by 6 each');
+    ok(s.shells.length === 0, 'PvP shells resolve after flight');
+
+    const empty = toLive(1, { hazards: false });
+    broadside(empty, 26);
+    for (let i = 0; i < 5; i++) {
+      const ev = stepPvp(empty, [{ throttle: 0, rudder: 0, fire: null }, neutral], dt);
+      ok(ev.every((e) => e.t !== 'fired') && empty.shells.length === 0, 'PvP fire:null does not fire');
+    }
+
+    const star = toLive(1, { hazards: false });
+    broadside(star, 26, true);
+    const evStar = stepPvp(star, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    const firedStar = evStar.filter((e) => e.t === 'fired');
+    ok(firedStar.length === 2 && firedStar.every((f) => f.t === 'fired' && f.side === -1), 'PvP starboard fires when target is on starboard');
+    approx(star.ships[0].reloadStar, 5, 1e-12, 'PvP starboard reload 5 s');
+    ok(star.ships[0].reloadPort === 0, 'PvP starboard fire leaves port ready');
+
+    const dbl = toLive(1, { hazards: false });
+    broadside(dbl, 26);
+    const evDbl = stepPvp(dbl, [{ throttle: 0, rudder: 0, fire: 'double' }, { throttle: 0, rudder: 0, fire: 'double' }], dt);
+    const firedDbl = evDbl.filter((e) => e.t === 'fired');
+    ok(firedDbl.length === 2 && firedDbl.every((f) => f.t === 'fired' && f.double && f.side === 1), 'PvP double fires 8-gun volley');
+    ok(dbl.shells.length === 16 && dbl.shells.every((sh) => sh.damage === 5), 'PvP double adds 16 shells at 5 dmg');
+    approx(dbl.ships[0].reloadPort, 7.5, 1e-12, 'PvP double reload 7.5 s');
+    approx(dbl.ships[1].reloadPort, 7.5, 1e-12, 'PvP double reload slot1 7.5 s');
+
+    const low = toLive(1, { hazards: false });
+    broadside(low, 26);
+    low.ships[0].hull = 30;
+    low.ships[1].hull = 31;
+    stepPvp(low, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    approx(low.ships[0].reloadPort, 5 * 0.76, 1e-12, 'PvP low-hull slot0 reload x0.76 at 30 hull');
+    approx(low.ships[1].reloadPort, 5, 1e-12, 'PvP slot1 at 31 hull keeps normal reload');
+    const low1 = toLive(1, { hazards: false });
+    broadside(low1, 26);
+    low1.ships[0].hull = 31;
+    low1.ships[1].hull = 30;
+    stepPvp(low1, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    approx(low1.ships[0].reloadPort, 5, 1e-12, 'PvP slot0 at 31 hull keeps normal reload');
+    approx(low1.ships[1].reloadPort, 5 * 0.76, 1e-12, 'PvP low-hull slot1 reload x0.76 independent of slot0');
+
+    const rakeState = toLive(1, { hazards: false });
+    const a = rakeState.ships[0];
+    const b = rakeState.ships[1];
+    a.x = 0;
+    a.z = 0;
+    a.yaw = 0;
+    a.speed = 0;
+    a.reloadPort = 0;
+    b.x = 50;
+    b.z = 0;
+    b.yaw = Math.PI / 2;
+    b.speed = 0;
+    b.reloadPort = 0;
+    b.reloadStar = 0;
+    stepPvp(rakeState, [{ throttle: 0, rudder: 0, fire: 'tap' }, neutral], dt);
+    const rakeHits: PvpEvent[] = [];
+    for (let i = 0; i < 120; i++) {
+      for (const e of stepPvp(rakeState, [neutral, neutral], dt)) if (e.t === 'hit') rakeHits.push(e);
+    }
+    ok(rakeHits.length === 4, 'PvP raking volley lands 4 hits');
+    ok(rakeHits.every((h) => h.t === 'hit' && h.rake && h.damage === 9), 'PvP rake hit deals 9 (6 x 1.5)');
+    ok(rakeState.ships[1].hull === 64 && rakeState.ships[0].hull === 100, 'PvP rake damage applied to target only');
+
+    const dead = toLive(1, { hazards: false });
+    broadside(dead, 26);
+    dead.ships[0].dead = true;
+    dead.ships[0].hull = 0;
+    const evDead = stepPvp(dead, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    const deadFired = evDead.filter((e) => e.t === 'fired');
+    ok(deadFired.length === 0, 'PvP no ship fires once a ship is dead');
+    ok(dead.outcome !== null && dead.outcome.winner === 1 && dead.outcome.reason === 'sunk', 'PvP dead ship already sunk gives win');
+    const liveDead = toLive(1, { hazards: false });
+    broadside(liveDead, 26);
+    liveDead.ships[0].hull = 0;
+    liveDead.ships[0].dead = true;
+    const evLD = stepPvp(liveDead, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    ok(evLD.every((e) => e.t !== 'fired'), 'PvP dead/outcome blocks firing');
+  }
+
+  // Reefs: symmetric simultaneous damage, slow, cooldown, simultaneous reef kill is draw.
+  {
+    const s = toLive(11);
+    const [r0, r1] = s.reefs;
+    ok(r0 !== undefined && r1 !== undefined, 'PvP reef pair exists');
+    if (r0 && r1) {
+      const a = s.ships[0];
+      const b = s.ships[1];
+      a.x = r0.x;
+      a.z = r0.z;
+      a.speed = 5;
+      a.reloadPort = 0;
+      a.reloadStar = 0;
+      b.x = r1.x;
+      b.z = r1.z;
+      b.speed = 5;
+      b.reloadPort = 0;
+      b.reloadStar = 0;
+      const ev = stepPvp(s, [neutral, neutral], dt);
+      const reefHits = ev.filter((e) => e.t === 'reef');
+      ok(reefHits.length === 2 && reefHits.every((h) => h.t === 'reef' && h.damage === REEF_DAMAGE), 'PvP both twin reefs hit same tick for 15');
+      ok(s.ships[0].hull === 85 && s.ships[1].hull === 85, 'PvP reef damage simultaneous and symmetric');
+      ok(s.reefCooldown[0] === REEF_HIT_COOLDOWN && s.reefCooldown[1] === REEF_HIT_COOLDOWN, 'PvP reef cooldown set per slot');
+      approx(Math.hypot(a.x - r0.x, a.z - r0.z), r0.radius + REEF_SHIP_RADIUS, 1e-9, 'PvP reef pushes ship to boundary');
+      approx(Math.hypot(b.x - r1.x, b.z - r1.z), r1.radius + REEF_SHIP_RADIUS, 1e-9, 'PvP twin reef pushes twin ship');
+      approx(a.speed, (5 - 2.6 * dt) * REEF_SLOW_MULT, 1e-4, 'PvP reef slows ship x0.5');
+      ok(a.speed < 5 * REEF_SLOW_MULT + 1e-9, 'PvP reef speed half');
+      let cooldownHits = 0;
+      for (let i = 0; i < 71; i++) {
+        a.x = r0.x;
+        a.z = r0.z;
+        b.x = r1.x;
+        b.z = r1.z;
+        cooldownHits += stepPvp(s, [neutral, neutral], dt).filter((e) => e.t === 'reef').length;
+      }
+      ok(cooldownHits === 0 && s.ships[0].hull === 85 && s.ships[1].hull === 85, 'PvP reef cooldown blocks damage for 1.2 s');
+      a.x = r0.x;
+      a.z = r0.z;
+      b.x = r1.x;
+      b.z = r1.z;
+      const after = stepPvp(s, [neutral, neutral], dt);
+      ok(after.filter((e) => e.t === 'reef').length === 2 && s.ships[0].hull === 70 && s.ships[1].hull === 70, 'PvP reef hits again after 1.2 s cooldown');
+    }
+    const drawReef = toLive(11, { playerHull: 15, enemyHull: 15 });
+    const rr0 = drawReef.reefs[0];
+    const rr1 = drawReef.reefs[1];
+    if (rr0 && rr1) {
+      drawReef.ships[0].x = rr0.x;
+      drawReef.ships[0].z = rr0.z;
+      drawReef.ships[1].x = rr1.x;
+      drawReef.ships[1].z = rr1.z;
+      stepPvp(drawReef, [neutral, neutral], dt);
+      ok(drawReef.outcome !== null && drawReef.outcome.winner === null && drawReef.outcome.reason === 'sunk', 'PvP simultaneous reef death is draw');
+      ok(drawReef.ships[0].dead && drawReef.ships[1].dead, 'PvP both dead on reef draw');
+    }
+  }
+
+  // Lightning: paired current-position telegraph/strike, dodge, two rounds, simultaneous kill draw.
+  {
+    const s = makePvp(1);
+    let firstWarn: { tick: number; zones: { x: number; z: number; radius: number; timer: number; slot: number }[] } | null = null;
+    let firstStrike: { tick: number; event: PvpEvent } | null = null;
+    let secondWarnTick = 0;
+    let secondStrike: PvpEvent | null = null;
+    let strikeCount = 0;
+    for (let i = 0; i < 4000; i++) {
+      const ev = stepPvp(s, [neutral, neutral], dt);
+      for (const e of ev) {
+        if (e.t === 'lightningWarn') {
+          if (!firstWarn) firstWarn = { tick: s.tick, zones: e.zones.map((z) => ({ ...z })) };
+          else secondWarnTick = s.tick;
+        }
+        if (e.t === 'lightningStrike') {
+          strikeCount++;
+          if (!firstStrike) {
+            firstStrike = { tick: s.tick, event: e };
+            ok(s.ships[0].hull === 80 && s.ships[1].hull === 80, 'PvP lightning damages both hulls 20 simultaneously');
+            ok(s.ships[0].reloadPort === LIGHTNING_RELOAD_PENALTY && s.ships[0].reloadStar === LIGHTNING_RELOAD_PENALTY, 'PvP lightning reload penalty slot0');
+            ok(s.ships[1].reloadPort === LIGHTNING_RELOAD_PENALTY && s.ships[1].reloadStar === LIGHTNING_RELOAD_PENALTY, 'PvP lightning reload penalty slot1');
+            ok(s.lightning.roundsDone === 1 && s.lightning.nextAtTick !== null, 'PvP lightning advances to second round');
+          } else {
+            secondStrike = e;
+            ok(s.ships[0].hull === 60 && s.ships[1].hull === 60, 'PvP second lightning round damages both again');
+            ok(s.lightning.roundsDone === 2 && s.lightning.nextAtTick === null, 'PvP lightning stops after 2 rounds');
+          }
+        }
+      }
+    }
+    ok(firstWarn !== null && firstStrike !== null, 'PvP lightning warn and strike occur');
+    ok(strikeCount === 2 && secondStrike !== null && s.tick === 4000 && s.lightning.roundsDone === 2, 'PvP no third lightning round');
+    if (secondStrike && secondStrike.t === 'lightningStrike') {
+      ok(secondStrike.round === 2 && secondStrike.tick === 1725, 'PvP second strike event carries round 2 and strike tick');
+    }
+    if (firstWarn && firstStrike) {
+      ok(firstWarn.tick === 713 && firstStrike.tick === 881, 'PvP lightning schedule seeded and 2.8 s telegraph');
+      ok(firstStrike.tick - firstWarn.tick === 168, 'PvP lightning strike 168 ticks after warn');
+      ok(firstWarn.zones.length === 2, 'PvP lightning warns 2 zones');
+      ok(firstWarn.zones[0]?.slot === 0 && firstWarn.zones[1]?.slot === 1, 'PvP lightning zones paired by slot');
+      approx(firstWarn.zones[0]?.x ?? NaN, 0, 1e-9, 'PvP zone0 at slot0 x');
+      approx(firstWarn.zones[0]?.z ?? NaN, -55, 1e-9, 'PvP zone0 at slot0 z');
+      approx(firstWarn.zones[1]?.x ?? NaN, 0, 1e-9, 'PvP zone1 at slot1 x');
+      approx(firstWarn.zones[1]?.z ?? NaN, 55, 1e-9, 'PvP zone1 at slot1 z');
+      ok(firstWarn.zones.every((z) => z.radius === LIGHTNING_RADIUS && z.timer === LIGHTNING_TELEGRAPH), 'PvP lightning zones same radius/telegraph');
+      ok(secondWarnTick === 1557, 'PvP second lightning warn uses seeded gap');
+      const st = firstStrike.event;
+      if (st.t === 'lightningStrike') {
+        ok(st.zones.length === 2, 'PvP strike reports both zones');
+        ok(st.hitSlots[0] && st.hitSlots[1], 'PvP lightning hits both stationary ships');
+        ok(st.damage[0] === 20 && st.damage[1] === 20, 'PvP strike damage pair 20/20');
+        ok(st.reloadPenalty === LIGHTNING_RELOAD_PENALTY, 'PvP strike reload penalty 2');
+        ok(st.round === 1 && st.tick === firstStrike.tick, 'PvP strike event carries round and tick');
+      }
+    }
+
+    for (const mode of ['slot1Away', 'bothAway'] as const) {
+      const d = makePvp(1);
+      let warned = false;
+      for (let i = 0; i < 900 && !warned; i++) {
+        const ev = stepPvp(d, [neutral, neutral], dt);
+        if (ev.some((e) => e.t === 'lightningWarn')) {
+          warned = true;
+          if (mode === 'slot1Away') {
+            d.ships[1].x = 200;
+            d.ships[1].z = 200;
+          } else {
+            d.ships[0].x = -200;
+            d.ships[0].z = -200;
+            d.ships[1].x = 200;
+            d.ships[1].z = 200;
+          }
+          let strike: PvpEvent | null = null;
+          for (let j = 0; j < 200 && !strike; j++) {
+            const ev2 = stepPvp(d, [neutral, neutral], dt);
+            strike = ev2.find((e) => e.t === 'lightningStrike') ?? null;
+          }
+          ok(strike !== null && strike.t === 'lightningStrike', `PvP lightning strike occurs in ${mode}`);
+          if (strike && strike.t === 'lightningStrike') {
+            if (mode === 'slot1Away') {
+              ok(strike.hitSlots[0] && !strike.hitSlots[1], 'PvP lightning dodge: slot0 hit, slot1 safe');
+              ok(strike.damage[0] === 20 && strike.damage[1] === 0, 'PvP lightning dodge damage per slot');
+              ok(d.ships[0].hull === 80 && d.ships[1].hull === 100, 'PvP dodge hulls');
+              ok(d.ships[0].reloadPort === 2 && d.ships[0].reloadStar === 2, 'PvP hit ship gets reload penalty');
+              ok(d.ships[1].reloadPort === 0 && d.ships[1].reloadStar === 0, 'PvP safe ship gets no reload penalty');
+            } else {
+              ok(!strike.hitSlots[0] && !strike.hitSlots[1], 'PvP both dodge lightning');
+              ok(strike.damage[0] === 0 && strike.damage[1] === 0, 'PvP both dodge zero damage');
+              ok(d.ships[0].hull === 100 && d.ships[1].hull === 100, 'PvP dodge keeps full hulls');
+            }
+          }
+        }
+      }
+      ok(warned, `PvP lightning warn occurs in ${mode}`);
+    }
+
+    const drawLit = makePvp(1, { playerHull: 20, enemyHull: 20 });
+    let litOutcome = false;
+    for (let i = 0; i < 1000 && !litOutcome; i++) {
+      stepPvp(drawLit, [neutral, neutral], dt);
+      if (drawLit.outcome) litOutcome = true;
+    }
+    ok(drawLit.outcome !== null && drawLit.outcome.winner === null && drawLit.outcome.reason === 'sunk', 'PvP simultaneous lightning death is draw');
+    ok(drawLit.outcome?.tick === 881 && drawLit.ships[0].dead && drawLit.ships[1].dead, 'PvP lightning draw at strike tick');
+    ok(pvpOutcomeWire(drawLit.outcome)?.winner === 'draw', 'PvP lightning draw maps wire draw');
+  }
+
+  // Outcome atomicity, timeout, endPvp helper, wire mapping.
+  {
+    const draw = toLive(1, { hazards: false, playerHull: 1, enemyHull: 1 });
+    broadside(draw, 26);
+    const ev = stepPvp(draw, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    ok(ev.filter((e) => e.t === 'fired').length === 2, 'PvP draw scenario both volleys fired');
+    let drawOutcome = false;
+    for (let i = 0; i < 120 && !drawOutcome; i++) {
+      stepPvp(draw, [neutral, neutral], dt);
+      if (draw.outcome) drawOutcome = true;
+    }
+    ok(draw.outcome !== null && draw.outcome.winner === null && draw.outcome.reason === 'sunk', 'PvP simultaneous shell death is draw');
+    ok(draw.outcome?.tick === 105 && draw.ships[0].dead && draw.ships[1].dead, 'PvP simultaneous shells resolve same tick');
+    const wireDraw = pvpOutcomeWire(draw.outcome);
+    ok(wireDraw?.winner === 'draw' && wireDraw.reason === 'sunk' && wireDraw.tick === 105, 'PvP draw wire map');
+
+    const win1 = toLive(1, { hazards: false, playerHull: 6, enemyHull: 100 });
+    broadside(win1, 26);
+    stepPvp(win1, [{ throttle: 0, rudder: 0, fire: 'tap' }, { throttle: 0, rudder: 0, fire: 'tap' }], dt);
+    for (let i = 0; i < 120 && !win1.outcome; i++) stepPvp(win1, [neutral, neutral], dt);
+    ok(win1.outcome !== null && win1.outcome.winner === 1 && win1.outcome.reason === 'sunk', 'PvP single shell death gives other slot win');
+    ok(win1.outcome?.tick === 105, 'PvP sunk win tick');
+    const wireGuest = pvpOutcomeWire(win1.outcome);
+    ok(wireGuest?.winner === 'guest' && wireGuest.reason === 'sunk', 'PvP slot1 win maps wire guest');
+
+    // Hazard death and shell death on the same tick resolve to a draw (no early outcome).
+    {
+      const atomic = toLive(11, { playerHull: 15, enemyHull: 6 });
+      const reef0 = atomic.reefs[0];
+      const b = atomic.ships[1];
+      b.x = 0;
+      b.z = 0;
+      b.yaw = 0;
+      b.speed = 0;
+      stepPvp(atomic, [neutral, neutral], dt);
+      if (reef0) {
+        const a = atomic.ships[0];
+        a.x = reef0.x;
+        a.z = reef0.z;
+        a.speed = 0;
+        a.hull = 15;
+        b.hull = 6;
+        atomic.shells.push({ x: 0, y: b.y + 1.5, z: -3, vx: 0, vy: 0, vz: 12, owner: 'player', damage: 6, age: 0 });
+        const evAtomic = stepPvp(atomic, [neutral, neutral], dt);
+        ok(evAtomic.some((e) => e.t === 'reef' && e.slot === 0), 'PvP atomic tick emits reef kill slot0');
+        ok(evAtomic.some((e) => e.t === 'hit' && e.targetSlot === 1), 'PvP atomic tick shell kills slot1');
+        ok(atomic.outcome !== null && atomic.outcome.winner === null && atomic.outcome.reason === 'sunk', 'PvP hazard+shell same-tick deaths draw');
+        ok(atomic.outcome?.tick === 92 && atomic.ships[0].dead && atomic.ships[1].dead, 'PvP atomic draw at same tick');
+      }
+    }
+
+    // Final live tick: shell damage applies before timeout compares hulls.
+    {
+      const fin = toLive(9, { hazards: false, playerHull: 100, enemyHull: 95 });
+      const fa = fin.ships[0];
+      const fb = fin.ships[1];
+      fa.x = -13;
+      fa.z = 0;
+      fa.yaw = 0;
+      fa.speed = 0;
+      fb.x = 13;
+      fb.z = 0;
+      fb.yaw = Math.PI;
+      fb.speed = 0;
+      stepPvp(fin, [neutral, neutral], dt);
+      fin.tick = PVP_COUNTDOWN_TICKS + PVP_MAX_FIGHT_TICKS - 1;
+      fin.timeLeftMs = Math.round(PVP_TIME_LIMIT_MS - ((PVP_MAX_FIGHT_TICKS - 1) * 1000) / 60);
+      fin.shells.push({ x: -13, y: fa.y + 1.5, z: -3, vx: 0, vy: 0, vz: 12, owner: 'enemy', damage: 10, age: 0 });
+      const evFin = stepPvp(fin, [neutral, neutral], dt);
+      ok(evFin.some((e) => e.t === 'hit' && e.targetSlot === 0 && e.damage === 10), 'PvP final live tick shell damage lands');
+      ok(fin.ships[0].hull === 90 && fin.ships[1].hull === 95, 'PvP final live tick hulls updated before timeout');
+      ok(fin.outcome !== null && fin.outcome.winner === 1 && fin.outcome.reason === 'timeout' && fin.outcome.tick === 6090, 'PvP final-tick shell flips timeout winner');
+      ok(fin.timeLeftMs === 0, 'PvP final-tick timeout clock clamps to 0');
+    }
+
+    const tdraw = makePvp(9, { hazards: false });
+    for (let i = 0; i < 6100; i++) stepPvp(tdraw, [neutral, neutral], dt);
+    ok(tdraw.outcome !== null && tdraw.outcome.winner === null && tdraw.outcome.reason === 'timeout', 'PvP equal-hull timeout is draw');
+    ok(tdraw.outcome?.tick === 6090 && tdraw.tick === 6100 && tdraw.timeLeftMs === 0, 'PvP timeout tick 6090, timeLeft clamps 0');
+    const held = tdraw.outcome;
+    stepPvp(tdraw, [{ throttle: 1, rudder: 1, fire: 'tap' }, { throttle: 1, rudder: 1, fire: 'tap' }], dt);
+    ok(tdraw.outcome === held && tdraw.timeLeftMs === 0, 'PvP outcome immutable and clock frozen after terminal');
+    ok(tdraw.ships[0].x === 0 && tdraw.ships[0].z === -55, 'PvP no combat/movement after outcome');
+    const wireTimeoutDraw = pvpOutcomeWire(tdraw.outcome);
+    ok(wireTimeoutDraw?.winner === 'draw' && wireTimeoutDraw.reason === 'timeout' && wireTimeoutDraw.tick === 6090, 'PvP timeout draw wire map');
+
+    const tw0 = makePvp(9, { hazards: false, playerHull: 90, enemyHull: 80 });
+    const tw1 = makePvp(9, { hazards: false, playerHull: 80, enemyHull: 90 });
+    for (let i = 0; i < 6100; i++) {
+      stepPvp(tw0, [neutral, neutral], dt);
+      stepPvp(tw1, [neutral, neutral], dt);
+    }
+    ok(tw0.outcome?.winner === 0 && tw0.outcome.reason === 'timeout', 'PvP timeout higher hull wins slot0');
+    ok(tw1.outcome?.winner === 1 && tw1.outcome.reason === 'timeout', 'PvP timeout higher hull wins slot1');
+    ok(pvpOutcomeWire(tw0.outcome)?.winner === 'host' && pvpOutcomeWire(tw1.outcome)?.winner === 'guest', 'PvP timeout wire host/guest');
+    ok(pvpOutcomeWire(null) === null, 'PvP null outcome wire null');
+
+    const end = toLive(3, { hazards: false });
+    end.lightning.zones.push({ x: 0, z: 0, radius: 12, timer: 1, slot: 0 });
+    ok(endPvp(end, 1, 'surrender') === true, 'PvP endPvp surrender accepted');
+    ok(end.outcome !== null && end.outcome.winner === 1 && end.outcome.reason === 'surrender' && end.outcome.tick === 90, 'PvP endPvp sets outcome at current tick');
+    ok(end.lightning.zones.length === 0, 'PvP endPvp clears lightning zones');
+    ok(endPvp(end, 0, 'disconnect') === false && end.outcome?.winner === 1, 'PvP endPvp first outcome wins');
+    const e2 = toLive(3, { hazards: false });
+    ok(endPvp(e2, null, 'disconnect') === false && e2.outcome === null, 'PvP endPvp rejects draw disconnect');
+    ok(endPvp(e2, null, 'idle') === false && e2.outcome === null, 'PvP endPvp rejects draw idle');
+    ok(endPvp(e2, null, 'surrender') === false && e2.outcome === null, 'PvP endPvp rejects draw surrender');
+    ok(endPvp(e2, 2 as unknown as 0, 'sunk') === false && e2.outcome === null, 'PvP endPvp rejects bad winner slot');
+    ok(endPvp(e2, 0, 'bogus' as unknown as 'sunk') === false && e2.outcome === null, 'PvP endPvp rejects bad reason');
+    ok(endPvp(e2, 0, 'disconnect') === true && e2.outcome?.winner === 0, 'PvP endPvp disconnect takes surviving slot');
+    const e3 = toLive(3, { hazards: false });
+    ok(endPvp(e3, null, 'timeout') === true && e3.outcome?.winner === null, 'PvP endPvp allows draw timeout');
+    const bob = toLive(1, { hazards: false });
+    ok(endPvp(bob, 0, 'sunk'), 'PvP post-outcome buoyancy fixture');
+    const bobY = bob.ships[0].y;
+    const bobX = bob.ships[0].x;
+    stepPvp(bob, [neutral, neutral], dt);
+    ok(Number.isFinite(bob.ships[0].y) && Math.abs(bob.ships[0].y - bobY) > 1e-9, 'PvP post-outcome advances buoyancy');
+    ok(bob.ships[0].x === bobX && bob.ships[0].z === -55, 'PvP post-outcome keeps ship position');
+  }
+
+  // Determinism, JSON round-trip, mirror symmetry (10 fixed scenarios), snapshot/event budgets.
+  {
+    const scripted = (i: number, fireTicks: number[], fire: 'tap' | 'double' = 'tap'): [PvpInput, PvpInput] => {
+      const live = i >= 90;
+      const f = live && fireTicks.includes(i) ? fire : null;
+      return [
+        { throttle: 0.7, rudder: i > 200 && i < 300 ? 1 : 0, fire: f },
+        { throttle: 0.4, rudder: i > 250 && i < 350 ? -1 : 0, fire: f },
+      ];
+    };
+    const runFresh = (seed: number, ticks: number, fireTicks: number[]) => {
+      const s = makePvp(seed, { hazards: true });
+      broadside(s, 26);
+      const events: PvpEvent[] = [];
+      for (let i = 0; i < ticks; i++) events.push(...stepPvp(s, scripted(i, fireTicks), dt));
+      return { state: s, events };
+    };
+    const r1 = runFresh(77, 600, [120, 260]);
+    const r2 = runFresh(77, 600, [120, 260]);
+    ok(JSON.stringify(r1.state) === JSON.stringify(r2.state), 'PvP fresh runs same seed/inputs identical state');
+    ok(JSON.stringify(r1.events) === JSON.stringify(r2.events), 'PvP fresh runs same seed/inputs identical events');
+    ok(r1.events.some((e) => e.t === 'fired') && r1.events.some((e) => e.t === 'hit' || e.t === 'splash'), 'PvP determinism script emits combat events');
+
+    const mid = makePvp(77, { hazards: true });
+    broadside(mid, 26);
+    for (let i = 0; i < 600; i++) stepPvp(mid, scripted(i, [120, 260]), dt);
+    const clone = JSON.parse(JSON.stringify(mid)) as PvpState;
+    ok(!('waves' in clone), 'PvP state has no waves cache field');
+    const contA: PvpEvent[] = [];
+    const contB: PvpEvent[] = [];
+    for (let i = 600; i < 900; i++) {
+      contA.push(...stepPvp(mid, scripted(i, [620]), dt));
+      contB.push(...stepPvp(clone, scripted(i, [620]), dt));
+    }
+    ok(JSON.stringify(mid) === JSON.stringify(clone), 'PvP JSON round-trip at tick 600 continues identical');
+    ok(JSON.stringify(contA) === JSON.stringify(contB), 'PvP JSON round-trip events identical');
+    ok(finiteTree(mid) && finiteTree(contA), 'PvP determinism state/events finite');
+
+    // Mirror transform: rotate 180 deg, swap slots/streams/zones/shells/reefs, swap inputs.
+    const q = (n: number): number => (Math.abs(n) < 5e-7 ? 0 : Math.round(n * 1e6) / 1e6);
+    const mirrorState = (s: PvpState): PvpState => {
+      const swapSide = (side: 'player' | 'enemy'): 'player' | 'enemy' => (side === 'player' ? 'enemy' : 'player');
+      const rotShip = (sh: PvpState['ships'][number], slot: 0 | 1) => ({
+        ...sh,
+        side: slot === 0 ? ('player' as const) : ('enemy' as const),
+        x: -sh.x,
+        z: -sh.z,
+        yaw: wrapAngle(sh.yaw + Math.PI),
+      });
+      return {
+        seed: s.seed,
+        tick: s.tick,
+        rngState: {
+          ship: [s.rngState.ship[1], s.rngState.ship[0]],
+          hazards: s.rngState.hazards,
+          lightning: s.rngState.lightning,
+        },
+        ships: [rotShip(s.ships[1], 0), rotShip(s.ships[0], 1)],
+        shells: s.shells.map((sh) => ({ ...sh, owner: swapSide(sh.owner), x: -sh.x, z: -sh.z, vx: -sh.vx, vz: -sh.vz })).reverse(),
+        reefs: s.reefs.map((r) => ({ ...r, x: -r.x, z: -r.z })).reverse(),
+        lightning: {
+          nextAtTick: s.lightning.nextAtTick,
+          nextGapTicks: s.lightning.nextGapTicks,
+          zones: s.lightning.zones
+            .map((z) => ({ ...z, slot: (1 - z.slot) as 0 | 1, x: -z.x, z: -z.z }))
+            .sort((a, b) => a.slot - b.slot),
+          roundsDone: s.lightning.roundsDone,
+        },
+        outcome: s.outcome
+          ? {
+              ...s.outcome,
+              winner: s.outcome.winner === 0 ? 1 : s.outcome.winner === 1 ? 0 : null,
+            }
+          : null,
+        timeLeftMs: s.timeLeftMs,
+        reefCooldown: [s.reefCooldown[1], s.reefCooldown[0]],
+      };
+    };
+    const canonState = (s: PvpState): string =>
+      JSON.stringify({
+        seed: s.seed,
+        tick: s.tick,
+        rngState: s.rngState,
+        ships: s.ships.map((sh) => ({
+          side: sh.side,
+          x: q(sh.x),
+          y: q(sh.y),
+          z: q(sh.z),
+          yaw: q(sh.yaw),
+          speed: q(sh.speed),
+          throttle: q(sh.throttle),
+          rudder: q(sh.rudder),
+          hull: q(sh.hull),
+          hullMax: q(sh.hullMax),
+          reloadPort: q(sh.reloadPort),
+          reloadStar: q(sh.reloadStar),
+          pitch: q(sh.pitch),
+          roll: q(sh.roll),
+          dead: sh.dead,
+          sinkT: q(sh.sinkT),
+        })),
+        shells: s.shells
+          .map((sh) =>
+            JSON.stringify({
+              owner: sh.owner,
+              x: q(sh.x),
+              y: q(sh.y),
+              z: q(sh.z),
+              vx: q(sh.vx),
+              vy: q(sh.vy),
+              vz: q(sh.vz),
+              damage: q(sh.damage),
+              age: q(sh.age),
+            }),
+          )
+          .sort(),
+        reefs: s.reefs.map((r) => JSON.stringify({ x: q(r.x), z: q(r.z), radius: q(r.radius), height: q(r.height) })).sort(),
+        lightning: {
+          nextAtTick: s.lightning.nextAtTick,
+          nextGapTicks: s.lightning.nextGapTicks,
+          roundsDone: s.lightning.roundsDone,
+          zones: s.lightning.zones
+            .map((z) => JSON.stringify({ x: q(z.x), z: q(z.z), radius: q(z.radius), timer: q(z.timer), slot: z.slot }))
+            .sort(),
+        },
+        outcome: s.outcome,
+        timeLeftMs: s.timeLeftMs,
+        reefCooldown: [q(s.reefCooldown[0]), q(s.reefCooldown[1])],
+      });
+    const mirrorEvent = (e: PvpEvent): PvpEvent => {
+      const swapSlot = (slot: 0 | 1): 0 | 1 => (1 - slot) as 0 | 1;
+      const swapSide = (side: 'player' | 'enemy'): 'player' | 'enemy' => (side === 'player' ? 'enemy' : 'player');
+      switch (e.t) {
+        case 'fired':
+          return { ...e, slot: swapSlot(e.slot), x: -e.x, z: -e.z };
+        case 'hit':
+          return { ...e, slot: swapSlot(e.slot), targetSlot: swapSlot(e.targetSlot), x: -e.x, z: -e.z };
+        case 'splash':
+          return { ...e, slot: swapSlot(e.slot), x: -e.x, z: -e.z };
+        case 'reef':
+          return { ...e, slot: swapSlot(e.slot), x: -e.x, z: -e.z };
+        case 'reefShellHit':
+          return { ...e, slot: swapSlot(e.slot), x: -e.x, z: -e.z };
+        case 'lightningWarn':
+          return {
+            ...e,
+            zones: e.zones.map((z) => ({ ...z, slot: swapSlot(z.slot), x: -z.x, z: -z.z })).sort((a, b) => a.slot - b.slot),
+          };
+        case 'lightningStrike':
+          return {
+            ...e,
+            hitSlots: [e.hitSlots[1], e.hitSlots[0]],
+            damage: [e.damage[1], e.damage[0]],
+            zones: e.zones.map((z) => ({ ...z, slot: swapSlot(z.slot), x: -z.x, z: -z.z })).sort((a, b) => a.slot - b.slot),
+          };
+      }
+      // Unreachable exhaustive helper, keep side swap referenced for future event kinds.
+      void swapSide;
+    };
+    const canonEvent = (e: PvpEvent): string => {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(e)) {
+        if (typeof v === 'number') out[k] = q(v);
+        else if (Array.isArray(v)) {
+          out[k] = v.map((x) =>
+            typeof x === 'number' ? q(x) : x && typeof x === 'object' && 'x' in x ? { ...(x as object), x: q((x as { x: number }).x), z: q((x as { z: number }).z), radius: q((x as { radius: number }).radius), timer: q((x as { timer: number }).timer) } : x,
+          );
+        } else out[k] = v;
+      }
+      return JSON.stringify(out);
+    };
+    const mirrorScenario = (name: string, seed: number, ticks: number, inputs: (i: number) => [PvpInput, PvpInput], setup?: (s: PvpState) => void): void => {
+      const A = makePvp(seed, name === 'lightning' || name === 'reef' ? {} : { hazards: false });
+      setup?.(A);
+      const B = mirrorState(A);
+      let mismatch = '';
+      let outcomeEvents = 0;
+      for (let i = 0; i < ticks && !mismatch; i++) {
+        const [in0, in1] = inputs(i);
+        const evA = stepPvp(A, [in0, in1], dt);
+        const evB = stepPvp(B, [in1, in0], dt);
+        if (canonState(A) !== canonState(mirrorState(B))) mismatch = `state tick ${A.tick}`;
+        const ea = evA.map(canonEvent).sort();
+        const eb = evB.map(mirrorEvent).map(canonEvent).sort();
+        if (JSON.stringify(ea) !== JSON.stringify(eb)) mismatch = `events tick ${A.tick}`;
+        outcomeEvents += evA.length + evB.length;
+      }
+      ok(mismatch === '', `PvP mirror 180+swap ${name} matches (${mismatch || 'ok'})`);
+      if (A.seed === 1 && name === 'draw') ok(A.outcome?.winner === null && B.outcome?.winner === null, 'PvP mirror draw outcome symmetric');
+      if (name === 'timeout') ok(A.outcome !== null && B.outcome !== null && A.outcome.reason === 'timeout' && B.outcome.reason === 'timeout', 'PvP mirror timeout outcome');
+      if (name === 'fire' || name === 'double' || name === 'rake') ok(outcomeEvents > 0, `PvP mirror ${name} emits events`);
+    };
+    mirrorScenario('idle', 1, 300, () => [neutral, neutral]);
+    mirrorScenario('thrust', 2, 400, () => [{ throttle: 1, rudder: 0 }, { throttle: 1, rudder: 0 }]);
+    mirrorScenario('turn', 3, 400, (i) => [{ throttle: 0.8, rudder: i < 200 ? 1 : -1 }, { throttle: 0.6, rudder: i < 200 ? -1 : 1 }]);
+    mirrorScenario('fire', 1, 400, (i) => scripted(i, [120, 220]), (s) => broadside(s, 26));
+    mirrorScenario('double', 4, 500, (i) => scripted(i, [100, 300], 'double'), (s) => broadside(s, 28));
+    mirrorScenario(
+      'rake',
+      1,
+      300,
+      (i) => [{ throttle: 0, rudder: 0, fire: i === 90 ? 'tap' : null }, neutral],
+      (s) => {
+        const a = s.ships[0];
+        const b = s.ships[1];
+        a.x = 0;
+        a.z = 0;
+        a.yaw = 0;
+        a.speed = 0;
+        a.reloadPort = 0;
+        a.reloadStar = 0;
+        b.x = 50;
+        b.z = 0;
+        b.yaw = Math.PI / 2;
+        b.speed = 0;
+        b.reloadPort = 0;
+        b.reloadStar = 0;
+      },
+    );
+    mirrorScenario('reef', 11, 200, () => [neutral, neutral], (s) => {
+      const [r0, r1] = s.reefs;
+      if (r0 && r1) {
+        s.ships[0].x = r0.x;
+        s.ships[0].z = r0.z;
+        s.ships[0].speed = 5;
+        s.ships[1].x = r1.x;
+        s.ships[1].z = r1.z;
+        s.ships[1].speed = 5;
+      }
+    });
+    mirrorScenario('lightning', 1, 1000, () => [neutral, neutral]);
+    mirrorScenario('draw', 1, 200, (i) => [{ throttle: 0, rudder: 0, fire: i === 90 ? 'tap' : null }, { throttle: 0, rudder: 0, fire: i === 90 ? 'tap' : null }], (s) => {
+      broadside(s, 26);
+      s.ships[0].hull = 1;
+      s.ships[1].hull = 1;
+    });
+    mirrorScenario('timeout', 9, 6100, () => [neutral, neutral]);
+
+    // Snapshot/event worst-case budgets from an active mid-game state.
+    const midSize = JSON.stringify(mid).length;
+    const evSize = JSON.stringify(contA).length;
+    ok(midSize <= 4096, `PvP snapshot size <= 4 KB (${midSize} B)`);
+    ok(evSize <= 8192, `PvP event batch size <= 8 KB (${evSize} B)`);
+  }
+
+  // Fuzz 2x300 seeds x 600 ticks + 8 seeds x 6000 ticks: finite, bounded, deterministic.
+  {
+    let maxSnap = 0;
+    let maxEvents = 0;
+    const fuzzInputs = (seed: number, i: number, run: number): [PvpInput, PvpInput] => {
+      const r = mulberry32((seed * 2654435761 + i * 40503 + run * 17) >>> 0);
+      const rand = (n: number) => Math.floor(r() * n);
+      const mk = (): PvpInput => {
+        const roll = rand(100);
+        if (roll === 0) return { throttle: Number.NaN, rudder: Number.POSITIVE_INFINITY, fire: 'bogus' as unknown as null };
+        if (roll === 1) return null as unknown as PvpInput;
+        const froll = rand(100);
+        const fire: PvpInput['fire'] = froll < 3 ? 'tap' : froll < 5 ? 'double' : froll < 8 ? null : null;
+        return { throttle: rand(101) / 100, rudder: rand(201) / 100 - 1, fire };
+      };
+      return [mk(), mk()];
+    };
+    const validate = (s: PvpState, ev: PvpEvent[], label: string): void => {
+      ok(finiteTree(s) && finiteTree(ev), `${label} finite`);
+      for (const ship of s.ships) {
+        ok(ship.hull >= 0 && ship.hull <= 100, `${label} hull bounds`);
+        ok(ship.reloadPort >= 0 && ship.reloadStar >= 0, `${label} reload bounds`);
+        ok(Math.hypot(ship.x, ship.z) <= ARENA_RADIUS + 1e-6, `${label} ship arena bounds`);
+        ok(ship.speed >= 0 && ship.speed <= SHIP_SPEED_MAX + 1e-6, `${label} ship speed bounds`);
+        ok(ship.yaw >= -Math.PI - 1e-9 && ship.yaw <= Math.PI + 1e-9, `${label} yaw wrapped`);
+      }
+      ok(s.rngState.ship.every((v) => Number.isInteger(v) && v >= 0 && v <= 0xffffffff), `${label} rng ship uint32`);
+      ok(Number.isInteger(s.rngState.hazards) && s.rngState.hazards >= 0 && s.rngState.hazards <= 0xffffffff, `${label} rng hazards uint32`);
+      ok(Number.isInteger(s.rngState.lightning) && s.rngState.lightning >= 0 && s.rngState.lightning <= 0xffffffff, `${label} rng lightning uint32`);
+      ok(s.timeLeftMs >= 0 && s.timeLeftMs <= PVP_TIME_LIMIT_MS, `${label} timeLeft bounds`);
+      if (s.outcome) {
+        ok(s.outcome.winner === 0 || s.outcome.winner === 1 || s.outcome.winner === null, `${label} outcome winner`);
+        ok(['sunk', 'timeout', 'surrender', 'disconnect', 'idle'].includes(s.outcome.reason), `${label} outcome reason`);
+        ok(s.outcome.tick >= 0 && s.outcome.tick <= s.tick, `${label} outcome tick`);
+      }
+      for (const sh of s.shells) {
+        ok(Math.hypot(sh.x, sh.z) <= ARENA_RADIUS + 501 && sh.age <= 8 + 1 / 60, `${label} shell bounds`);
+      }
+    };
+
+    for (let seed = 1; seed <= 300; seed++) {
+      const states: PvpState[] = [];
+      const eventLogs: string[] = [];
+      for (let run = 0; run < 2; run++) {
+        const s = makePvp(seed);
+        const events: PvpEvent[] = [];
+        for (let i = 0; i < 600; i++) {
+          const ev = stepPvp(s, fuzzInputs(seed, i, 0), dt);
+          events.push(...ev);
+          const evBytes = JSON.stringify(ev).length;
+          if (evBytes > maxEvents) maxEvents = evBytes;
+          if (i % 30 === 29) validate(s, ev, `PvP fuzz seed ${seed} run ${run} tick ${i}`);
+        }
+        validate(s, [], `PvP fuzz final seed ${seed}`);
+        const snapBytes = JSON.stringify(s).length;
+        if (snapBytes > maxSnap) maxSnap = snapBytes;
+        states.push(s);
+        eventLogs.push(JSON.stringify(events));
+      }
+      if (seed % 25 === 0) {
+        ok(JSON.stringify(states[0]) === JSON.stringify(states[1]), `PvP fuzz deterministic state seed ${seed}`);
+        ok(eventLogs[0] === eventLogs[1], `PvP fuzz deterministic events seed ${seed}`);
+      }
+    }
+    ok(maxSnap <= 4096, `PvP fuzz worst snapshot <= 4 KB (${maxSnap} B)`);
+    ok(maxEvents <= 8192, `PvP fuzz worst events frame <= 8 KB (${maxEvents} B)`);
+
+    for (const seed of [1, 2, 3, 7, 42, 777, 12345, 2147483646]) {
+      const s = makePvp(seed);
+      for (let i = 0; i < 6000; i++) {
+        const ev = stepPvp(s, fuzzInputs(seed, i, 9), dt);
+        const snapBytes = JSON.stringify(s).length;
+        if (snapBytes > maxSnap) maxSnap = snapBytes;
+        const evBytes = JSON.stringify(ev).length;
+        if (evBytes > maxEvents) maxEvents = evBytes;
+        if (i % 600 === 599) validate(s, ev, `PvP long fuzz seed ${seed} tick ${i}`);
+      }
+      validate(s, [], `PvP long fuzz final seed ${seed}`);
+    }
+    ok(maxSnap <= 4096, `PvP long fuzz snapshot <= 4 KB (${maxSnap} B)`);
+    ok(maxEvents <= 8192, `PvP long fuzz events frame <= 8 KB (${maxEvents} B)`);
+    console.log(`O3 fuzz budgets: max snapshot ${maxSnap} B, max events ${maxEvents} B`);
+  }
+
+  // Perspective helpers: mapping, HUD, result copy, render adapter, lightning zones.
+  {
+    const p0 = perspectiveFor(0);
+    const p1 = perspectiveFor(1);
+    ok(p0.localSlot === 0 && p0.localSide === 'player' && p0.selfSlot === 0 && p0.foeSlot === 1, 'perspective host maps slot0/self');
+    ok(p1.localSlot === 1 && p1.localSide === 'enemy' && p1.selfSlot === 1 && p1.foeSlot === 0, 'perspective guest maps slot1/self');
+    ok(renderSideFor(0, 0) === 'player' && renderSideFor(0, 1) === 'enemy', 'renderSide host');
+    ok(renderSideFor(1, 1) === 'player' && renderSideFor(1, 0) === 'enemy', 'renderSide guest');
+    ok(perspectiveFor(1).selfSlot === 1 && perspectiveFor(0).foeSlot === 1, 'perspective self/foe slots');
+
+    const s = toLive(5, { hazards: false });
+    s.ships[0].hull = 30;
+    s.ships[1].hull = 31;
+    s.ships[0].reloadPort = 1.25;
+    s.ships[1].reloadStar = 2.5;
+    s.ships[0].x = -10;
+    s.ships[1].x = 20;
+    const h0 = hudModel(s, 0);
+    const h1 = hudModel(s, 1);
+    ok(h0.self.slot === 0 && h0.self.label === 'You' && h0.foe.slot === 1 && h0.foe.label === 'Rival', 'HUD host labels self/foe');
+    ok(h1.self.slot === 1 && h1.self.label === 'You' && h1.foe.slot === 0 && h1.foe.label === 'Rival', 'HUD guest labels self/foe');
+    ok(h0.self.hull === 30 && h0.foe.hull === 31 && h1.self.hull === 31 && h1.foe.hull === 30, 'HUD hull swaps with perspective');
+    ok(h0.self.lowHull === true && h0.foe.lowHull === false && h1.foe.lowHull === true && h1.self.lowHull === false, 'HUD lowHull is per slot');
+    approx(h0.self.reloadPort, 1.25, 1e-12, 'HUD self reload port');
+    approx(h0.foe.reloadStar, 2.5, 1e-12, 'HUD foe reload star');
+    ok(h0.timeLeftMs === s.timeLeftMs && h0.outcome === null, 'HUD time/outcome');
+    const deadShip = makePvp(5, { hazards: false });
+    deadShip.ships[0].hull = 20;
+    deadShip.ships[0].dead = true;
+    ok(hudModel(deadShip, 0).self.lowHull === false && hudModel(deadShip, 0).self.dead === true, 'HUD dead ship is not low-hull');
+
+    const rcRun = resultCopy(null, 0);
+    ok(rcRun.kind === 'running' && rcRun.title === '', 'resultCopy running');
+    const sunk0 = { winner: 0 as const, reason: 'sunk' as const, tick: 100 };
+    const rcWin = resultCopy(sunk0, 0);
+    const rcLose = resultCopy(sunk0, 1);
+    ok(rcWin.kind === 'win' && rcWin.title === 'VICTORY' && rcWin.detail === 'RIVAL SHIP SUNK', 'resultCopy host sunk win copy');
+    ok(rcLose.kind === 'lose' && rcLose.title === 'DEFEAT' && rcLose.detail === 'YOUR SHIP SANK', 'resultCopy guest sunk lose copy');
+    const drawSunk = resultCopy({ winner: null, reason: 'sunk', tick: 100 }, 0);
+    ok(drawSunk.kind === 'draw' && drawSunk.title === 'DRAW', 'resultCopy sunk draw');
+    const drawTimeout = resultCopy({ winner: null, reason: 'timeout', tick: 100 }, 1);
+    ok(drawTimeout.kind === 'draw' && drawTimeout.title === 'DRAW' && drawTimeout.detail === 'TIME EXPIRED', 'resultCopy timeout draw');
+    const winTimeout = resultCopy({ winner: 1, reason: 'timeout', tick: 100 }, 1);
+    const loseTimeout = resultCopy({ winner: 1, reason: 'timeout', tick: 100 }, 0);
+    ok(winTimeout.kind === 'win' && winTimeout.title === 'VICTORY' && winTimeout.detail === 'TIME EXPIRED', 'resultCopy timeout win');
+    ok(loseTimeout.kind === 'lose' && loseTimeout.title === 'DEFEAT' && loseTimeout.detail === 'TIME EXPIRED', 'resultCopy timeout lose');
+    const surrender = resultCopy({ winner: 0, reason: 'surrender', tick: 100 }, 1);
+    ok(surrender.kind === 'lose' && surrender.title === 'DEFEAT', 'resultCopy forfeit lose');
+
+    const ra = toLive(1, { hazards: false });
+    broadside(ra, 26);
+    stepPvp(ra, [{ throttle: 0, rudder: 0, fire: 'tap' }, neutral], dt);
+    ra.ships[0].hull = 75;
+    ra.ships[1].hull = 50;
+    ra.ships[0].reloadPort = 3.5;
+    ra.ships[1].reloadStar = 4.5;
+    const beforeState = JSON.stringify(ra);
+    const r0 = toRenderDuel(ra, 0, 0.5);
+    const r1 = toRenderDuel(ra, 1, 0.5);
+    ok(JSON.stringify(ra) === beforeState, 'toRenderDuel never mutates sim state');
+    ok(ra.ships[0].side === 'player' && ra.ships[1].side === 'enemy', 'toRenderDuel never swaps ShipState.side');
+    ok(r0.player.side === 'player' && r0.player.hull === 75 && r0.player.x === ra.ships[0].x, 'render host player is slot0');
+    ok(r0.enemy.side === 'enemy' && r0.enemy.hull === 50 && r0.enemy.x === ra.ships[1].x, 'render host enemy is slot1');
+    ok(r1.player.side === 'player' && r1.player.hull === 50 && r1.player.x === ra.ships[1].x, 'render guest player is slot1');
+    ok(r1.enemy.side === 'enemy' && r1.enemy.hull === 75 && r1.enemy.x === ra.ships[0].x, 'render guest enemy is slot0');
+    approx(r0.player.reloadPort, 3.5, 1e-12, 'render host self reload');
+    approx(r1.player.reloadStar, 4.5, 1e-12, 'render guest self reload');
+    ok(r0.shells.length === 4 && r0.shells.every((sh) => sh.owner === 'player'), 'render host shell owners map to player');
+    ok(r1.shells.length === 4 && r1.shells.every((sh) => sh.owner === 'enemy'), 'render guest shell owners map to enemy');
+    ok(r0.player !== ra.ships[0] && r0.enemy !== ra.ships[1], 'toRenderDuel clones ships');
+    ok(r0.reefs === ra.reefs && r0.ampScale === PVP_AMP_SCALE && r0.enemyFuse === -1, 'render adapter carries reefs/amp/fuse');
+    ok(r0.outcome === null && r0.outcomeT === 0 && r1.outcome === null, 'render adapter running outcome');
+    ok(r0.hand === STANDARD_PLAYER_HANDLING && r0.playerCasual === false && r0.grace === 0, 'render adapter PvP rules fields');
+    approx(r0.t, ra.tick / 60, 1e-12, 'render adapter time from sim tick');
+    approx(r0.runT, Math.max(0, ra.tick - 90) / 60, 1e-12, 'render adapter runT from live ticks');
+
+    const outState = toLive(2, { hazards: false });
+    ok(endPvp(outState, 0, 'sunk'), 'perspective outcome fixture slot0 win');
+    const o0 = toRenderDuel(outState, 0, 1.25);
+    const o1 = toRenderDuel(outState, 1, 1.25);
+    ok(o0.outcome === 'win' && o1.outcome === 'lose', 'render outcome maps host win/guest lose');
+    approx(o0.outcomeT, 1.25, 1e-12, 'render outcomeT passthrough');
+    const outState1 = toLive(2, { hazards: false });
+    ok(endPvp(outState1, 1, 'sunk'), 'perspective outcome fixture slot1 win');
+    ok(toRenderDuel(outState1, 0, 0).outcome === 'lose' && toRenderDuel(outState1, 1, 0).outcome === 'win', 'render outcome maps slot1 win');
+    const outDraw = toLive(2, { hazards: false });
+    ok(endPvp(outDraw, null, 'sunk'), 'perspective outcome fixture draw');
+    ok(toRenderDuel(outDraw, 0, 0).outcome !== null && toRenderDuel(outDraw, 1, 0).outcome !== null, 'render draw outcome non-null for both perspectives');
+    ok(resultCopy(outDraw.outcome, 0).kind === 'draw' && resultCopy(outDraw.outcome, 1).kind === 'draw', 'draw persists in resultCopy both perspectives');
+
+    const plainStateForZone = (): PvpState => {
+      const z = toLive(1, { hazards: false });
+      z.lightning.zones.push({ x: 7, z: 7, radius: 12, timer: 2, slot: 1 });
+      return z;
+    };
+    const lit = makePvp(1);
+    let litWarn = false;
+    for (let i = 0; i < 900 && !litWarn; i++) {
+      litWarn = stepPvp(lit, [neutral, neutral], dt).some((e) => e.t === 'lightningWarn');
+    }
+    ok(litWarn && lit.lightning.zones.length === 2, 'perspective lightning fixture has two zones');
+    const lr0 = toRenderDuel(lit, 0, 0);
+    const lr1 = toRenderDuel(lit, 1, 0);
+    const lz0 = lr0.lightning.zone;
+    const lz1 = lr1.lightning.zone;
+    ok(lz0 !== null && lz0.target === 'player', 'render host primary zone targets local player');
+    ok(lz1 !== null && lz1.target === 'player', 'render guest primary zone targets local player');
+    approx(lz0?.x ?? NaN, 0, 1e-9, 'render host zone x');
+    approx(lz0?.z ?? NaN, -55, 1e-9, 'render host zone z at self');
+    approx(lz1?.x ?? NaN, 0, 1e-9, 'render guest zone x');
+    approx(lz1?.z ?? NaN, 55, 1e-9, 'render guest zone z at self');
+    const ex0 = extraRenderZones(lit, 0);
+    const ex1 = extraRenderZones(lit, 1);
+    ok(ex0.length === 1 && ex0[0]?.slot === 1 && ex1.length === 1 && ex1[0]?.slot === 0, 'extraRenderZones maps the foe zone per perspective');
+    const lone = JSON.parse(JSON.stringify(plainStateForZone())) as PvpState;
+    ok(lone.lightning.zones.length === 1 && lone.lightning.zones[0]?.slot === 1, 'lone foe zone fixture');
+    const loneHost = toRenderDuel(lone, 0, 0);
+    ok(loneHost.lightning.zone !== null && loneHost.lightning.zone.target === 'enemy' && loneHost.lightning.zone.x === 7, 'lone foe zone drawn once as host primary');
+    ok(extraRenderZones(lone, 0).length === 0 && extraRenderZones(lone, 1).length === 0, 'lone foe zone is never duplicated as extra');
+    const plain = toLive(1, { hazards: false });
+    ok(toRenderDuel(plain, 0, 0).lightning.zone === null && extraRenderZones(plain, 0).length === 0, 'render no zone when idle');
+  }
+
+  // Purity static scan for O3 pure modules.
+  {
+    const root = new URL('../', import.meta.url);
+    const files = ['src/sim/pvp.ts', 'src/sim/duelShared.ts', 'src/render/perspective.ts'];
+    const forbidden = [
+      /\bwindow\b/,
+      /\bdocument\b/,
+      /\blocalStorage\b/,
+      /Date\.now/,
+      /Math\.random/,
+      /\bperformance\b/,
+      /fetch\s*\(/,
+      /from\s+['"][^'"]*\/net\//,
+      /from\s+['"][^'"]*\/render\//,
+      /from\s+['"]three['"]/,
+      /\bconsole\./,
+    ];
+    for (const rel of files) {
+      const text = readFileSync(new URL(rel, root), 'utf8');
+      for (const re of forbidden) ok(!re.test(text), `O3 purity: ${rel} must not match ${re}`);
+    }
+    const pvpSrc = readFileSync(new URL('src/sim/pvp.ts', root), 'utf8');
+    ok(pvpSrc.includes("'./duelShared.ts'") && !pvpSrc.includes('../net/'), 'O3 purity: pvp imports only sim leaves');
+    const perspectiveSrc = readFileSync(new URL('src/render/perspective.ts', root), 'utf8');
+    ok(!/from\s+['"]three['"]/.test(perspectiveSrc) && !/\bwindow\b|\bdocument\b/.test(perspectiveSrc), 'O3 purity: perspective has no three/DOM');
+    const duelSharedSrc = readFileSync(new URL('src/sim/duelShared.ts', root), 'utf8');
+    ok(!/fireBroadside|updateAi|makeDuel\b|updateHazards|updateShells|CINDER/.test(duelSharedSrc), 'O3 purity: duelShared keeps only leaf helpers');
+
+    const quickMainSrc = readFileSync(new URL('src/quickMain.ts', root), 'utf8');
+    const quickHtml = readFileSync(new URL('quick.html', root), 'utf8');
+    const quickImports = [...quickMainSrc.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1] ?? '').sort();
+    ok(
+      JSON.stringify(quickImports) === JSON.stringify(['./render/perspective.ts', './render/scene.ts', './sim/pvp.ts', './sim/waves.ts']),
+      `O3 harness imports only renderer/perspective/pvp/waves (${quickImports.join(',')})`,
+    );
+    ok(!/duelMain|duelBoot|selfcheck|\/net\//.test(quickMainSrc), 'O3 harness does not import duelMain/duelBoot/selfcheck/net');
+    ok(!/innerHTML|localStorage|fetch\s*\(|WebSocket|XMLHttpRequest|sendBeacon|eval\s*\(/.test(quickMainSrc), 'O3 harness avoids unsafe DOM/network/storage APIs');
+    ok(
+      quickMainSrc.includes('stepPvp(') &&
+        quickMainSrc.includes('toRenderDuel(') &&
+        quickMainSrc.includes('updateDuel(') &&
+        quickMainSrc.includes('extraRenderZones(') &&
+        quickMainSrc.includes('hudModel(') &&
+        quickMainSrc.includes('resultCopy('),
+      'O3 harness wires sim, perspective, renderer and HUD',
+    );
+    ok(
+      /delta > 250/.test(quickMainSrc) && /ticks < 4/.test(quickMainSrc) && /STEP_MS = 1000 \/ 60/.test(quickMainSrc),
+      'O3 harness fixed 60 Hz loop with 4-tick catch-up and >250 ms backlog drop',
+    );
+    ok(
+      /queueFire/.test(quickMainSrc) && /e\.repeat/.test(quickMainSrc) && /pointercancel/.test(quickMainSrc) && /addEventListener\('blur', clearInputs\)/.test(quickMainSrc),
+      'O3 harness fire edges ignore key repeat and release on pointercancel/blur',
+    );
+    ok(
+      /KeyW/.test(quickMainSrc) && /ArrowUp/.test(quickMainSrc) && /KeyF/.test(quickMainSrc) && /KeyG/.test(quickMainSrc) && /Enter/.test(quickMainSrc),
+      'O3 harness keyboard mappings for both local streams',
+    );
+    ok(/touch-action:\s*none/.test(quickHtml) && /env\(safe-area-inset/.test(quickHtml) && /name="viewport"/.test(quickHtml), 'O3 harness html mobile viewport/safe-area/touch rules');
+    ok(/<script type="module" src="\/src\/quickMain\.ts"><\/script>/.test(quickHtml) && !/https?:\/\//.test(quickHtml), 'O3 harness html loads only local module, no external URLs');
+    const viteCfg = readFileSync(new URL('vite.config.ts', root), 'utf8');
+    ok(!/quick/i.test(viteCfg), 'O3 quick harness is not a Vite build input');
+    for (const page of ['index.html', 'mobile.html', 'duel.html', 'run.html']) {
+      const pageSrc = readFileSync(new URL(page, root), 'utf8');
+      ok(!/quick\.html|quickMain/.test(pageSrc), `O3 ${page} has no link to quick harness`);
+    }
+  }
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);
