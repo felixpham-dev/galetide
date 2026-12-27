@@ -1,0 +1,1408 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
+import {
+  CLIENT_END_MS,
+  COUNTDOWN_TICKS,
+  DEFAULT_CONFIG,
+  GUEST_INPUT_STALE_TICKS,
+  LOBBY_BUCKET,
+  MATCH_CAP_TICKS,
+  MAX_INPUT_BYTES,
+  PROTOCOL_VERSION,
+  QUEUE_CAP,
+  RELAX_AFTER_MS,
+  ROOM_BUCKET,
+  RULESET_HASH,
+  SNAPSHOT_TARGET_BYTES,
+  TICK_HZ,
+  TOKEN_TTL_S,
+  normalizeRegion,
+  parseMode,
+  type NetConfig,
+} from '../src/net/config.ts';
+import {
+  CLOSE_CODES,
+  byteLength,
+  createInputTracker,
+  ingestInput,
+  parseIn,
+  parseJsonFrame,
+  round3,
+  takeInputForTick,
+  validateEv,
+  validateLobbyClientMsg,
+  validateLobbyServerMsg,
+  validateRoomClientMsg,
+  validateRoomServerMsg,
+  validateSnap,
+  type InMsg,
+} from '../src/net/protocol.ts';
+import {
+  decodeBase64Url,
+  encodeBase64Url,
+  encodeTokenProtocols,
+  parseTokenProtocols,
+  signToken,
+  verifyToken,
+} from '../src/net/tokens.ts';
+import { emptyLobbyState, reduceLobby, type LobbyCtx, type LobbyEvent, type LobbyState } from '../src/net/lobbyCore.ts';
+import { emptyRoomState, reduceRoom, type RoomCtx, type RoomState } from '../src/net/roomCore.ts';
+import { initialSessionState, mapCloseCode, reduceSession, toNetDebug, type SessionEvent, type SessionState } from '../src/net/sessionFsm.ts';
+
+const RUN_START = performance.now();
+let assertions = 0;
+function ok(cond: unknown, msg: string): void {
+  assertions++;
+  assert.ok(cond, msg);
+}
+function eq<T>(actual: T, expected: T, msg: string): void {
+  assertions++;
+  assert.deepEqual(actual, expected, msg);
+}
+function fail(res: { ok: boolean }, msg: string): void {
+  assertions++;
+  assert.equal(res.ok, false, msg);
+}
+
+// ---------- config ----------
+{
+  ok(PROTOCOL_VERSION === 1, 'config: protocol version');
+  ok(RULESET_HASH === 'quick-v1', 'config: ruleset');
+  ok(parseMode(undefined) === 'stop', 'config: missing mode fails closed to stop');
+  ok(parseMode('bogus') === 'stop', 'config: invalid mode fails closed to stop');
+  ok(parseMode(' ON ') === 'on', 'config: mode on parsed');
+  ok(parseMode('drain') === 'drain', 'config: mode drain parsed');
+  ok(parseMode('stop') === 'stop', 'config: mode stop parsed');
+  eq(normalizeRegion(' vn '), 'VN', 'config: region normalized');
+  eq(normalizeRegion('XX'), 'XX', 'config: unknown region kept');
+  eq(normalizeRegion('T1'), 'XX', 'config: T1 region becomes unknown');
+  eq(normalizeRegion(''), 'XX', 'config: empty region unknown');
+  eq(normalizeRegion(123), 'XX', 'config: non-string region unknown');
+  eq(DEFAULT_CONFIG.queueCap, 200, 'config: queue cap 200');
+  eq(DEFAULT_CONFIG.maxQueuePolls, 2, 'config: max queue polls 2');
+  eq(TICK_HZ, 60, 'config: named TICK_HZ export');
+  eq(COUNTDOWN_TICKS, 90, 'config: named COUNTDOWN_TICKS export');
+  eq(MATCH_CAP_TICKS, 6000, 'config: named MATCH_CAP_TICKS export');
+  eq(GUEST_INPUT_STALE_TICKS, 30, 'config: named GUEST_INPUT_STALE_TICKS export');
+  eq(RELAX_AFTER_MS, 15000, 'config: named RELAX_AFTER_MS export');
+  eq(CLIENT_END_MS, 45000, 'config: named CLIENT_END_MS export');
+  eq(MAX_INPUT_BYTES, 512, 'config: named MAX_INPUT_BYTES export');
+  eq(SNAPSHOT_TARGET_BYTES, 4096, 'config: named SNAPSHOT_TARGET_BYTES export');
+  eq(TOKEN_TTL_S, 60, 'config: named TOKEN_TTL_S export');
+  eq(QUEUE_CAP, 200, 'config: named QUEUE_CAP export');
+  eq(LOBBY_BUCKET.capacity, 5, 'config: lobby bucket capacity');
+  eq(ROOM_BUCKET.refillPerSec, 25, 'config: room bucket refill');
+  eq(CLOSE_CODES.version, 4001, 'config: close code map version');
+  eq(CLOSE_CODES.rate, 4004, 'config: close code map rate');
+}
+
+// ---------- protocol: parse & validators ----------
+{
+  eq(byteLength('€'), 3, 'protocol: utf8 byte length');
+  eq(round3(1.23456), 1.235, 'protocol: round3');
+  ok(Object.is(round3(-0), 0), 'protocol: round3 -0 becomes 0');
+  eq(round3(Number.NaN), 0, 'protocol: round3 NaN safety');
+
+  const good = parseJsonFrame('{"v":1,"t":"poll"}', 1024);
+  ok(good.ok, 'protocol: plain JSON object accepted');
+  fail(parseJsonFrame('[1,2]', 1024), 'protocol: array rejected');
+  fail(parseJsonFrame('{', 1024), 'protocol: invalid JSON rejected');
+  fail(parseJsonFrame(new ArrayBuffer(4), 1024), 'protocol: binary frame rejected');
+  const big = parseJsonFrame('{"x":"' + 'a'.repeat(1100) + '"}', 1024);
+  fail(big, 'protocol: oversize rejected');
+  if (!big.ok) {
+    eq(big.code, 1009, 'protocol: oversize uses 1009');
+    eq(big.reason, 'too_big', 'protocol: oversize reason');
+  }
+  const multi = parseJsonFrame('{"x":"' + '€'.repeat(400) + '"}', 1024);
+  fail(multi, 'protocol: multibyte UTF-8 byte cap');
+
+  const hello = validateLobbyClientMsg({ v: 1, t: 'hello', rulesetHash: 'quick-v1' });
+  ok(hello.ok, 'protocol: valid lobby hello');
+  ok(validateLobbyClientMsg({ v: 1, t: 'poll' }).ok, 'protocol: valid lobby poll');
+  ok(validateLobbyClientMsg({ v: 1, t: 'bye' }).ok, 'protocol: valid lobby bye');
+  const badV = validateLobbyClientMsg({ v: 2, t: 'poll' });
+  fail(badV, 'protocol: bad version rejected');
+  if (!badV.ok) eq(badV.code, 4001, 'protocol: bad version close code');
+  const badRs = validateLobbyClientMsg({ v: 1, t: 'hello', rulesetHash: 'old' });
+  fail(badRs, 'protocol: bad ruleset rejected');
+  if (!badRs.ok) eq(badRs.code, 4001, 'protocol: bad ruleset close code');
+  fail(validateLobbyClientMsg({ v: 1, t: 'poll', extra: 1 }), 'protocol: unknown lobby field rejected');
+  fail(validateLobbyClientMsg(JSON.parse('{"v":1,"t":"poll","__proto__":{"x":1}}')), 'protocol: __proto__ field rejected');
+  fail(validateLobbyClientMsg({ v: 1, t: 'hello' }), 'protocol: missing lobby field rejected');
+
+  const inMsg: InMsg = { v: 1, t: 'in', seq: 1, throttle: 0.5, rudder: -1 };
+  ok(validateRoomClientMsg('guest', inMsg).ok, 'protocol: valid guest input');
+  fail(validateRoomClientMsg('host', inMsg), 'protocol: host cannot send input');
+  fail(validateRoomClientMsg('guest', { ...inMsg, throttle: 1.1 }), 'protocol: throttle above 1 rejected');
+  fail(validateRoomClientMsg('guest', { ...inMsg, rudder: -1.1 }), 'protocol: rudder below -1 rejected');
+  fail(validateRoomClientMsg('guest', { ...inMsg, throttle: Number.NaN }), 'protocol: NaN rejected');
+  fail(validateRoomClientMsg('guest', { ...inMsg, seq: -1 }), 'protocol: negative seq rejected');
+  fail(validateRoomClientMsg('guest', { ...inMsg, fire: 'tap' }), 'protocol: fire without fireSeq rejected');
+  fail(validateRoomClientMsg('guest', { ...inMsg, fireSeq: 1 }), 'protocol: fireSeq without fire rejected');
+  fail(validateRoomClientMsg('guest', { ...inMsg, fire: 'tap', fireSeq: 0 }), 'protocol: nonpositive fireSeq rejected');
+  const fireIn = validateRoomClientMsg('guest', { ...inMsg, fire: 'double', fireSeq: 2 });
+  ok(fireIn.ok, 'protocol: valid fire edge input');
+  fail(validateRoomClientMsg('guest', { ...inMsg, extra: 1 }), 'protocol: extra input field rejected');
+
+  const ship = {
+    x: 1, y: 2, z: 3, yaw: 0.5, speed: 4, throttle: 0.5, rudder: 0, hull: 100,
+    reloadPort: 0, reloadStar: 0, dead: false, sinkT: 0,
+  };
+  const snap = {
+    v: 1, t: 'snap', tick: 10, ackIn: 3, ships: [ship, { ...ship, x: 9 }], shells: [],
+    outcome: null, timeLeftMs: 99000,
+  };
+  ok(validateRoomClientMsg('host', snap).ok, 'protocol: valid host snapshot');
+  fail(validateRoomClientMsg('guest', snap), 'protocol: guest cannot send snapshot');
+  fail(validateRoomClientMsg('host', { ...snap, ships: [ship] }), 'protocol: snapshot ships length');
+  fail(validateRoomClientMsg('host', { ...snap, tick: -1 }), 'protocol: snapshot negative tick');
+  fail(validateRoomClientMsg('host', { ...snap, timeLeftMs: 1.5 }), 'protocol: snapshot non-int time');
+  fail(validateRoomClientMsg('host', { ...snap, outcome: { winner: 'nobody', reason: 'sunk', tick: 1 } }), 'protocol: snapshot bad outcome');
+  ok(
+    validateRoomClientMsg('host', { ...snap, outcome: { winner: 'host', reason: 'sunk', tick: 10 } }).ok,
+    'protocol: valid snapshot outcome',
+  );
+  ok(
+    validateRoomClientMsg('host', {
+      v: 1, t: 'ev', evSeq: 1, tick: 5, events: [{ type: 'fired', owner: 0, x: 1.5 }],
+    }).ok,
+    'protocol: valid event batch',
+  );
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ev', evSeq: 0, tick: 5, events: [{}] }), 'protocol: evSeq positive');
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ev', evSeq: 1, tick: 5, events: [] }), 'protocol: empty events rejected');
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ev', evSeq: 1, tick: 5, events: [{ x: Infinity }] }), 'protocol: nonfinite event rejected');
+
+  ok(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'ready', loaded: true }).ok, 'protocol: guest ready');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'ready', loaded: false }), 'protocol: ready requires loaded true');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0 }), 'protocol: guest cannot start');
+  ok(
+    validateRoomClientMsg('host', {
+      v: 1, t: 'ctrl', c: 'start', seed: 42, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0,
+    }).ok,
+    'protocol: host start',
+  );
+  const badStart = validateRoomClientMsg('host', {
+    v: 1, t: 'ctrl', c: 'start', seed: 42, rulesetHash: 'old', tick: 0, countdownTicks: 90, hostSlot: 0,
+  });
+  fail(badStart, 'protocol: start bad ruleset');
+  if (!badStart.ok) eq(badStart.code, 4001, 'protocol: start bad ruleset code');
+  ok(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'ping', id: 1, ts: 123 }).ok, 'protocol: guest ping');
+  ok(validateRoomClientMsg('host', { v: 1, t: 'ctrl', c: 'pong', id: 1, ts: 123 }).ok, 'protocol: host pong');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'hello' }), 'protocol: ctrl hello removed');
+
+  ok(validateLobbyServerMsg({ v: 1, t: 'queued', region: 'VN', relaxAfterMs: 15000, maxWaitMs: 45000 }).ok, 'protocol: queued valid');
+  const VALID_TOKEN = 'A'.repeat(20) + '.' + 'B'.repeat(43);
+  ok(
+    validateLobbyServerMsg({
+      v: 1, t: 'matched', roomId: 'A'.repeat(22), role: 'host', token: VALID_TOKEN,
+      relayPath: '/ws/room', peerRegion: 'US', seed: 123, rulesetHash: 'quick-v1',
+    }).ok,
+    'protocol: matched valid',
+  );
+  fail(
+    validateLobbyServerMsg({
+      v: 1, t: 'matched', roomId: 'A'.repeat(22), role: 'host', token: 'bad token with spaces',
+      relayPath: '/ws/room', peerRegion: 'US', seed: 123, rulesetHash: 'quick-v1',
+    }),
+    'protocol: matched rejects malformed token string',
+  );
+  ok(parseIn({ v: 1, t: 'in', seq: 1, throttle: 0.5, rudder: 0 }).ok, 'protocol: parseIn valid');
+  fail(parseIn({ v: 1, t: 'snap' }), 'protocol: parseIn rejects other type');
+  fail(parseIn({ t: 'in', seq: 1, throttle: 0, rudder: 0 }), 'protocol: parseIn missing v is field error');
+  ok(validateSnap(snap).ok, 'protocol: validateSnap export valid');
+  ok(validateEv({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [{ type: 'fired' }] }).ok, 'protocol: validateEv export valid');
+  fail(validateSnap({ ...snap, ships: [ship] }), 'protocol: validateSnap export rejects bad snap');
+  fail(validateLobbyClientMsg({ v: 1, t: 'poll', constructor: 1 }), 'protocol: constructor key rejected');
+  fail(validateLobbyClientMsg({ v: 1, t: 'poll', prototype: 1 }), 'protocol: prototype key rejected');
+  fail(validateLobbyClientMsg({ v: 1, t: 'bogus' }), 'protocol: unknown lobby type rejected');
+  fail(validateLobbyClientMsg({ t: 'poll' }), 'protocol: missing v is field error');
+  const miss = validateLobbyClientMsg({ t: 'poll' });
+  if (!miss.ok) eq(miss.code, 4003, 'protocol: missing v code 4003');
+  const sleepCap = parseJsonFrame('{"x":"' + 'a'.repeat(1016) + '"}', 1024);
+  ok(sleepCap.ok, 'protocol: exact 1024 byte frame accepted');
+  fail(parseJsonFrame('{"x":"' + 'a'.repeat(1017) + '"}', 1024), 'protocol: 1025 byte frame rejected');
+  fail(parseJsonFrame('null', 1024), 'protocol: null JSON rejected');
+  fail(parseJsonFrame('123', 1024), 'protocol: primitive JSON rejected');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'in', seq: 9007199254740992, throttle: 0, rudder: 0 }), 'protocol: unsafe int seq rejected');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'in', seq: 1, throttle: 0, rudder: 0, fire: 'tap', fireSeq: 1.5 }), 'protocol: fractional fireSeq rejected');
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 1, countdownTicks: 90, hostSlot: 0 }), 'protocol: start tick mismatch');
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 89, hostSlot: 0 }), 'protocol: start countdown mismatch');
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 1 }), 'protocol: start hostSlot mismatch');
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ctrl', c: 'finish', winner: 'host', reason: 'bad', tick: 1 }), 'protocol: finish bad reason');
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ctrl', c: 'finish', winner: 'host', reason: 'sunk', tick: -1 }), 'protocol: finish negative tick');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'ping', id: 0, ts: 1 }), 'protocol: ping id zero rejected');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'ping', id: 1, ts: Infinity }), 'protocol: ping infinite ts rejected');
+  fail(validateRoomClientMsg('host', { v: 1, t: 'ctrl', c: 'pong', id: 1, ts: 1, extra: true }), 'protocol: pong extra field rejected');
+  fail(validateRoomClientMsg('guest', { v: 2, t: 'in', seq: 1, throttle: 0, rudder: 0 }), 'protocol: room version mismatch rejected');
+  fail(validateRoomServerMsg({ v: 1, t: 'error', code: 'bogus', msg: 'x' }), 'protocol: server error bad code rejected');
+  fail(validateRoomServerMsg({ v: 1, t: 'error', code: 'busy', msg: 'x'.repeat(129) }), 'protocol: server error long msg rejected');
+  fail(validateRoomServerMsg({ v: 1, t: 'error', code: 'busy', msg: 'line\nbreak' }), 'protocol: server error nonprintable rejected');
+  fail(validateLobbyServerMsg({ v: 1, t: 'queued', region: 'VN', relaxAfterMs: 15001, maxWaitMs: 45000 }), 'protocol: queued relax mismatch rejected');
+  fail(validateLobbyServerMsg({ v: 1, t: 'queued', region: 'VN', relaxAfterMs: 15000, maxWaitMs: 45001 }), 'protocol: queued wait mismatch rejected');
+  fail(validateSnap({ ...snap, shells: Array.from({ length: 65 }, () => ({ x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, owner: 0, damage: 6, age: 0 })) }), 'protocol: too many shells rejected');
+  fail(validateSnap({ ...snap, shells: [{ x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, owner: 2, damage: 6, age: 0 }] }), 'protocol: bad shell owner rejected');
+  fail(validateSnap({ ...snap, lightning: Infinity }), 'protocol: nonfinite lightning rejected');
+  fail(validateSnap({ ...snap, lightning: 'bad' }), 'protocol: primitive lightning rejected');
+  ok(validateSnap({ ...snap, lightning: { phase: 1, strikes: [1, 2] } }).ok, 'protocol: finite lightning accepted');
+  fail(validateSnap({ ...snap, extra: 1 }), 'protocol: snapshot extra field rejected');
+  fail(validateSnap({ ...snap, outcome: { winner: 'host', reason: 'sunk', tick: -1 } }), 'protocol: outcome negative tick rejected');
+  fail(validateSnap({ ...snap, timeLeftMs: -1 }), 'protocol: negative timeLeftMs rejected');
+  fail(validateEv({ v: 1, t: 'ev', evSeq: 1, tick: 0, events: Array.from({ length: 65 }, () => ({})) }), 'protocol: too many events rejected');
+  fail(validateEv({ v: 1, t: 'ev', evSeq: 1, tick: -1, events: [{}] }), 'protocol: ev negative tick rejected');
+  fail(validateEv({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [JSON.parse('{"__proto__":1}')] }), 'protocol: ev dangerous key rejected');
+  ok(validateRoomServerMsg({ v: 1, t: 'peer', joined: true }).ok, 'protocol: peer valid');
+  ok(validateRoomServerMsg({ v: 1, t: 'ctrl', c: 'stop' }).ok, 'protocol: server stop valid');
+  fail(validateRoomServerMsg({ v: 1, t: 'ctrl', c: 'start' }), 'protocol: server ctrl start invalid');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'stop' }), 'protocol: client ctrl stop invalid');
+
+  let tracker = createInputTracker();
+  const base: InMsg = { v: 1, t: 'in', seq: 1, throttle: 0.5, rudder: 0.2 };
+  let ing = ingestInput(tracker, base, 10, DEFAULT_CONFIG);
+  ok(ing.accepted, 'input: first input accepted');
+  tracker = ing.tracker;
+  eq(tracker.ackIn, 1, 'input: ackIn tracks seq');
+  ing = ingestInput(tracker, { ...base, seq: 1, throttle: 0.9 }, 11, DEFAULT_CONFIG);
+  ok(!ing.accepted, 'input: duplicate seq rejected');
+  tracker = ing.tracker;
+  ing = ingestInput(tracker, { ...base, seq: 2, throttle: 1, fire: 'tap', fireSeq: 1 }, 12, DEFAULT_CONFIG);
+  ok(ing.accepted, 'input: fire edge accepted');
+  tracker = ing.tracker;
+  ing = ingestInput(tracker, { ...base, seq: 3, fire: 'tap', fireSeq: 1 }, 13, DEFAULT_CONFIG);
+  tracker = ing.tracker;
+  let tick = takeInputForTick(tracker, 14, DEFAULT_CONFIG);
+  eq(tick.command, { throttle: 0.5, rudder: 0.2, fire: 'tap' }, 'input: fire edge delivered once');
+  tracker = tick.tracker;
+  ing = ingestInput(tracker, { ...base, seq: 4, fire: 'double', fireSeq: 2 }, 14, DEFAULT_CONFIG);
+  ing = ingestInput(ing.tracker, { ...base, seq: 5, fire: 'tap', fireSeq: 3 }, 14, DEFAULT_CONFIG);
+  tracker = ing.tracker;
+  tick = takeInputForTick(tracker, 15, DEFAULT_CONFIG);
+  eq(tick.command.fire, 'double', 'input: queued fires keep order');
+  tracker = tick.tracker;
+  tick = takeInputForTick(tracker, 16, DEFAULT_CONFIG);
+  eq(tick.command.fire, 'tap', 'input: second queued fire delivered next tick');
+  tracker = tick.tracker;
+  tick = takeInputForTick(tracker, 14 + 30, DEFAULT_CONFIG);
+  eq(tick.command, { throttle: 0.5, rudder: 0.2, fire: null }, 'input: not stale at 30 ticks');
+  tick = takeInputForTick(tick.tracker, 14 + 31, DEFAULT_CONFIG);
+  eq(tick.command, { throttle: 0, rudder: 0, fire: null }, 'input: stale at 31 ticks neutralizes');
+  tracker = tick.tracker;
+  eq(takeInputForTick(tracker, 60, DEFAULT_CONFIG).ackIn, 5, 'input: ackIn persists while stale');
+}
+
+// ---------- tokens ----------
+const TEST_SECRET = 'o1-test-secret-0123456789abcdef';
+const TEST_ROOM = 'AAAAAAAAAAAAAAAAAAAAAA';
+const TEST_NONCE = 'BBBBBBBBBBBBBBBBBBBBBB';
+const TEST_NOW = 1700000000000;
+const GOLDEN =
+  'eyJ2IjoxLCJyIjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSIsInMiOiJoIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MDAwMDAwNjAsIm4iOiJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCIn0.yr8HGi30QMp4xEg6SdF7cUTkp4pR6yUFkUx8ASCat00';
+{
+  const b64Bytes = new Uint8Array([0, 1, 2, 250, 255]);
+  eq(Array.from(decodeBase64Url(encodeBase64Url(b64Bytes)) ?? []), Array.from(b64Bytes), 'token: base64url round-trip bytes');
+  eq(decodeBase64Url('AB'), null, 'token: noncanonical base64url rejected');
+  eq(decodeBase64Url('AA=='), null, 'token: padded base64url rejected');
+  eq(Array.from(decodeBase64Url('AAEC-v8') ?? []), [0, 1, 2, 250, 255], 'token: base64url decode bytes');
+  eq(decodeBase64Url('bad+char'), null, 'token: rejects non-base64url');
+  const token = await signToken(TEST_SECRET, { roomId: TEST_ROOM, role: 'h', nowMs: TEST_NOW, nonce: TEST_NONCE });
+  eq(token, GOLDEN, 'token: golden vector matches independent HMAC');
+  const ver = await verifyToken(TEST_SECRET, token, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+  ok(ver.ok, 'token: valid verify');
+  if (ver.ok) {
+    eq(ver.payload.v, 1, 'token: payload version');
+    eq(ver.payload.iat, 1700000000, 'token: iat');
+    eq(ver.payload.exp, 1700000060, 'token: exp');
+  }
+  const tampered = token.slice(0, -2) + (token.endsWith('AA') ? 'BB' : 'AA');
+  const vTamper = await verifyToken(TEST_SECRET, tampered, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+  ok(!vTamper.ok && vTamper.reason === 'bad_signature', 'token: tampered signature rejected');
+  const vRoom = await verifyToken(TEST_SECRET, token, { nowMs: TEST_NOW, roomId: 'OTHERROOM0000000000000', role: 'h' });
+  ok(!vRoom.ok && vRoom.reason === 'wrong_room', 'token: wrong room rejected');
+  const vRole = await verifyToken(TEST_SECRET, token, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'g' });
+  ok(!vRole.ok && vRole.reason === 'wrong_role', 'token: wrong role rejected');
+  const vEarly = await verifyToken(TEST_SECRET, token, { nowMs: (1700000000 - 1) * 1000, roomId: TEST_ROOM, role: 'h' });
+  ok(!vEarly.ok && vEarly.reason === 'not_yet_valid', 'token: not yet valid');
+  const vExpired = await verifyToken(TEST_SECRET, token, { nowMs: 1700000060 * 1000, roomId: TEST_ROOM, role: 'h' });
+  ok(!vExpired.ok && vExpired.reason === 'expired', 'token: expired at exp boundary');
+  const vLast = await verifyToken(TEST_SECRET, token, { nowMs: 1700000059 * 1000 + 999, roomId: TEST_ROOM, role: 'h' });
+  ok(vLast.ok, 'token: valid just before exp');
+  const vBadSecret = await verifyToken('', token, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+  ok(!vBadSecret.ok && vBadSecret.reason === 'bad_secret', 'token: empty secret rejected');
+  const vOld = await verifyToken('another-secret-0123456789abcdef', token, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+  ok(!vOld.ok && vOld.reason === 'bad_signature', 'token: wrong secret rejected');
+  for (const bad of ['', 'abc', 'a.b.c', token + '.x', token.replace('.', '..')]) {
+    const r = await verifyToken(TEST_SECRET, bad, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+    ok(!r.ok && r.reason === 'malformed', `token: malformed rejected (${bad.slice(0, 8)})`);
+  }
+  const shortTtl = await signToken(TEST_SECRET, { roomId: TEST_ROOM, role: 'g', nowMs: TEST_NOW, nonce: TEST_NONCE, ttlS: 30 });
+  const vTtl = await verifyToken(TEST_SECRET, shortTtl, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'g', ttlS: 60 });
+  ok(!vTtl.ok && vTtl.reason === 'bad_ttl', 'token: ttl mismatch rejected');
+  const protocols = encodeTokenProtocols(token);
+  eq(protocols, 'galetide-v1, galetide.tok.' + token, 'token: encode subprotocols');
+  const parsed = parseTokenProtocols(protocols);
+  ok(parsed.ok && parsed.token === token, 'token: parse subprotocols');
+  ok(!parseTokenProtocols('galetide.tok.' + token).ok, 'token: base protocol required');
+  ok(!parseTokenProtocols('galetide-v1, galetide.tok.a, galetide.tok.b').ok, 'token: duplicate token protocol rejected');
+  ok(!parseTokenProtocols('galetide-v1, galetide.tok.' + token + ', extra').ok, 'token: extra protocol rejected');
+}
+
+// ---------- lobby core ----------
+function lobbyIds(): LobbyCtx['makeIds'] {
+  let n = 0;
+  return {
+    roomId: () => 'R'.repeat(21) + String(n++),
+    nonce: () => 'N'.repeat(22),
+    seed: () => 0xfffffffe,
+  };
+}
+function lctx(now: number, mode: LobbyCtx['mode'] = 'on', config: NetConfig = DEFAULT_CONFIG): LobbyCtx {
+  return { now, config, mode, makeIds: lobbyIds() };
+}
+function lrun(state: LobbyState, ev: Parameters<typeof reduceLobby>[1], ctx: LobbyCtx) {
+  return reduceLobby(state, ev, ctx);
+}
+{
+  // cross-region preference: oldest VN pairs with US, not the younger VN
+  let s = emptyLobbyState();
+  s = lrun(s, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  s = lrun(s, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  s = lrun(s, { t: 'open', connId: 'b', region: 'VN' }, lctx(1000)).state;
+  s = lrun(s, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, lctx(1000)).state;
+  s = lrun(s, { t: 'open', connId: 'c', region: 'US' }, lctx(2000)).state;
+  const r = lrun(s, { t: 'hello', connId: 'c', v: 1, rulesetHash: 'quick-v1' }, lctx(2000));
+  eq(r.matches.length, 1, 'lobby: cross-region pair created');
+  eq([r.matches[0]?.hostConnId, r.matches[0]?.guestConnId], ['a', 'c'], 'lobby: oldest host pairs cross-region first');
+  eq(r.matches[0]?.seed, 0x7ffffffe, 'lobby: seed masked to 31 bits');
+  eq(r.matches[0]?.exp, 62, 'lobby: exp = floor(now/1000)+ttl (now 2000ms => 2+60)');
+  eq(r.matches[0]?.peerRegionHost, 'US', 'lobby: host sees guest region');
+  eq(r.state.entries['a']?.st, 'matched', 'lobby: host marked matched');
+  eq(r.state.entries['c']?.st, 'matched', 'lobby: guest marked matched');
+  eq(r.state.entries['b']?.st, 'queued', 'lobby: same-region younger stays queued');
+
+  // unknown is not cross-region; relax at exactly 15s
+  let u = emptyLobbyState();
+  u = lrun(u, { t: 'open', connId: 'a', region: 'XX' }, lctx(0)).state;
+  u = lrun(u, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  u = lrun(u, { t: 'open', connId: 'b', region: 'VN' }, lctx(1000)).state;
+  let ur = lrun(u, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, lctx(1000));
+  eq(ur.matches.length, 0, 'lobby: unknown is not treated as cross-region');
+  ur = lrun(ur.state, { t: 'poll', connId: 'a' }, lctx(14999));
+  eq(ur.matches.length, 0, 'lobby: no relax at 14999ms');
+  ur = lrun(ur.state, { t: 'poll', connId: 'a' }, lctx(15000));
+  eq(ur.matches.length, 1, 'lobby: relax at exactly 15000ms');
+
+  // same-region relax only at 15s, host earlier
+  let sr = emptyLobbyState();
+  sr = lrun(sr, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  sr = lrun(sr, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  sr = lrun(sr, { t: 'open', connId: 'b', region: 'VN' }, lctx(1000)).state;
+  sr = lrun(sr, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, lctx(1000)).state;
+  ok(lrun(sr, { t: 'poll', connId: 'b' }, lctx(14999)).matches.length === 0, 'lobby: same-region not before 15s');
+  const sm = lrun(sr, { t: 'poll', connId: 'b' }, lctx(15000));
+  eq(sm.matches.length, 1, 'lobby: same-region pairs at 15s via poll');
+  eq([sm.matches[0]?.hostConnId, sm.matches[0]?.guestConnId], ['a', 'b'], 'lobby: earlier entry is host');
+
+  // stale at 50s
+  let st = emptyLobbyState();
+  st = lrun(st, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  st = lrun(st, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  const stale = lrun(st, { t: 'poll', connId: 'a' }, lctx(50000));
+  ok(stale.state.entries['a'] === undefined, 'lobby: stale entry removed at 50s');
+  ok(stale.effects.some((e) => e.t === 'close' && e.code === 1000 && e.reason === 'stale'), 'lobby: stale close 1000');
+
+  // duplicate hello idempotent, poll limit, queue cap
+  let d = emptyLobbyState();
+  d = lrun(d, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  d = lrun(d, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  d = lrun(d, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(5000)).state;
+  eq(d.entries['a']?.joinedAt, 0, 'lobby: duplicate hello preserves joinedAt');
+  let p = lrun(d, { t: 'poll', connId: 'a' }, lctx(15000));
+  ok(p.effects.length === 0, 'lobby: poll 1 accepted');
+  p = lrun(p.state, { t: 'poll', connId: 'a' }, lctx(30000));
+  ok(p.effects.length === 0, 'lobby: poll 2 accepted');
+  p = lrun(p.state, { t: 'poll', connId: 'a' }, lctx(31000));
+  ok(p.effects.some((e) => e.t === 'close' && e.code === 4004), 'lobby: third poll rejected 4004');
+
+  const capCfg: NetConfig = { ...DEFAULT_CONFIG, queueCap: 2 };
+  let q = emptyLobbyState();
+  for (const id of ['a', 'b']) {
+    q = lrun(q, { t: 'open', connId: id, region: 'VN' }, lctx(0, 'on', capCfg)).state;
+    q = lrun(q, { t: 'hello', connId: id, v: 1, rulesetHash: 'quick-v1' }, lctx(0, 'on', capCfg)).state;
+  }
+  q = lrun(q, { t: 'open', connId: 'c', region: 'VN' }, lctx(0, 'on', capCfg)).state;
+  const qc = lrun(q, { t: 'hello', connId: 'c', v: 1, rulesetHash: 'quick-v1' }, lctx(0, 'on', capCfg));
+  ok(qc.effects.some((e) => e.t === 'send' && e.msg.t === 'error' && e.msg.code === 'busy'), 'lobby: queue cap sends busy error');
+  ok(qc.effects.some((e) => e.t === 'close' && e.code === 1013), 'lobby: queue cap closes 1013');
+  ok(qc.state.entries['c'] === undefined, 'lobby: overflow entry removed');
+
+  // matched capacity + matched TTL
+  let m = emptyLobbyState();
+  m = lrun(m, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  m = lrun(m, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  m = lrun(m, { t: 'open', connId: 'b', region: 'US' }, lctx(1000)).state;
+  m = lrun(m, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, lctx(1000)).state;
+  m = lrun(m, { t: 'open', connId: 'c', region: 'VN' }, lctx(2000)).state;
+  const mn = lrun(m, { t: 'hello', connId: 'c', v: 1, rulesetHash: 'quick-v1' }, lctx(2000));
+  ok(mn.effects.some((e) => e.t === 'send' && e.msg.t === 'queued'), 'lobby: matched entries do not block new queue');
+  const mAlive = lrun(mn.state, { t: 'open', connId: 'd', region: 'VN' }, lctx(1000 + DEFAULT_CONFIG.matchedTtlMs - 1));
+  eq(mAlive.state.entries['a']?.st, 'matched', 'lobby: matched entry alive at TTL-1');
+  const mttl = lrun(mn.state, { t: 'poll', connId: 'a' }, lctx(1000 + DEFAULT_CONFIG.matchedTtlMs));
+  ok(mttl.effects.some((e) => e.t === 'close' && e.connId === 'a' && e.reason === 'stale'), 'lobby: matched TTL sweep');
+
+  // lobby rate bucket: capacity 5, refill 1/s (open is free)
+  let lb = emptyLobbyState();
+  lb = lrun(lb, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  lb = lrun(lb, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  for (let i = 0; i < 4; i++) {
+    const h = lrun(lb, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0));
+    ok(h.effects.some((e) => e.t === 'send' && e.msg.t === 'queued'), 'lobby: bucket has tokens ' + (4 - i));
+    lb = h.state;
+  }
+  const lbOver = lrun(lb, { t: 'poll', connId: 'a' }, lctx(0));
+  ok(lbOver.effects.some((e) => e.t === 'close' && e.code === 4004 && e.reason === 'rate'), 'lobby: bucket empty rejects 4004');
+  const lbRefill = lrun(lb, { t: 'poll', connId: 'a' }, lctx(1000));
+  ok(lbRefill.effects.length === 0 && lbRefill.state.entries['a']?.polls === 1, 'lobby: bucket refills 1 token after 1s');
+
+  // mode drain/stop & invalid version/ruleset
+  let md = emptyLobbyState();
+  md = lrun(md, { t: 'open', connId: 'a', region: 'VN' }, lctx(0, 'drain')).state;
+  const mdH = lrun(md, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0, 'drain'));
+  ok(mdH.effects.some((e) => e.t === 'close' && e.code === 1012), 'lobby: drain rejects queue');
+  ok(mdH.effects.some((e) => e.t === 'send' && e.msg.t === 'error' && e.msg.code === 'unavailable'), 'lobby: drain error frame');
+  let bv = emptyLobbyState();
+  bv = lrun(bv, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  const bvr = lrun(bv, { t: 'hello', connId: 'a', v: 2, rulesetHash: 'quick-v1' }, lctx(0));
+  ok(bvr.effects.some((e) => e.t === 'close' && e.code === 4001), 'lobby: version mismatch 4001');
+  const brr = lrun(bv, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'old' }, lctx(0));
+  ok(brr.effects.some((e) => e.t === 'close' && e.code === 4001), 'lobby: ruleset mismatch 4001');
+
+  // bye/close and tile-break host tie
+  let bye = emptyLobbyState();
+  bye = lrun(bye, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  bye = lrun(bye, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  const by = lrun(bye, { t: 'bye', connId: 'a' }, lctx(1000));
+  ok(by.effects.some((e) => e.t === 'close' && e.code === 1000 && e.reason === 'bye'), 'lobby: bye close 1000');
+  ok(by.state.entries['a'] === undefined, 'lobby: bye removes entry');
+  let tie = emptyLobbyState();
+  tie = lrun(tie, { t: 'open', connId: 'b', region: 'US' }, lctx(0)).state;
+  tie = lrun(tie, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  tie = lrun(tie, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  const tr = lrun(tie, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0));
+  eq(tr.matches[0]?.hostConnId, 'a', 'lobby: equal joinedAt tie-break by connId');
+}
+
+// ---------- room core ----------
+function rctx(now: number, mode: RoomCtx['mode'] = 'on', config: NetConfig = DEFAULT_CONFIG): RoomCtx {
+  return { now, config, mode };
+}
+function rmsg(state: RoomState, connId: string, msg: unknown, ctx: RoomCtx, raw?: string | ArrayBuffer) {
+  return reduceRoom(state, { t: 'message', connId, raw: raw ?? JSON.stringify(msg) }, ctx);
+}
+{
+  let s = emptyRoomState();
+  let r = reduceRoom(s, { t: 'join', connId: 'h', role: 'host' }, rctx(0));
+  s = r.state;
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'h' && (e.msg as { joined?: boolean }).joined === false), 'room: first join peer false');
+  r = reduceRoom(s, { t: 'join', connId: 'g', role: 'guest' }, rctx(0));
+  s = r.state;
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'g' && (e.msg as { joined?: boolean }).joined === true), 'room: second join new peer true');
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'h' && (e.msg as { joined?: boolean }).joined === true), 'room: second join existing peer true');
+  const dup = reduceRoom(s, { t: 'join', connId: 'h2', role: 'host' }, rctx(0));
+  ok(dup.effects.some((e) => e.t === 'close' && e.code === 4002 && e.reason === 'role_taken'), 'room: duplicate role 4002');
+  const wrong = rmsg(s, 'g', { v: 1, t: 'snap' }, rctx(0));
+  ok(wrong.effects.some((e) => e.t === 'close' && e.code === 4003 && e.reason === 'type'), 'room: wrong direction type rejected');
+  ok(rmsg(s, 'g', { v: 1, t: 'in', seq: 1, throttle: 0.2, rudder: 0 }, rctx(0)).effects.length === 0, 'room: input before start dropped');
+  ok(rmsg(s, 'g', { v: 1, t: 'in', seq: 1, throttle: 0.2, rudder: 0, fire: 'tap', fireSeq: 1 }, rctx(0)).effects.length === 0, 'room: fire before start dropped');
+
+  r = rmsg(s, 'g', { v: 1, t: 'ctrl', c: 'ready', loaded: true }, rctx(1));
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'h' && (e.msg as { t: string }).t === 'ctrl'), 'room: ready forwarded to host');
+  s = r.state;
+  eq(s.guestReady, true, 'room: guestReady set');
+  r = rmsg(s, 'h', { v: 1, t: 'ctrl', c: 'start', seed: 7, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0 }, rctx(2));
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'g'), 'room: start forwarded to guest');
+  s = r.state;
+  eq(s.started, true, 'room: started set');
+  const snap = {
+    v: 1, t: 'snap', tick: 1, ackIn: 0, ships: [
+      { x: 0, y: 0, z: 0, yaw: 0, speed: 0, throttle: 0, rudder: 0, hull: 100, reloadPort: 0, reloadStar: 0, dead: false, sinkT: 0 },
+      { x: 1, y: 0, z: 0, yaw: 0, speed: 0, throttle: 0, rudder: 0, hull: 100, reloadPort: 0, reloadStar: 0, dead: false, sinkT: 0 },
+    ], shells: [], outcome: null, timeLeftMs: 99000,
+  };
+  r = rmsg(s, 'h', snap, rctx(3));
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'g'), 'room: snapshot forwarded to guest');
+  r = rmsg(s, 'g', { v: 1, t: 'in', seq: 2, throttle: 0.5, rudder: 0.1 }, rctx(4));
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'h'), 'room: input forwarded to host');
+  r = rmsg(s, 'g', { v: 1, t: 'ctrl', c: 'surrender' }, rctx(5));
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'h'), 'room: surrender forwarded to host');
+  r = rmsg(s, 'h', { v: 1, t: 'ctrl', c: 'finish', winner: 'host', reason: 'sunk', tick: 10 }, rctx(6));
+  ok(r.effects.some((e) => e.t === 'send' && e.connId === 'g'), 'room: finish forwarded to guest');
+  s = r.state;
+  eq(s.finished, true, 'room: finished set');
+  eq(s.outcome, { winner: 'host', reason: 'sunk', tick: 10 }, 'room: outcome set');
+  ok(rmsg(s, 'h', { v: 1, t: 'ctrl', c: 'finish', winner: 'guest', reason: 'sunk', tick: 11 }, rctx(7)).effects.length === 0, 'room: duplicate finish ignored');
+  ok(rmsg(s, 'g', { v: 1, t: 'in', seq: 3, throttle: 0.5, rudder: 0 }, rctx(8)).effects.length === 0, 'room: input after finish dropped');
+  const badJson = rmsg(s, 'g', null, rctx(9), '{');
+  ok(badJson.effects.some((e) => e.t === 'close' && e.code === 4003 && e.reason === 'bad_json'), 'room: bad JSON 4003');
+  const bin = rmsg(s, 'g', null, rctx(10), new ArrayBuffer(4));
+  ok(bin.effects.some((e) => e.t === 'close' && e.code === 4003 && e.reason === 'protocol'), 'room: binary 4003');
+  const big = rmsg(s, 'h', null, rctx(11), '{"t":"snap","pad":"' + 'a'.repeat(9000) + '"}');
+  ok(big.effects.some((e) => e.t === 'close' && e.code === 1009 && e.reason === 'too_big'), 'room: oversize 1009');
+
+  // rate bucket: 10 burst, refill 25/s
+  let rs = emptyRoomState();
+  rs = reduceRoom(rs, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  rs = reduceRoom(rs, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  let rate;
+  for (let i = 0; i < 10; i++) {
+    rate = rmsg(rs, 'g', { v: 1, t: 'ctrl', c: 'ping', id: i + 1, ts: 1 }, rctx(100));
+    ok(rate.effects.length === 1 && rate.effects[0]?.t === 'send' && rate.effects[0]?.connId === 'h', 'room: burst frame ' + i + ' forwarded');
+    rs = rate.state;
+  }
+  rate = rmsg(rs, 'g', { v: 1, t: 'ctrl', c: 'ping', id: 99, ts: 1 }, rctx(100));
+  ok(rate.effects.some((e) => e.t === 'close' && e.code === 4004 && e.reason === 'rate'), 'room: 11th same-instant frame rate limited');
+  let rs2 = rs;
+  rate = rmsg(rs2, 'g', { v: 1, t: 'ctrl', c: 'ping', id: 100, ts: 1 }, rctx(140));
+  ok(rate.effects.length === 1 && rate.effects[0]?.t === 'send' && rate.effects[0]?.connId === 'h', 'room: refilled one token after 40ms');
+  rate = rmsg(rs2, 'g', { v: 1, t: 'ctrl', c: 'ping', id: 101, ts: 1 }, rctx(139));
+  ok(rate.effects.some((e) => e.t === 'close' && e.code === 4004), 'room: 39ms after burst still rate limited');
+
+  // stop closes all, drain lets existing continue
+  let st = emptyRoomState();
+  st = reduceRoom(st, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  st = reduceRoom(st, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  const stop = reduceRoom(st, { t: 'message', connId: 'g', raw: '{"v":1,"t":"ctrl","c":"ping","id":1,"ts":1}' }, rctx(1, 'stop'));
+  ok(stop.effects.filter((e) => e.t === 'send' && (e.msg as { c?: string }).c === 'stop').length === 2, 'room: stop sends ctrl stop to all');
+  ok(stop.effects.filter((e) => e.t === 'close' && e.code === 1012).length === 2, 'room: stop closes all 1012');
+  eq(stop.state.members, {}, 'room: stop clears state');
+  const drainJoin = reduceRoom(emptyRoomState(), { t: 'join', connId: 'x', role: 'host' }, rctx(0, 'drain'));
+  ok(drainJoin.effects.some((e) => e.t === 'close' && e.code === 1012), 'room: drain rejects join');
+  const drainMsg = rmsg(st, 'g', { v: 1, t: 'ctrl', c: 'ping', id: 1, ts: 1 }, rctx(2, 'drain'));
+  ok(drainMsg.effects.length === 1 && drainMsg.effects[0]?.t === 'send' && drainMsg.effects[0]?.connId === 'h', 'room: drain lets existing room continue');
+
+  // leave & bye notices
+  let lv = emptyRoomState();
+  lv = reduceRoom(lv, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  lv = reduceRoom(lv, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  const lvr = reduceRoom(lv, { t: 'leave', connId: 'g' }, rctx(1));
+  ok(lvr.effects.some((e) => e.t === 'send' && e.connId === 'h' && (e.msg as { t?: string }).t === 'peer' && (e.msg as { joined: boolean }).joined === false), 'room: leave notifies peer');
+  eq(lvr.state.members.guest, undefined, 'room: leave removes member');
+  const byr = rmsg(lv, 'g', { v: 1, t: 'ctrl', c: 'bye' }, rctx(2));
+  ok(byr.effects.some((e) => e.t === 'send' && e.connId === 'h' && (e.msg as { c?: string }).c === 'bye'), 'room: bye forwards to peer');
+  ok(byr.effects.some((e) => e.t === 'close' && e.connId === 'g' && e.code === 1000 && e.reason === 'bye'), 'room: bye closes self 1000');
+  ok(byr.effects.some((e) => e.t === 'send' && e.connId === 'h' && (e.msg as { t?: string }).t === 'peer'), 'room: bye notifies peer left');
+}
+
+// ---------- session FSM ----------
+const CFG = DEFAULT_CONFIG;
+function hasEffect(effects: { t: string }[], t: string): boolean {
+  return effects.some((e) => e.t === t);
+}
+function arm(effects: { t: string; id?: string; deadlineAt?: number }[], id: string): number | undefined {
+  const found = effects.find((e) => e.t === 'armTimer' && e.id === id);
+  return found?.deadlineAt;
+}
+{
+  let s: SessionState = initialSessionState();
+  let out = reduceSession(s, { t: 'enter' }, 0, CFG);
+  s = out.state;
+  eq(s.phase, 'preflight', 'fsm: enter moves to preflight');
+  out = reduceSession(s, { t: 'startSearch' }, 1000, CFG);
+  s = out.state;
+  eq(s.phase, 'connecting', 'fsm: startSearch moves to connecting');
+  eq(s.attemptId, 1, 'fsm: attempt id increments');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'connect'), 9000, 'fsm: connect timer 8s');
+  out = reduceSession(s, { t: 'lobbyConnected', attemptId: 0 }, 1500, CFG);
+  eq(out.state.phase, 'connecting', 'fsm: stale attempt ignored');
+  out = reduceSession(s, { t: 'lobbyConnected', attemptId: 1 }, 2000, CFG);
+  s = out.state;
+  eq(s.phase, 'queued', 'fsm: lobbyConnected moves to queued');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'poll'), 17000, 'fsm: poll timer at +15s');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'ghostOffer'), 32000, 'fsm: ghost timer at +30s');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'queueEnd'), 47000, 'fsm: queue end at +45s');
+  ok(out.effects.some((e) => e.t === 'sendLobby'), 'fsm: sends lobby hello on connect');
+  out = reduceSession(s, { t: 'timerFired', id: 'poll' }, 17000, CFG);
+  s = out.state;
+  ok(out.effects.some((e) => e.t === 'sendLobby' && (e.msg as { t: string }).t === 'poll'), 'fsm: poll effect at 15s');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'poll'), 32000, 'fsm: second poll at 30s');
+  out = reduceSession(s, { t: 'timerFired', id: 'poll' }, 32000, CFG);
+  s = out.state;
+  ok(out.effects.some((e) => e.t === 'sendLobby' && (e.msg as { t: string }).t === 'poll'), 'fsm: second poll sent');
+  ok(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'poll') === undefined, 'fsm: no third poll');
+  out = reduceSession(s, { t: 'timerFired', id: 'ghostOffer' }, 32000, CFG);
+  ok(out.effects.some((e) => e.t === 'ui' && (e as { screen?: string }).screen === 'ghostOffer'), 'fsm: ghost offer effect at 30s');
+  out = reduceSession(s, { t: 'timerFired', id: 'queueEnd' }, 47000, CFG);
+  s = out.state;
+  eq(s.phase, 'preflight', 'fsm: queue end returns to preflight');
+  eq(s.error, 'queue_timeout', 'fsm: queue timeout error');
+  ok(out.effects.some((e) => e.t === 'closeLobby'), 'fsm: queue end closes lobby');
+  eq(s.timers, {}, 'fsm: queue end clears timers');
+  out = reduceSession(s, { t: 'timerFired', id: 'queueEnd' }, 48000, CFG);
+  eq(out.state.phase, 'preflight', 'fsm: stale timer after cleanup ignored');
+
+  // matched → roomConnecting → guest path
+  out = reduceSession(s, { t: 'startSearch' }, 5000, CFG);
+  s = out.state;
+  out = reduceSession(s, { t: 'lobbyConnected' }, 6000, CFG);
+  s = out.state;
+  out = reduceSession(s, { t: 'matched', role: 'guest' }, 7000, CFG);
+  s = out.state;
+  eq(s.phase, 'matched', 'fsm: matched phase');
+  eq(s.role, 'guest', 'fsm: role stored');
+  eq(s.timers, {}, 'fsm: matched cancels queue timers');
+  out = reduceSession(s, { t: 'openRoom' }, 7100, CFG);
+  s = out.state;
+  eq(s.phase, 'roomConnecting', 'fsm: openRoom moves to roomConnecting');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'connect'), 15100, 'fsm: room connect 8s');
+  out = reduceSession(s, { t: 'peerJoined' }, 7200, CFG);
+  s = out.state;
+  ok(out.effects.some((e) => e.t === 'sendRoom' && (e.msg as { c?: string }).c === 'ready'), 'fsm: guest sends ready on peer join');
+  out = reduceSession(s, { t: 'startReceived' }, 7300, CFG);
+  s = out.state;
+  eq(s.phase, 'countdown', 'fsm: guest startReceived moves to countdown');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'countdown'), 8800, 'fsm: countdown 1.5s');
+  out = reduceSession(s, { t: 'timerFired', id: 'countdown' }, 8800, CFG);
+  s = out.state;
+  eq(s.phase, 'racing', 'fsm: countdown fires racing');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'snapshotWarn'), 11800, 'fsm: guest snapshot watchdog 3s');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'peerLost'), 23800, 'fsm: guest peer lost 15s');
+  out = reduceSession(s, { t: 'timerFired', id: 'snapshotWarn' }, 11800, CFG);
+  ok(out.effects.some((e) => e.t === 'notify' && e.code === 'peer_idle'), 'fsm: snapshot warning notify');
+  eq(out.state.phase, 'racing', 'fsm: warning keeps racing');
+  out = reduceSession(s, { t: 'snapshotReceived' }, 12000, CFG);
+  s = out.state;
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'snapshotWarn'), 15000, 'fsm: snapshot resets warn timer');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'peerLost'), 27000, 'fsm: snapshot resets peerLost timer');
+  out = reduceSession(s, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 100 }, 13000, CFG);
+  s = out.state;
+  eq(s.phase, 'sinking', 'fsm: finish moves to sinking');
+  eq(s.outcome, { result: 'defeat', winner: 'host', reason: 'sunk', tick: 100 }, 'fsm: guest defeat mapped');
+  out = reduceSession(s, { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 101 }, 13100, CFG);
+  eq(out.state.outcome?.winner, 'host', 'fsm: first outcome wins');
+  out = reduceSession(s, { t: 'sinkDone' }, 14000, CFG);
+  s = out.state;
+  eq(s.phase, 'result', 'fsm: sinkDone moves to result');
+  eq(s.resultAt, 14000, 'fsm: result timestamp');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'requeueCooldown'), 19000, 'fsm: requeue cooldown 5s');
+  out = reduceSession(s, { t: 'requeue' }, 18999, CFG);
+  ok(out.state.phase === 'result' && hasEffect(out.effects, 'notify'), 'fsm: requeue before cooldown blocked');
+  out = reduceSession(s, { t: 'requeue' }, 19000, CFG);
+  eq(out.state.phase, 'connecting', 'fsm: requeue at cooldown enters connecting');
+  eq(out.state.attemptId, 3, 'fsm: requeue increments attempt');
+  eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'connect'), 27000, 'fsm: requeue connect 8s');
+
+  // host path + idle watchdogs
+  let hs: SessionState = initialSessionState();
+  hs = reduceSession(hs, { t: 'enter' }, 0, CFG).state;
+  hs = reduceSession(hs, { t: 'startSearch' }, 100, CFG).state;
+  hs = reduceSession(hs, { t: 'lobbyConnected' }, 200, CFG).state;
+  hs = reduceSession(hs, { t: 'matched', role: 'host' }, 300, CFG).state;
+  hs = reduceSession(hs, { t: 'openRoom' }, 400, CFG).state;
+  hs = reduceSession(hs, { t: 'peerJoined' }, 500, CFG).state;
+  let ho = reduceSession(hs, { t: 'guestReady', startMsg: { v: 1, t: 'ctrl', c: 'start' } }, 600, CFG);
+  hs = ho.state;
+  eq(hs.phase, 'countdown', 'fsm: host guestReady moves countdown');
+  ok(ho.effects.some((e) => e.t === 'sendRoom' && (e.msg as { c?: string }).c === 'start'), 'fsm: host sends start');
+  ho = reduceSession(hs, { t: 'timerFired', id: 'countdown' }, 2100, CFG);
+  hs = ho.state;
+  eq(hs.phase, 'racing', 'fsm: host racing');
+  eq(arm(ho.effects as { t: string; id?: string; deadlineAt?: number }[], 'idleWarn'), 17100, 'fsm: host idle warn 15s');
+  eq(arm(ho.effects as { t: string; id?: string; deadlineAt?: number }[], 'idleConcede'), 47100, 'fsm: host idle concede 45s');
+  ho = reduceSession(hs, { t: 'timerFired', id: 'idleWarn' }, 17100, CFG);
+  ok(ho.effects.some((e) => e.t === 'notify' && e.code === 'peer_idle') && ho.state.phase === 'racing', 'fsm: host idle warning keeps racing');
+  ho = reduceSession(hs, { t: 'timerFired', id: 'idleConcede' }, 47100, CFG);
+  eq(ho.state.phase, 'sinking', 'fsm: host idle concede moves sinking');
+  eq(ho.state.outcome, { result: 'victory', winner: 'host', reason: 'idle', tick: 0 }, 'fsm: host idle victory');
+
+  // surrender / leave / peerLeft / socketClosed / cancel
+  let rs = reduceSession(hs, { t: 'surrender' }, 1000, CFG);
+  eq(rs.state.outcome, { result: 'defeat', winner: 'guest', reason: 'surrender', tick: 0 }, 'fsm: host surrender is defeat');
+  let pl = reduceSession(hs, { t: 'peerLeft' }, 1000, CFG);
+  eq(pl.state.outcome, { result: 'victory', winner: 'host', reason: 'disconnect', tick: 0 }, 'fsm: peerLeft gives victory');
+  let sc = reduceSession(hs, { t: 'socketClosed' }, 1000, CFG);
+  eq(sc.state.outcome, { result: 'defeat', winner: 'guest', reason: 'disconnect', tick: 0 }, 'fsm: socketClosed in racing concedes');
+  let qc = reduceSession(hs, { t: 'cancel' }, 1000, CFG);
+  eq(qc.state.phase, 'sinking', 'fsm: cancel during racing moves sinking');
+  eq(qc.state.outcome?.reason, 'surrender', 'fsm: cancel racing concedes surrender');
+  const countdownState: SessionState = { ...hs, phase: 'countdown', timers: { countdown: 9999 } };
+  let cd = reduceSession(countdownState, { t: 'cancel' }, 500, CFG);
+  eq(cd.state.phase, 'preflight', 'fsm: cancel countdown returns preflight without result');
+  eq(cd.state.outcome, null, 'fsm: cancel countdown has no outcome');
+
+  const dbg = toNetDebug(qc.state, { tick: 5, rttMs: 42 });
+  ok(!Object.prototype.hasOwnProperty.call(dbg, 'token'), 'fsm: debug has no token key');
+  eq(dbg.phase, 'sinking', 'fsm: debug phase');
+  eq(dbg.tick, 5, 'fsm: debug metrics merged');
+  eq(dbg.lastError, qc.state.error, 'fsm: debug lastError');
+}
+
+// ---------- extended AC coverage ----------
+{
+  // Lobby boundaries & state errors
+  let st = emptyLobbyState();
+  st = lrun(st, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  st = lrun(st, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  ok(lrun(st, { t: 'poll', connId: 'a' }, lctx(49999)).state.entries['a'] !== undefined, 'lobby: entry alive at 49999ms');
+  const byeStale = lrun(st, { t: 'bye', connId: 'a' }, lctx(50000));
+  ok(byeStale.effects.some((e) => e.t === 'close' && e.reason === 'bye'), 'lobby: bye at stale boundary closes bye');
+  ok(!byeStale.effects.some((e) => e.t === 'close' && e.reason === 'stale'), 'lobby: bye at stale boundary has no stale close');
+  const closeStale = lrun(st, { t: 'close', connId: 'a' }, lctx(50000));
+  eq(closeStale.effects, [], 'lobby: close at stale boundary emits nothing');
+  eq(closeStale.state.entries['a'], undefined, 'lobby: close removes entry');
+
+  let sw = emptyLobbyState();
+  for (const id of ['a', 'b'] as const) {
+    sw = lrun(sw, { t: 'open', connId: id, region: 'VN' }, lctx(0)).state;
+    sw = lrun(sw, { t: 'hello', connId: id, v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  }
+  const byeOther = lrun(sw, { t: 'bye', connId: 'b' }, lctx(50000));
+  ok(byeOther.effects.some((e) => e.t === 'close' && e.connId === 'b' && e.reason === 'bye'), 'lobby: bye emits bye target');
+  ok(byeOther.effects.some((e) => e.t === 'close' && e.connId === 'a' && e.reason === 'stale'), 'lobby: bye still sweeps other stale entries');
+  eq(Object.keys(byeOther.state.entries).length, 0, 'lobby: bye sweep clears all entries');
+  const closeOther = lrun(sw, { t: 'close', connId: 'b' }, lctx(50000));
+  ok(closeOther.effects.some((e) => e.t === 'close' && e.connId === 'a' && e.reason === 'stale'), 'lobby: close still sweeps other stale entries');
+  ok(!closeOther.effects.some((e) => e.connId === 'b'), 'lobby: close target emits no effect');
+  eq(Object.keys(closeOther.state.entries).length, 0, 'lobby: close sweep clears all entries');
+
+  let sbp = emptyLobbyState();
+  sbp = lrun(sbp, { t: 'open', connId: 'a', region: 'US' }, lctx(0)).state;
+  sbp = lrun(sbp, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  const sbpOpen = lrun(sbp, { t: 'open', connId: 'b', region: 'VN' }, lctx(50000));
+  sbp = sbpOpen.state;
+  const sbpr = lrun(sbp, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, lctx(50000));
+  eq(sbpOpen.matches.length + sbpr.matches.length, 0, 'lobby: stale sweep happens before pairing');
+  ok(sbpOpen.effects.some((e) => e.t === 'close' && e.connId === 'a' && e.reason === 'stale'), 'lobby: stale not paired, closed');
+
+  const pollNew = lrun(
+    lrun(emptyLobbyState(), { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state,
+    { t: 'poll', connId: 'a' },
+    lctx(1),
+  );
+  ok(pollNew.effects.some((e) => e.t === 'close' && e.code === 4003 && e.reason === 'state'), 'lobby: poll in new state 4003');
+  const dupOpen = lrun(
+    lrun(emptyLobbyState(), { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state,
+    { t: 'open', connId: 'a', region: 'VN' },
+    lctx(1),
+  );
+  ok(dupOpen.effects.some((e) => e.t === 'close' && e.code === 4003), 'lobby: duplicate open 4003');
+
+  const oneCfg: NetConfig = { ...DEFAULT_CONFIG, maxLobbyEntries: 1 };
+  let ml = lrun(emptyLobbyState(), { t: 'open', connId: 'a', region: 'VN' }, lctx(0, 'on', oneCfg)).state;
+  const ml2 = lrun(ml, { t: 'open', connId: 'b', region: 'VN' }, lctx(1, 'on', oneCfg));
+  ok(ml2.effects.some((e) => e.t === 'close' && e.code === 1013), 'lobby: max entries 1013');
+  ml = ml;
+
+  let cap = emptyLobbyState();
+  for (let i = 0; i < 200; i++) {
+    const id = 'c' + String(i);
+    cap = lrun(cap, { t: 'open', connId: id, region: 'VN' }, lctx(0)).state;
+    cap = lrun(cap, { t: 'hello', connId: id, v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  }
+  eq(Object.values(cap.entries).filter((e) => e.st === 'queued').length, 200, 'lobby: default queue cap holds 200');
+  cap = lrun(cap, { t: 'open', connId: 'overflow', region: 'VN' }, lctx(0)).state;
+  const over = lrun(cap, { t: 'hello', connId: 'overflow', v: 1, rulesetHash: 'quick-v1' }, lctx(0));
+  ok(over.effects.some((e) => e.t === 'close' && e.code === 1013), 'lobby: 201st queued rejected 1013 by default cap');
+
+  let pairS = emptyLobbyState();
+  pairS = lrun(pairS, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  pairS = lrun(pairS, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  pairS = lrun(pairS, { t: 'open', connId: 'b', region: 'US' }, lctx(0)).state;
+  pairS = lrun(pairS, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  const matchedHello = lrun(pairS, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(100));
+  ok(matchedHello.effects.some((e) => e.t === 'close' && e.code === 4003 && e.reason === 'state'), 'lobby: hello on matched is 4003 state');
+  const pollMatched = lrun(pairS, { t: 'poll', connId: 'a' }, lctx(100));
+  ok(pollMatched.effects.some((e) => e.t === 'close' && e.code === 4003), 'lobby: poll on matched is 4003');
+  let stopQ = emptyLobbyState();
+  stopQ = lrun(stopQ, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  stopQ = lrun(stopQ, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  const stopPoll = lrun(stopQ, { t: 'poll', connId: 'a' }, lctx(15000, 'stop'));
+  ok(stopPoll.effects.some((e) => e.t === 'close' && e.code === 1012), 'lobby: stop mode poll closes 1012');
+  ok(stopPoll.effects.some((e) => e.t === 'send' && e.msg.t === 'error' && e.msg.code === 'unavailable'), 'lobby: stop mode poll error');
+  let two = emptyLobbyState();
+  for (const [id, region] of [['a', 'VN'], ['b', 'US'], ['c', 'VN'], ['d', 'US']] as const) {
+    two = lrun(two, { t: 'open', connId: id, region }, lctx(0)).state;
+    two = lrun(two, { t: 'hello', connId: id, v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  }
+  ok(two.entries['a']?.st === 'matched' && two.entries['b']?.st === 'matched' && two.entries['c']?.st === 'matched' && two.entries['d']?.st === 'matched', 'lobby: four entries form two matched pairs');
+  ok(two.entries['a']?.rulesetHash === 'quick-v1', 'lobby: matched ruleset stored');
+
+  // Room extended
+  let room = emptyRoomState();
+  room = reduceRoom(room, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  room = reduceRoom(room, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  const dupConn = reduceRoom(room, { t: 'join', connId: 'h', role: 'guest' }, rctx(1));
+  ok(dupConn.effects.some((e) => e.t === 'close' && e.code === 4002 && e.reason === 'role_taken'), 'room: duplicate connId rejected');
+  const startEarly = rmsg(room, 'h', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0 }, rctx(1));
+  ok(startEarly.effects.some((e) => e.t === 'close' && e.code === 4003 && e.reason === 'state'), 'room: start before ready 4003 state');
+  const finishEarly = rmsg(room, 'h', { v: 1, t: 'ctrl', c: 'finish', winner: 'host', reason: 'sunk', tick: 1 }, rctx(1));
+  ok(finishEarly.effects.some((e) => e.t === 'close' && e.code === 4003 && e.reason === 'state'), 'room: finish before start 4003 state');
+  const surrendEarly = rmsg(room, 'g', { v: 1, t: 'ctrl', c: 'surrender' }, rctx(1));
+  eq(surrendEarly.effects, [], 'room: surrender before start dropped');
+  const ready1 = rmsg(room, 'g', { v: 1, t: 'ctrl', c: 'ready', loaded: true }, rctx(1));
+  const ready2 = rmsg(ready1.state, 'g', { v: 1, t: 'ctrl', c: 'ready', loaded: true }, rctx(2));
+  eq(ready2.effects, [], 'room: duplicate ready ignored');
+  const guestLeft = reduceRoom(ready1.state, { t: 'leave', connId: 'g' }, rctx(3));
+  eq(guestLeft.state.guestReady, false, 'room: guest leaving before start resets guestReady');
+  const guestBye = rmsg(ready1.state, 'g', { v: 1, t: 'ctrl', c: 'bye' }, rctx(3));
+  eq(guestBye.state.guestReady, false, 'room: guest bye before start resets guestReady');
+  ok(guestBye.effects.some((e) => e.t === 'close' && e.connId === 'g' && e.reason === 'bye'), 'room: guest bye closes self');
+  const startAfterBye = rmsg(guestBye.state, 'h', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0 }, rctx(4));
+  ok(startAfterBye.effects.some((e) => e.t === 'close' && e.code === 4003 && e.reason === 'state'), 'room: start blocked after guest bye');
+  const nonMember = rmsg(room, 'x', { v: 1, t: 'ctrl', c: 'ping', id: 1, ts: 1 }, rctx(1));
+  ok(nonMember.effects.some((e) => e.t === 'close' && e.code === 4002 && e.reason === 'not_member'), 'room: non-member message closes 4002');
+
+  let started = rmsg(room, 'g', { v: 1, t: 'ctrl', c: 'ready', loaded: true }, rctx(1));
+  started = rmsg(started.state, 'h', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0 }, rctx(2));
+  const evMsg = { v: 1, t: 'ev', evSeq: 1, tick: 1, events: [{ type: 'fired' }] };
+  const evOk = rmsg(started.state, 'h', evMsg, rctx(3));
+  ok(evOk.effects.length === 1 && evOk.effects[0]?.t === 'send' && evOk.effects[0]?.connId === 'g', 'room: ev forwarded in racing');
+  const pongOk = rmsg(started.state, 'h', { v: 1, t: 'ctrl', c: 'pong', id: 1, ts: 5 }, rctx(4));
+  ok(pongOk.effects.length === 1 && pongOk.effects[0]?.t === 'send' && pongOk.effects[0]?.connId === 'g', 'room: pong forwarded');
+  const paddedIn = ' '.repeat(600) + JSON.stringify({ v: 1, t: 'in', seq: 1, throttle: 0.2, rudder: 0 });
+  const padded = rmsg(started.state, 'g', null, rctx(5), paddedIn);
+  ok(padded.effects.some((e) => e.t === 'close' && e.code === 1009 && e.reason === 'too_big'), 'room: whitespace-padded in >512B rejected 1009');
+  const exactIn = JSON.stringify({ v: 1, t: 'in', seq: 2, throttle: 0.2, rudder: 0 });
+  const exactPadded = exactIn + ' '.repeat(512 - byteLength(exactIn));
+  const exactOk = rmsg(started.state, 'g', null, rctx(6), exactPadded);
+  ok(exactOk.effects.length === 1 && exactOk.effects[0]?.t === 'send', 'room: exact 512B in accepted');
+  const overIn = exactIn + ' '.repeat(513 - byteLength(exactIn));
+  ok(rmsg(started.state, 'g', null, rctx(7), overIn).effects.some((e) => e.t === 'close' && e.code === 1009), 'room: 513B in rejected');
+
+  let stopJoin = emptyRoomState();
+  stopJoin = reduceRoom(stopJoin, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  stopJoin = reduceRoom(stopJoin, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  const sj = reduceRoom(stopJoin, { t: 'join', connId: 'x', role: 'guest' }, rctx(1, 'stop'));
+  ok(sj.effects.filter((e) => e.t === 'close' && e.code === 1012).length === 3, 'room: stop join closes existing and joiner');
+  const sl = reduceRoom(stopJoin, { t: 'leave', connId: 'g' }, rctx(1, 'stop'));
+  ok(sl.effects.filter((e) => e.t === 'close' && e.code === 1012).length === 2, 'room: stop leave closes both members');
+  let both = emptyRoomState();
+  both = reduceRoom(both, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  both = reduceRoom(both, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  both = reduceRoom(both, { t: 'leave', connId: 'g' }, rctx(1)).state;
+  const lastLeave = reduceRoom(both, { t: 'leave', connId: 'h' }, rctx(2));
+  eq(lastLeave.state, emptyRoomState(), 'room: both leaving resets state');
+  const hostBye = rmsg(both, 'h', { v: 1, t: 'ctrl', c: 'bye' }, rctx(3));
+  ok(hostBye.effects.some((e) => e.t === 'close' && e.connId === 'h' && e.reason === 'bye'), 'room: bye without peer closes self');
+
+  // Rate charge before parse + clock rollback
+  let rb = emptyRoomState();
+  rb = reduceRoom(rb, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  rb = reduceRoom(rb, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  for (let i = 0; i < 10; i++) rb = rmsg(rb, 'g', { v: 1, t: 'ctrl', c: 'ping', id: i + 1, ts: 1 }, rctx(100)).state;
+  const malformedAtLimit = rmsg(rb, 'g', null, rctx(100), '{');
+  ok(malformedAtLimit.effects.some((e) => e.t === 'close' && e.code === 4004), 'room: malformed frame charged before parse (rate first)');
+  const rollback = rmsg(rb, 'g', { v: 1, t: 'ctrl', c: 'ping', id: 99, ts: 1 }, rctx(50));
+  ok(rollback.effects.some((e) => e.t === 'close' && e.code === 4004), 'room: clock rollback does not refill');
+  const afterBack = rmsg(rollback.state, 'g', { v: 1, t: 'ctrl', c: 'ping', id: 100, ts: 1 }, rctx(140));
+  ok(afterBack.effects.length === 1 && afterBack.effects[0]?.t === 'send', 'room: one token after clock catches up 40ms');
+
+  // Input tracker extended
+  let tr = createInputTracker();
+  eq(takeInputForTick(tr, 5, DEFAULT_CONFIG).command, { throttle: 0, rudder: 0, fire: null }, 'input: empty tracker neutral');
+  eq(takeInputForTick(tr, 5, DEFAULT_CONFIG).ackIn, -1, 'input: empty tracker ack -1');
+  const snapshotTr = JSON.stringify(tr);
+  const i1 = ingestInput(tr, { v: 1, t: 'in', seq: 1, throttle: 0.7, rudder: 0.4, fire: 'tap', fireSeq: 1 }, 10, DEFAULT_CONFIG);
+  eq(JSON.stringify(tr), snapshotTr, 'input: ingest does not mutate tracker');
+  tr = i1.tracker;
+  const stale = takeInputForTick(tr, 41, DEFAULT_CONFIG);
+  eq(stale.command, { throttle: 0, rudder: 0, fire: null }, 'input: stale clears queued fire');
+  eq(stale.tracker.queuedFire, [], 'input: stale empties queued fire');
+  const neutral = ingestInput(stale.tracker, { v: 1, t: 'in', seq: 2, throttle: 0.5, rudder: -0.5 }, 42, DEFAULT_CONFIG);
+  eq(takeInputForTick(neutral.tracker, 43, DEFAULT_CONFIG).command.fire, null, 'input: no delayed fire after stale');
+  eq(ingestInput(neutral.tracker, { v: 1, t: 'in', seq: 1, throttle: 0, rudder: 0 }, 44, DEFAULT_CONFIG).accepted, false, 'input: lower seq rejected');
+  let many = createInputTracker();
+  for (let i = 1; i <= 5; i++) {
+    many = ingestInput(many, { v: 1, t: 'in', seq: i, throttle: 0.5, rudder: 0, fire: 'tap', fireSeq: i }, 10, DEFAULT_CONFIG).tracker;
+  }
+  eq(many.queuedFire.length, 4, 'input: queued fire capped at 4');
+  for (let i = 0; i < 4; i++) {
+    const t = takeInputForTick(many, 10 + i, DEFAULT_CONFIG);
+    eq(t.command.fire, 'tap', 'input: queued fire released ' + i);
+    many = t.tracker;
+  }
+  eq(takeInputForTick(many, 15, DEFAULT_CONFIG).command.fire, null, 'input: no fifth fire');
+
+  // Snapshot/round3 extended
+  const sampleSnap = {
+    v: 1, t: 'snap', tick: 120, ackIn: 15,
+    ships: [
+      { x: 1.23456, y: 0, z: -3.4567, yaw: 0.1234, speed: 4.2, throttle: 0.8, rudder: -0.2, hull: 84, reloadPort: 0.5, reloadStar: 1.2, dead: false, sinkT: 0 },
+      { x: 9.87654, y: 0, z: 3.4567, yaw: 2.1234, speed: 3.1, throttle: 0.4, rudder: 0.6, hull: 100, reloadPort: 2, reloadStar: 0, dead: false, sinkT: 0 },
+    ],
+    shells: Array.from({ length: 8 }, (_, i) => ({ x: i, y: 1, z: i * 0.1, vx: 3, vy: 0.1, vz: -2, owner: (i % 2) as 0 | 1, damage: 6, age: 0.5 })),
+    outcome: null, timeLeftMs: 95000,
+  };
+  const sampleText = JSON.stringify(sampleSnap);
+  ok(byteLength(sampleText) <= SNAPSHOT_TARGET_BYTES, 'snapshot: sample fits 4096B target');
+  const roundTrip = parseJsonFrame(sampleText, 8192);
+  ok(roundTrip.ok && validateSnap(roundTrip.value).ok, 'snapshot: sample round-trip validates');
+  const bigLightning: Record<string, unknown> = {};
+  for (let i = 0; i < 300; i++) bigLightning['k' + i] = i;
+  bigLightning.arr = Array.from({ length: 1100 }, () => 0);
+  let nested: unknown = 0;
+  for (let i = 0; i < 20; i++) nested = [nested];
+  bigLightning.deep = nested;
+  const bigText = JSON.stringify({ ...sampleSnap, lightning: bigLightning });
+  ok(byteLength(bigText) <= 8192, 'snapshot: extended lightning frame within cap');
+  const bigParsed = parseJsonFrame(bigText, 8192);
+  ok(bigParsed.ok && validateSnap(bigParsed.value).ok, 'snapshot: lightning not capped by hidden depth/key/array limits');
+  const wideEv: Record<string, unknown> = {};
+  for (let i = 0; i < 300; i++) wideEv['k' + i] = i;
+  ok(validateEv({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [wideEv] }).ok, 'ev: event payload accepts >256 keys within frame cap');
+  ok(Number.isFinite(round3(1e308)), 'protocol: round3 large finite stays finite');
+  eq(round3(-0.0001), 0, 'protocol: round3 negative tiny becomes zero');
+  eq(round3(-1.2346), -1.235, 'protocol: round3 negative rounding');
+
+  // Token extended
+  const craft = (payload: unknown): string => {
+    const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = createHmac('sha256', TEST_SECRET).update('galetide-room-token-v1.' + body).digest('base64url');
+    return body + '.' + sig;
+  };
+  const basePayload = { v: 1, r: TEST_ROOM, s: 'h', iat: 1700000000, exp: 1700000060, n: TEST_NONCE };
+  ok((await verifyToken(TEST_SECRET, craft(basePayload), { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' })).ok, 'token: crafted valid payload verifies');
+  for (const [name, p] of [
+    ['missing nonce', { v: 1, r: TEST_ROOM, s: 'h', iat: 1700000000, exp: 1700000060 }],
+    ['extra key', { ...basePayload, x: 1 }],
+    ['bad version', { ...basePayload, v: 2 }],
+    ['bad role', { ...basePayload, s: 'x' }],
+    ['string iat', { ...basePayload, iat: '1700000000' }],
+    ['short nonce', { ...basePayload, n: 'short' }],
+    ['negative iat', { ...basePayload, iat: -1, exp: 59 }],
+    ['bad room', { ...basePayload, r: 'bad' }],
+  ] as const) {
+    const r = await verifyToken(TEST_SECRET, craft(p), { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+    ok(!r.ok && r.reason === 'bad_payload', `token: ${name} rejected bad_payload`);
+  }
+  const bodyTampered = GOLDEN.slice(0, 10) + (GOLDEN[10] === 'A' ? 'B' : 'A') + GOLDEN.slice(11);
+  const vb = await verifyToken(TEST_SECRET, bodyTampered, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+  ok(!vb.ok && vb.reason === 'bad_signature', 'token: body tamper rejected bad_signature');
+  const vNoncanonBody = await verifyToken(TEST_SECRET, 'AB.' + 'A'.repeat(43), { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+  ok(!vNoncanonBody.ok && vNoncanonBody.reason === 'malformed', 'token: noncanonical body rejected malformed before sig check');
+  const expiredTtl = craft({ ...basePayload, exp: basePayload.iat + 120 });
+  const vExpiredTtl = await verifyToken(TEST_SECRET, expiredTtl, { nowMs: (basePayload.iat + 120) * 1000, roomId: TEST_ROOM, role: 'h' });
+  ok(!vExpiredTtl.ok && vExpiredTtl.reason === 'expired', 'token: expired precedence over bad_ttl');
+  const nonCanonical = GOLDEN.slice(0, -1) + (GOLDEN.endsWith('0') ? '1' : '0');
+  const vn = await verifyToken(TEST_SECRET, nonCanonical, { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+  ok(!vn.ok && vn.reason === 'malformed', 'token: noncanonical signature rejected malformed');
+  const vLong = await verifyToken(TEST_SECRET, 'a'.repeat(1025), { nowMs: TEST_NOW, roomId: TEST_ROOM, role: 'h' });
+  ok(!vLong.ok && vLong.reason === 'malformed', 'token: overlong rejected malformed');
+  const vNaN = await verifyToken(TEST_SECRET, GOLDEN, { nowMs: Number.NaN, roomId: TEST_ROOM, role: 'h' });
+  ok(!vNaN.ok && vNaN.reason === 'malformed', 'token: NaN nowMs rejected malformed');
+  let emptySignError = false;
+  try {
+    await signToken('', { roomId: TEST_ROOM, role: 'h', nowMs: TEST_NOW, nonce: TEST_NONCE });
+  } catch {
+    emptySignError = true;
+  }
+  ok(emptySignError, 'token: empty secret sign throws');
+  let negativeSignError = false;
+  try {
+    await signToken(TEST_SECRET, { roomId: TEST_ROOM, role: 'h', nowMs: -1, nonce: TEST_NONCE });
+  } catch {
+    negativeSignError = true;
+  }
+  ok(negativeSignError, 'token: negative nowMs sign throws');
+  ok(!parseTokenProtocols('galetide-v1, galetide-v1').ok, 'token: duplicate base protocol rejected');
+  ok(!parseTokenProtocols('galetide-v1').ok, 'token: missing token protocol rejected');
+  ok(!parseTokenProtocols('').ok, 'token: empty protocol header rejected');
+  ok(parseTokenProtocols('galetide.tok.' + GOLDEN + ', galetide-v1').ok, 'token: reversed order accepted');
+
+  // FSM extended
+  let fs: SessionState = initialSessionState();
+  let fo = reduceSession(fs, { t: 'preflightFail', code: 'network' }, 0, CFG);
+  eq(fo.state.phase, 'idle', 'fsm: preflightFail ignored in idle');
+  fs = reduceSession(fs, { t: 'enter' }, 0, CFG).state;
+  fo = reduceSession(fs, { t: 'preflightFail', code: 'relay_unavailable' }, 1, CFG);
+  ok(fo.state.error === 'relay_unavailable' && fo.effects.some((e) => e.t === 'notify'), 'fsm: preflightFail sets error');
+  fo = reduceSession(fs, { t: 'preflightOk' }, 1, CFG);
+  eq(fo.state.error, null, 'fsm: preflightOk clears error');
+  fo = reduceSession(fs, { t: 'startSearch', healthOk: false }, 2, CFG);
+  ok(fo.state.phase === 'preflight' && fo.state.error === 'relay_unavailable', 'fsm: unhealthy startSearch stays preflight');
+  fo = reduceSession(fs, { t: 'startSearch' }, 1000, CFG);
+  fs = fo.state;
+  const early = reduceSession(fs, { t: 'timerFired', id: 'connect' }, 8999, CFG);
+  eq(early.state.phase, 'connecting', 'fsm: connect timer at deadline-1 ignored');
+  const late = reduceSession(fs, { t: 'timerFired', id: 'connect' }, 9000, CFG);
+  ok(late.state.phase === 'preflight' && late.state.error === 'network', 'fsm: connect timeout at deadline');
+  fo = reduceSession(fs, { t: 'lobbyError', closeCode: 4001 }, 2000, CFG);
+  ok(fo.state.error === 'version_mismatch', 'fsm: closeCode 4001 maps version_mismatch');
+  fo = reduceSession(fs, { t: 'lobbyError', closeCode: 4004 }, 2000, CFG);
+  ok(fo.state.error === 'rate_limited', 'fsm: closeCode 4004 maps rate_limited');
+  fo = reduceSession(fs, { t: 'lobbyError', closeCode: 1013 }, 2000, CFG);
+  ok(fo.state.error === 'busy', 'fsm: closeCode 1013 maps busy');
+  eq(mapCloseCode(1009), 'oversize', 'fsm: mapCloseCode 1009');
+  eq(mapCloseCode(1012), 'relay_unavailable', 'fsm: mapCloseCode 1012');
+  eq(mapCloseCode(401), 'token_expired', 'fsm: mapCloseCode 401');
+  eq(mapCloseCode(9999), 'network', 'fsm: mapCloseCode unknown');
+
+  let q: SessionState = initialSessionState();
+  q = reduceSession(q, { t: 'enter' }, 0, CFG).state;
+  q = reduceSession(q, { t: 'startSearch' }, 100, CFG).state;
+  q = reduceSession(q, { t: 'lobbyConnected', attemptId: 1, region: 'VN' }, 200, CFG).state;
+  const latePoll = reduceSession(q, { t: 'timerFired', id: 'poll' }, 30100 + 30000, CFG);
+  q = latePoll.state;
+  const delayedFirst = reduceSession(q, { t: 'timerFired', id: 'poll' }, 0, CFG);
+  eq(delayedFirst.state.phase, 'queued', 'fsm: stale timer fire from earlier time ignored');
+  const q2: SessionState = { ...q, pollsSent: 0, queueStartedAt: 0, timers: { poll: 15000 } };
+  const firstLate = reduceSession(q2, { t: 'timerFired', id: 'poll' }, 30001, CFG);
+  ok(firstLate.effects.some((e) => e.t === 'sendLobby'), 'fsm: late first poll sends');
+  eq(arm(firstLate.effects as { t: string; id?: string; deadlineAt?: number }[], 'poll'), 30001, 'fsm: late first poll still arms second immediately');
+  const secondLate = reduceSession(firstLate.state, { t: 'timerFired', id: 'poll' }, 30001, CFG);
+  ok(secondLate.effects.some((e) => e.t === 'sendLobby'), 'fsm: second poll sent');
+  eq(arm(secondLate.effects as { t: string; id?: string; deadlineAt?: number }[], 'poll'), undefined, 'fsm: no third poll after late first');
+  const staleAttemptTimer = reduceSession(q, { t: 'timerFired', id: 'poll', attemptId: 0, }, 17000, CFG);
+  eq(staleAttemptTimer.state.timers.poll, q.timers.poll, 'fsm: timer with old attempt ignored');
+
+  let mq: SessionState = initialSessionState();
+  mq = reduceSession(mq, { t: 'enter' }, 0, CFG).state;
+  mq = reduceSession(mq, { t: 'startSearch' }, 0, CFG).state;
+  mq = reduceSession(mq, { t: 'lobbyConnected' }, 0, CFG).state;
+  const cred = { roomId: 'R'.repeat(22), token: 'secret-token-value', relayPath: '/ws/room', peerRegion: 'US', seed: 7, rulesetHash: 'quick-v1' };
+  const mm = reduceSession(mq, { t: 'matched', role: 'guest', region: 'VN', matched: cred }, 100, CFG);
+  ok(mm.effects.some((e) => e.t === 'roomCredentials' && (e as { payload?: unknown }).payload === cred), 'fsm: matched emits roomCredentials via effect');
+  ok(!JSON.stringify(mm.state).includes('secret-token-value'), 'fsm: state does not store token');
+  eq(mm.state.region, 'VN', 'fsm: matched stores region');
+  mq = mm.state;
+  const mc = reduceSession(mq, { t: 'cancel' }, 200, CFG);
+  eq(mc.state.phase, 'preflight', 'fsm: cancel matched returns preflight');
+  ok(mc.effects.some((e) => e.t === 'closeLobby') && mc.effects.some((e) => e.t === 'closeRoom'), 'fsm: cancel matched closes both sockets');
+
+  let rr: SessionState = initialSessionState();
+  rr = reduceSession(rr, { t: 'enter' }, 0, CFG).state;
+  rr = reduceSession(rr, { t: 'startSearch' }, 0, CFG).state;
+  rr = reduceSession(rr, { t: 'lobbyConnected' }, 0, CFG).state;
+  rr = reduceSession(rr, { t: 'matched', role: 'host' }, 100, CFG).state;
+  rr = reduceSession(rr, { t: 'openRoom' }, 200, CFG).state;
+  const rcTimeout = reduceSession(rr, { t: 'timerFired', id: 'connect' }, 8200, CFG);
+  ok(rcTimeout.state.phase === 'preflight' && rcTimeout.state.error === 'room_timeout', 'fsm: room connect timeout');
+  const rcErr = reduceSession(rr, { t: 'roomError' }, 300, CFG);
+  ok(rcErr.state.phase === 'preflight' && rcErr.state.error === 'relay_unavailable', 'fsm: roomError returns preflight');
+  const rcPeerLeft = reduceSession(rr, { t: 'peerLeft' }, 300, CFG);
+  ok(rcPeerLeft.state.phase === 'preflight' && rcPeerLeft.state.error === 'peer_left', 'fsm: peerLeft in roomConnecting');
+  const rcCancel = reduceSession(rr, { t: 'cancel' }, 300, CFG);
+  eq(rcCancel.state.phase, 'preflight', 'fsm: cancel roomConnecting');
+  const cdPeerLeft = reduceSession(rr, { t: 'guestReady', startMsg: {} }, 300, CFG);
+  const cdPeer = reduceSession(cdPeerLeft.state, { t: 'peerLeft' }, 400, CFG);
+  ok(cdPeer.state.phase === 'preflight' && cdPeer.state.error === 'peer_left', 'fsm: peerLeft in countdown cancels');
+  const cdSurrender = reduceSession(cdPeerLeft.state, { t: 'surrender' }, 400, CFG);
+  eq(cdSurrender.state.phase, 'preflight', 'fsm: surrender in countdown cancels without result');
+  eq(cdSurrender.state.outcome, null, 'fsm: surrender countdown no outcome');
+  const cdSocket = reduceSession(cdPeerLeft.state, { t: 'socketClosed' }, 400, CFG);
+  ok(cdSocket.state.phase === 'preflight' && cdSocket.state.error === 'disconnected', 'fsm: socketClosed countdown');
+  const cdPagehide = reduceSession(cdPeerLeft.state, { t: 'pagehide' }, 400, CFG);
+  eq(cdPagehide.state.phase, 'preflight', 'fsm: pagehide countdown cancels');
+
+  // racing variants
+  const raceBase = (role: 'host' | 'guest'): SessionState => {
+    let s = initialSessionState();
+    s = reduceSession(s, { t: 'enter' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'startSearch' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'lobbyConnected' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'matched', role }, 100, CFG).state;
+    s = reduceSession(s, { t: 'openRoom' }, 200, CFG).state;
+    s = reduceSession(s, { t: 'peerJoined' }, 300, CFG).state;
+    if (role === 'host') s = reduceSession(s, { t: 'guestReady', startMsg: {} }, 400, CFG).state;
+    else s = reduceSession(s, { t: 'startReceived' }, 400, CFG).state;
+    s = reduceSession(s, { t: 'timerFired', id: 'countdown' }, 1900, CFG).state;
+    return s;
+  };
+  const guestRace = raceBase('guest');
+  const hostRace = raceBase('host');
+  const draw = reduceSession(guestRace, { t: 'finishReceived', winner: 'draw', reason: 'timeout', tick: 6000 }, 5000, CFG);
+  eq(draw.state.outcome, { result: 'draw', winner: 'draw', reason: 'timeout', tick: 6000 }, 'fsm: draw outcome mapped');
+  const hostWin = reduceSession(guestRace, { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 20 }, 5000, CFG);
+  eq(hostWin.state.outcome?.result, 'victory', 'fsm: guest sees own victory');
+  const hostLose = reduceSession(hostRace, { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 20 }, 5000, CFG);
+  eq(hostLose.state.outcome?.result, 'defeat', 'fsm: host sees defeat');
+  const phRace = reduceSession(guestRace, { t: 'pagehide' }, 5000, CFG);
+  eq(phRace.state.outcome, { result: 'defeat', winner: 'host', reason: 'disconnect', tick: 0 }, 'fsm: pagehide racing concedes disconnect');
+  const lvRace = reduceSession(guestRace, { t: 'leave' }, 5000, CFG);
+  eq(lvRace.state.outcome?.result, 'defeat', 'fsm: leave racing concedes');
+  const lvSink = reduceSession(hostWin.state, { t: 'leave' }, 5100, CFG);
+  eq(lvSink.state.phase, 'result', 'fsm: leave sinking moves result');
+eq(lvSink.state.outcome, hostWin.state.outcome, 'fsm: leave sinking keeps outcome');
+  const absorb = reduceSession(resultSnapshot(), { t: 'requeue', }, 0, CFG);
+  ok(absorb.state.phase === 'result', 'fsm: requeue before resultAt blocked');
+  const sinkRace = reduceSession(hostRace, { t: 'sinkDone' }, 5000, CFG);
+  eq(sinkRace.state.phase, 'racing', 'fsm: sinkDone in racing ignored');
+  const peerLostEarly = reduceSession(guestRace, { t: 'timerFired', id: 'peerLost' }, 1900 + 15000 - 1, CFG);
+  eq(peerLostEarly.state.phase, 'racing', 'fsm: guest peerLost at 15s-1 ignored');
+  const peerLostTampered = reduceSession(guestRace, { t: 'timerFired', id: 'peerLost' }, 1900 + 15000, CFG);
+  ok(peerLostTampered.state.phase === 'sinking' && peerLostTampered.state.outcome?.reason === 'disconnect', 'fsm: guest peerLost at 15s concedes disconnected');
+  const snapAt14k = reduceSession(guestRace, { t: 'snapshotReceived' }, 1900 + 14000, CFG);
+  eq(arm(snapAt14k.effects as { t: string; id?: string; deadlineAt?: number }[], 'snapshotWarn'), 1900 + 14000 + 3000, 'fsm: snapshot resets 3s warn from last snapshot');
+  eq(arm(snapAt14k.effects as { t: string; id?: string; deadlineAt?: number }[], 'peerLost'), 1900 + 14000 + 15000, 'fsm: snapshot resets 15s peerLost from last snapshot');
+  const idleHost = reduceSession(hostRace, { t: 'peerInputSeen' }, 3000, CFG);
+  eq(arm(idleHost.effects as { t: string; id?: string; deadlineAt?: number }[], 'idleWarn'), 18000, 'fsm: peerInputSeen resets idleWarn');
+  eq(arm(idleHost.effects as { t: string; id?: string; deadlineAt?: number }[], 'idleConcede'), 48000, 'fsm: peerInputSeen resets idleConcede');
+  const idleWarnEarly = reduceSession(hostRace, { t: 'timerFired', id: 'idleWarn' }, 1900 + 15000 - 1, CFG);
+  eq(idleWarnEarly.state.phase, 'racing', 'fsm: idleWarn at deadline-1 ignored');
+  eq(arm(idleWarnEarly.effects as { t: string; id?: string; deadlineAt?: number }[], 'idleWarn'), undefined, 'fsm: early idleWarn not consumed');
+  const idleWarnNow = reduceSession(hostRace, { t: 'timerFired', id: 'idleWarn' }, 1900 + 15000, CFG);
+  ok(idleWarnNow.effects.some((e) => e.t === 'notify' && e.code === 'peer_idle'), 'fsm: idleWarn at deadline notifies');
+  const ghostEarly = reduceSession(mq, { t: 'cancel' }, 300, CFG);
+  ok(ghostEarly.state.phase === 'preflight', 'fsm: cancel after matched works');
+  let gq: SessionState = { ...initialSessionState(), phase: 'queued', queueStartedAt: 0, pollsSent: 0, timers: { ghostOffer: 30000, queueEnd: 45000 } };
+  const ghostMinus = reduceSession(gq, { t: 'timerFired', id: 'ghostOffer' }, 29999, CFG);
+  eq(ghostMinus.state.timers.ghostOffer, 30000, 'fsm: ghostOffer at deadline-1 ignored');
+  const ghostAt = reduceSession(gq, { t: 'timerFired', id: 'ghostOffer' }, 30000, CFG);
+  ok(ghostAt.effects.some((e) => e.t === 'ui' && (e as { screen?: string }).screen === 'ghostOffer'), 'fsm: ghostOffer at deadline fires');
+  const qErr = reduceSession(gq, { t: 'lobbyError', closeCode: 1013 }, 100, CFG);
+  ok(qErr.state.phase === 'preflight' && qErr.state.error === 'busy', 'fsm: queued lobbyError maps busy');
+  const qCancel = reduceSession(gq, { t: 'cancel' }, 100, CFG);
+  ok(qCancel.state.phase === 'preflight' && qCancel.effects.some((e) => e.t === 'closeLobby'), 'fsm: cancel queued');
+  let res: SessionState = { ...initialSessionState(), phase: 'result', resultAt: 1000, outcome: { result: 'victory', winner: 'host', reason: 'sunk', tick: 5 }, timers: { requeueCooldown: 6000 }, queueStartedAt: 50, matchStartedAt: 100 };
+  const resLeave = reduceSession(res, { t: 'leave' }, 2000, CFG);
+  ok(resLeave.state.phase === 'preflight' && resLeave.state.queueStartedAt === null && resLeave.state.matchStartedAt === null, 'fsm: leave result clears timestamps');
+  const staleReq = reduceSession(res, { t: 'requeue' }, 5999, CFG);
+  ok(staleReq.state.phase === 'result' && staleReq.effects.some((e) => e.t === 'notify' && e.code === 'cooldown'), 'fsm: requeue cooldown exact code');
+  const okReq = reduceSession(res, { t: 'requeue' }, 6000, CFG);
+  ok(okReq.state.phase === 'connecting' && okReq.state.attemptId === 1, 'fsm: requeue at exact cooldown');
+  res = res;
+  const dbg2 = toNetDebug(mm.state, { queueMs: 12 });
+  eq(Object.keys(dbg2).sort(), ['drops', 'inputs', 'lastError', 'phase', 'queueMs', 'region', 'role', 'rttMs', 'snapAgeMs', 'tick'], 'fsm: debug exact key set');
+  ok(!JSON.stringify(dbg2).includes('secret-token-value') && dbg2.region === 'VN', 'fsm: debug has region and no token');
+}
+
+function resultSnapshot(): SessionState {
+  let s = initialSessionState();
+  s = reduceSession(s, { t: 'enter' }, 0, CFG).state;
+  s = reduceSession(s, { t: 'startSearch' }, 0, CFG).state;
+  s = reduceSession(s, { t: 'lobbyConnected' }, 0, CFG).state;
+  s = reduceSession(s, { t: 'matched', role: 'host' }, 1, CFG).state;
+  s = reduceSession(s, { t: 'openRoom' }, 2, CFG).state;
+  s = reduceSession(s, { t: 'peerJoined' }, 3, CFG).state;
+  s = reduceSession(s, { t: 'guestReady', startMsg: {} }, 4, CFG).state;
+  s = reduceSession(s, { t: 'timerFired', id: 'countdown' }, 1504, CFG).state;
+  s = reduceSession(s, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 1 }, 2000, CFG).state;
+  s = reduceSession(s, { t: 'sinkDone' }, 2500, CFG).state;
+  return s;
+}
+
+// ---------- purity, isolation, determinism, fuzz ----------
+{
+  const netDir = new URL('../src/net/', import.meta.url);
+  const files: string[] = [];
+  const walkNet = (dir: URL, prefix: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) walkNet(new URL(entry.name + '/', dir), prefix + entry.name + '/');
+      else if (entry.name.endsWith('.ts')) files.push(prefix + entry.name);
+    }
+  };
+  walkNet(netDir, '');
+  ok(files.length >= 6, 'purity: src/net modules exist');
+  const forbidden = [
+    /node:/, /\bprocess\b/, /\bBuffer\b/, /\bwindow\b/, /\bdocument\b/, /\bnavigator\b/,
+    /\bWebSocket\b/, /\bfetch\s*\(/, /\blocalStorage\b/, /ctx\.storage/, /\bsetTimeout\b/,
+    /\bsetInterval\b/, /setAlarm/, /Date\.now/, /\bnew\s+Date\b/, /Math\.random/,
+    /\bglobalThis\b/, /\beval\s*\(/, /\bnew\s+Function\b/, /\brequire\s*\(/, /\bperformance\b/,
+    /innerHTML/, /\bimport\s*\(/,
+  ];
+  for (const rel of files) {
+    const text = readFileSync(new URL(rel, netDir), 'utf8');
+    for (const re of forbidden) ok(!re.test(text), `purity: ${rel} must not match ${re}`);
+    if (rel !== 'tokens.ts') ok(!/crypto\./.test(text), `purity: ${rel} must not use crypto`);
+    if (rel !== 'tokens.ts' && rel !== 'protocol.ts') {
+      ok(!/\bTextEncoder\b|\bTextDecoder\b|\bbtoa\b|\batob\b/.test(text), `purity: ${rel} no web encoding APIs`);
+    }
+  }
+  ok(files.includes('config.ts') && files.includes('protocol.ts') && files.includes('tokens.ts'), 'purity: core files present');
+  ok(files.includes('lobbyCore.ts') && files.includes('roomCore.ts') && files.includes('sessionFsm.ts'), 'purity: core files present 2');
+
+  const importsNet = (spec: string): boolean => /(^|\/)net\//.test(spec) || spec.startsWith('./net/') || spec.startsWith('../net/');
+  const checkImporters = (dir: URL, prefix: string, skipNet: boolean): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix + entry.name;
+      if (entry.isDirectory()) {
+        if (skipNet && rel === 'net') continue;
+        checkImporters(new URL(entry.name + '/', dir), rel + '/', skipNet);
+        continue;
+      }
+      if (!/\.(ts|tsx|js|mjs|cjs)$/.test(entry.name)) continue;
+      if (rel === 'scripts/netcheck.ts') continue;
+      const text = readFileSync(new URL(entry.name, dir), 'utf8');
+      const specs = [...text.matchAll(/(?:from\s*|import\s*\(|import\s+|require\s*\()\s*['"]([^'"]+)['"]/g)].map((m) => m[1] ?? '');
+      for (const spec of specs) ok(!importsNet(spec), `isolation: ${rel} must not import src/net (${spec})`);
+    }
+  };
+  checkImporters(new URL('../src/', import.meta.url), '', true);
+  checkImporters(new URL('../scripts/', import.meta.url), 'scripts/', false);
+  const viteCfg = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8');
+  for (const input of ['index.html', 'mobile.html', 'duel.html', 'run.html']) {
+    ok(viteCfg.includes(input), `isolation: vite input ${input} unchanged`);
+  }
+
+  // determinism: room, lobby, fsm transcripts are repeatable
+  const runRoomTranscript = () => {
+    let state = emptyRoomState();
+    const log: unknown[] = [];
+    const ctx = rctx(0);
+    for (const ev of [
+      { t: 'join', connId: 'h', role: 'host' },
+      { t: 'join', connId: 'g', role: 'guest' },
+    ] as const) {
+      const r = reduceRoom(state, ev, ctx);
+      state = r.state;
+      log.push(r.effects, r.state);
+    }
+    const r = rmsg(state, 'g', { v: 1, t: 'ctrl', c: 'ready', loaded: true }, ctx);
+    log.push(r.effects, r.state);
+    return log;
+  };
+  eq(runRoomTranscript(), runRoomTranscript(), 'determinism: room transcript repeatable');
+  const runLobbyTranscript = () => {
+    const ids = lobbyIds();
+    const mk = (now: number): LobbyCtx => ({ now, config: DEFAULT_CONFIG, mode: 'on', makeIds: ids });
+    let s = emptyLobbyState();
+    const log: unknown[] = [];
+    for (const ev of [
+      { t: 'open', connId: 'a', region: 'VN' },
+      { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' },
+      { t: 'open', connId: 'b', region: 'US' },
+    ] as const) {
+      const r = reduceLobby(s, ev, mk(0));
+      s = r.state;
+      log.push(r.effects, r.matches, r.state);
+    }
+    const r = reduceLobby(s, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, mk(1000));
+    log.push(r.effects, r.matches, r.state);
+    return log;
+  };
+  eq(runLobbyTranscript(), runLobbyTranscript(), 'determinism: lobby transcript repeatable');
+  const runFsmTranscript = () => {
+    let s = initialSessionState();
+    const log: unknown[] = [];
+    const events: SessionEvent[] = [
+      { t: 'enter' }, { t: 'startSearch' }, { t: 'lobbyConnected' }, { t: 'matched', role: 'guest', region: 'VN' },
+      { t: 'openRoom' }, { t: 'peerJoined' }, { t: 'startReceived' }, { t: 'timerFired', id: 'countdown' },
+    ];
+    let now = 0;
+    for (const ev of events) {
+      now += 1000;
+      const r = reduceSession(s, ev, now, CFG);
+      s = r.state;
+      log.push(r.state, r.effects);
+    }
+    return log;
+  };
+  eq(runFsmTranscript(), runFsmTranscript(), 'determinism: fsm transcript repeatable');
+
+  // Bounded seeded fuzz: two identical 300-iteration campaigns over room/lobby/fsm/protocol.
+  const assertFiniteDeep = (v: unknown, label: string): void => {
+    assert.deepEqual(JSON.parse(JSON.stringify(v)), v, `${label} must be JSON-roundtrippable`);
+    const walk = (x: unknown): void => {
+      if (typeof x === 'number') assert.ok(Number.isFinite(x), `${label} must not contain non-finite numbers`);
+      else if (Array.isArray(x)) for (const item of x) walk(item);
+      else if (x && typeof x === 'object') for (const item of Object.values(x)) walk(item);
+    };
+    walk(v);
+  };
+  const fuzzCampaign = (seed0: number): unknown[] => {
+    let seed = seed0 >>> 0;
+    const rand = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const pick = <T>(arr: readonly T[]): T => arr[rand() % arr.length]!;
+    const transcript: unknown[] = [];
+    let room = emptyRoomState();
+    const initRoom = (now: number): void => {
+      room = emptyRoomState();
+      room = reduceRoom(room, { t: 'join', connId: 'h', role: 'host' }, rctx(now)).state;
+      room = reduceRoom(room, { t: 'join', connId: 'g', role: 'guest' }, rctx(now)).state;
+    };
+    initRoom(0);
+    let lobby = emptyLobbyState();
+    let lobbyNow = 0;
+    let fsm = initialSessionState();
+    fsm = reduceSession(fsm, { t: 'enter' }, 0, CFG).state;
+    let fsmNow = 0;
+    const genRoomFrame = (): string => {
+      const k = rand() % 12;
+      if (k === 0) return '{';
+      if (k === 1) return '[]';
+      if (k === 2) return 'null';
+      if (k === 3) return '{"v":1,"t":"in","seq":' + (rand() % 1000) + ',"throttle":' + ((rand() % 200) / 100 - 0.5) + ',"rudder":' + ((rand() % 200) / 100 - 1) + '}';
+      if (k === 4) return JSON.stringify({ v: 1, t: 'in', seq: rand() % 100, throttle: (rand() % 101) / 100, rudder: ((rand() % 201) - 100) / 100, fire: pick(['tap', 'double', 'bad']), fireSeq: rand() % 10 });
+      if (k === 5) return JSON.stringify({ v: 1, t: 'ctrl', c: pick(['ready', 'surrender', 'bye', 'ping', 'pong', 'start', 'finish', 'hello']), loaded: true, id: 1, ts: 2, seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0, winner: pick(['host', 'guest', 'draw']), reason: pick(['sunk', 'timeout', 'surrender', 'disconnect', 'idle']) });
+      if (k === 6) return ' '.repeat(rand() % 900) + '{"v":1,"t":"in","seq":1,"throttle":0,"rudder":0}';
+      if (k === 7) return JSON.stringify({ v: 1, t: 'snap', tick: rand() % 100, ackIn: rand() % 100, ships: [], shells: [], outcome: null, timeLeftMs: 1000 });
+      if (k === 8) return JSON.stringify({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [{ x: rand() % 100 }] });
+      if (k === 9) return JSON.stringify({ v: pick([1, 2]), t: pick(['in', 'snap', 'ev', 'ctrl', 'hello', 'bogus']), pad: 'x'.repeat(rand() % 600) });
+      if (k === 10) return '{"v":1,"t":"in","seq":' + (rand() % 10) + ',"throttle":0.5,"rudder":0,"pad":"' + '€'.repeat(rand() % 400) + '"}';
+      return 'x'.repeat(8000 + (rand() % 1000));
+    };
+    const fsmEvents: SessionEvent[] = [
+      { t: 'preflightOk' }, { t: 'preflightFail' }, { t: 'startSearch' },
+      { t: 'lobbyConnected' }, { t: 'lobbyError', closeCode: 4001 },
+      { t: 'matched', role: 'host', region: 'VN' }, { t: 'matched', role: 'guest', region: 'US' },
+      { t: 'openRoom' }, { t: 'roomOpened' }, { t: 'peerJoined' }, { t: 'guestReady', startMsg: {} },
+      { t: 'startReceived' }, { t: 'cancel' }, { t: 'leave' }, { t: 'surrender' }, { t: 'pagehide' },
+      { t: 'peerLeft' }, { t: 'socketClosed' }, { t: 'roomError' }, { t: 'sinkDone' }, { t: 'snapshotReceived' },
+      { t: 'peerInputSeen' }, { t: 'requeue' },
+      { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 5 },
+      { t: 'finishReceived', winner: 'draw', reason: 'timeout', tick: 6000 },
+      { t: 'timerFired', id: 'poll' }, { t: 'timerFired', id: 'connect' }, { t: 'timerFired', id: 'countdown' },
+      { t: 'timerFired', id: 'ghostOffer' }, { t: 'timerFired', id: 'queueEnd' }, { t: 'timerFired', id: 'snapshotWarn' },
+      { t: 'timerFired', id: 'peerLost' }, { t: 'timerFired', id: 'idleWarn' }, { t: 'timerFired', id: 'idleConcede' },
+      { t: 'timerFired', id: 'requeueCooldown' },
+    ];
+    for (let i = 0; i < 300; i++) {
+      const now = rand() % 100000;
+      const raw = genRoomFrame();
+      const roomRes = reduceRoom(
+        room,
+        { t: 'message', connId: pick(['h', 'g', 'x']), raw },
+        { now, config: DEFAULT_CONFIG, mode: pick(['on', 'on', 'on', 'drain', 'stop']) },
+      );
+      assertFiniteDeep(roomRes, 'fuzz room result');
+      room = roomRes.state;
+      transcript.push(roomRes.effects, roomRes.state);
+      if (roomRes.effects.some((e) => e.t === 'close')) initRoom(now + 1);
+      if (!room.members.host && !room.members.guest) initRoom(now + 1);
+
+      assertFiniteDeep(parseJsonFrame(raw, 8192), 'fuzz parseJsonFrame');
+      const parsed = parseJsonFrame(raw, 8192);
+      if (parsed.ok) {
+        assertFiniteDeep(validateRoomClientMsg(pick(['host', 'guest']), parsed.value), 'fuzz room validator');
+        assertFiniteDeep(validateLobbyClientMsg(parsed.value), 'fuzz lobby validator');
+        assertFiniteDeep(validateSnap(parsed.value), 'fuzz snap validator');
+        assertFiniteDeep(validateEv(parsed.value), 'fuzz ev validator');
+        assertFiniteDeep(parseIn(parsed.value), 'fuzz parseIn');
+      }
+
+      lobbyNow += rand() % 4000;
+      const lconn = pick(['a', 'b', 'c', 'd']);
+      const lev: LobbyEvent = pick([
+        { t: 'open', connId: lconn, region: pick(['VN', 'US', 'XX', 'gb', 'bad', '']) },
+        { t: 'hello', connId: lconn, v: pick([1, 2]), rulesetHash: pick(['quick-v1', 'old']) },
+        { t: 'poll', connId: lconn },
+        { t: 'bye', connId: lconn },
+        { t: 'close', connId: lconn },
+      ] as LobbyEvent[]);
+      const lr = reduceLobby(lobby, lev, {
+        now: lobbyNow,
+        config: DEFAULT_CONFIG,
+        mode: pick(['on', 'on', 'on', 'drain', 'stop']),
+        makeIds: { roomId: () => 'R'.repeat(21) + String(i % 10) + 'a', nonce: () => 'N'.repeat(22), seed: () => rand() },
+      });
+      assertFiniteDeep(lr, 'fuzz lobby result');
+      lobby = lr.state;
+      transcript.push(lr.effects, lr.matches, lr.state);
+
+      fsmNow += rand() % 3000;
+      const fev = pick(fsmEvents);
+      const fr = reduceSession(fsm, fev, fsmNow, CFG);
+      assertFiniteDeep(fr, 'fuzz fsm result');
+      fsm = fr.state;
+      transcript.push(fr.state, fr.effects);
+    }
+    return transcript;
+  };
+  eq(fuzzCampaign(0x51f15e), fuzzCampaign(0x51f15e), 'fuzz: two identical 300-iteration campaigns match');
+  ok(true, 'fuzz: 2x300 iterations ran without throw and stayed finite');
+  ok(performance.now() - RUN_START < 2000, 'runtime: netcheck under 2 seconds');
+}
+
+console.log(`netcheck: ${assertions} assertions passed`);
