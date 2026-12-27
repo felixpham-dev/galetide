@@ -1,0 +1,20 @@
+name = "galetide-net"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Observability stays off in O0 while the room token travels in the query string.
+[vars]
+QUICK_MATCH_MODE = "stop"
+
+[[durable_objects.bindings]]
+name = "LOBBY"
+class_name = "Lobby"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "Relay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Lobby", "Relay"]
