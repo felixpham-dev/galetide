@@ -5,178 +5,139 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:," />
-    <title>GALETIDE — quick PvP harness</title>
-    <style>
-      * { box-sizing: border-box; }
-      html, body {
-        margin: 0;
-        width: 100%;
-        height: 100%;
-        overflow: hidden;
-        background: #06131c;
-        color: #e8f4f8;
-        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-        overscroll-behavior: none;
-        touch-action: none;
-        -webkit-user-select: none;
-        user-select: none;
-      }
-      [hidden] { display: none !important; }
-      #quickCanvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
-      #quickUi {
-        position: fixed;
-        inset: 0;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        gap: 6px;
-        padding:
-          max(8px, env(safe-area-inset-top))
-          max(8px, env(safe-area-inset-right))
-          max(8px, env(safe-area-inset-bottom))
-          max(8px, env(safe-area-inset-left));
-        pointer-events: none;
-        font-size: 12px;
-      }
-      .panel {
-        pointer-events: auto;
-        background: rgba(5, 20, 30, 0.74);
-        border: 1px solid rgba(150, 215, 235, 0.3);
-        border-radius: 8px;
-        padding: 6px 8px;
-      }
-      .hud-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
-      .hud-title { font-weight: 700; letter-spacing: 0.04em; }
-      .hud-meta { color: #a9cbd8; overflow-wrap: anywhere; }
-      .hud-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
-      button {
-        font: inherit;
-        color: #eaf8fc;
-        background: rgba(22, 66, 86, 0.92);
-        border: 1px solid rgba(150, 215, 235, 0.45);
-        border-radius: 6px;
-        padding: 5px 8px;
-        min-height: 30px;
-        touch-action: none;
-        cursor: pointer;
-      }
-      button:active, button[aria-pressed="true"] { background: rgba(40, 120, 150, 0.96); }
-      button:focus-visible { outline: 2px solid #9fe6ff; outline-offset: 2px; }
-      label.demo-toggle { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-      .hud-ships { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 6px; align-items: stretch; }
-      .ship-card { min-width: 0; }
-      .ship-card strong { display: block; font-size: 11px; letter-spacing: 0.06em; }
-      .ship-card.self { border-color: rgba(110, 225, 220, 0.65); }
-      .ship-card.foe { border-color: rgba(240, 140, 130, 0.65); text-align: right; }
-      .ship-card .line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #cfe6ee; }
-      .timer { align-self: center; text-align: center; font-weight: 700; font-variant-numeric: tabular-nums; padding: 0 4px; }
-      .hints { text-align: center; color: #a9cbd8; font-size: 10px; line-height: 1.3; overflow-wrap: anywhere; }
-      .hud-bottom { display: flex; flex-direction: column; gap: 6px; }
-      .touch-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 8px; }
-      .touch-cluster {
-        pointer-events: auto;
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 4px;
-        width: min(46vw, 178px);
-        padding: 4px;
-        background: rgba(5, 20, 30, 0.62);
-        border: 1px solid rgba(150, 215, 235, 0.24);
-        border-radius: 8px;
-      }
-      .touch-cluster .cluster-label { grid-column: 1 / -1; text-align: center; font-size: 10px; color: #a9cbd8; }
-      .touch-cluster button { padding: 0 2px; height: clamp(30px, 8vh, 38px); font-size: 11px; min-width: 0; }
-      .touch-cluster button.wide { grid-column: span 2; }
-      .result-card {
-        position: fixed;
-        left: 50%;
-        top: 50%;
-        transform: translate(-50%, -50%);
-        width: min(86vw, 340px);
-        text-align: center;
-        pointer-events: auto;
-        background: rgba(5, 20, 30, 0.9);
-        border: 1px solid rgba(150, 215, 235, 0.55);
-        border-radius: 10px;
-        padding: 14px 12px;
-        z-index: 5;
-      }
-      .result-card h2 { margin: 0 0 4px; font-size: 20px; letter-spacing: 0.08em; }
-      .result-card p { margin: 0 0 10px; color: #cfe6ee; }
-      #debugPanel { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; overflow-wrap: anywhere; white-space: pre-wrap; }
-      #bootError { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; background: #06131c; z-index: 10; }
-      @media (max-height: 380px) {
-        #quickUi { font-size: 11px; gap: 4px; }
-        .panel { padding: 4px 6px; }
-        .hints { display: none; }
-        .touch-cluster button { height: clamp(26px, 9vh, 32px); }
-      }
-    </style>
+    <link rel="stylesheet" href="/src/quick/quick.css" />
+    <title>GALETIDE — Quick Match</title>
   </head>
   <body>
-    <canvas id="quickCanvas" aria-label="Local PvP arena"></canvas>
-    <div id="quickUi">
-      <div class="hud-top panel" aria-label="Match status">
-        <span class="hud-title">QUICK PVP HARNESS</span>
-        <span class="hud-meta" id="seedLabel">seed —</span>
-        <span class="hud-meta" id="timerLabel" aria-live="off">—</span>
-        <div class="hud-buttons">
-          <label class="demo-toggle"><input id="demoCheck" type="checkbox" /> demo</label>
-          <button id="viewBtn" type="button" aria-label="Toggle host or guest view">VIEW: HOST</button>
-          <button id="restartBtn" type="button">RESTART</button>
+    <div id="quickApp">
+      <canvas id="quickCanvas" aria-label="Quick Match storm arena"></canvas>
+
+      <div id="quickHud" hidden>
+        <div class="qm-hud-top">
+          <span id="qmPill" class="qm-pill" role="status">Live via relay</span>
+          <span id="qmTimer" class="qm-timer" aria-live="off">—</span>
+          <button id="qmLeave" class="qm-btn qm-btn-quiet" type="button">LEAVE</button>
+        </div>
+        <div class="qm-hud-ships">
+          <div class="qm-ship qm-self" aria-label="Your ship">
+            <strong>YOU</strong>
+            <div id="qmSelfHull">HULL —</div>
+            <div id="qmSelfReload">PORT — · STAR —</div>
+            <div id="qmSelfSpeed">SPD —</div>
+          </div>
+          <div class="qm-ship qm-foe" aria-label="Rival ship">
+            <strong>RIVAL</strong>
+            <div id="qmFoeHull">HULL —</div>
+            <div id="qmFoeReload">PORT — · STAR —</div>
+            <div id="qmFoeSpeed">SPD —</div>
+          </div>
+        </div>
+        <div id="qmTouch" class="qm-touch" role="group" aria-label="Ship controls">
+          <button type="button" data-qc="left" aria-label="Steer left">L</button>
+          <button type="button" data-qc="thr" aria-label="Throttle">FWD</button>
+          <button type="button" data-qc="right" aria-label="Steer right">R</button>
+          <button type="button" class="qm-wide" data-qc="fire" aria-label="Fire">FIRE</button>
+          <button type="button" data-qc="dbl" aria-label="Double shot">DBL</button>
         </div>
       </div>
-      <div id="resultCard" class="result-card" role="status" aria-live="polite" hidden>
-        <h2 id="resultTitle"></h2>
-        <p id="resultDetail"></p>
-        <button id="resultRestartBtn" type="button">RESTART</button>
-      </div>
-      <div class="hud-bottom">
-        <div class="panel">
-          <div class="hud-ships">
-            <div class="ship-card self panel" aria-label="Your ship">
-              <strong>YOU</strong>
-              <div class="line" id="selfHull">HULL —</div>
-              <div class="line" id="selfReload">PORT — · STAR —</div>
-              <div class="line" id="selfSpeed">SPD —</div>
+
+      <div id="quickOverlayLayer">
+        <section id="qmPreflight" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmPreflightTitle" hidden>
+          <div class="qm-panel" tabindex="-1">
+            <h2 id="qmPreflightTitle">BROADSIDE QUICK MATCH</h2>
+            <p>1v1 stranger · Standard rules · 35–100s · Unranked</p>
+            <p id="qmRegionLine">Your region: approx. <span id="qmRegionName">…</span> (from your connection)</p>
+            <button id="qmRegionToggle" class="qm-btn qm-btn-quiet" type="button" aria-pressed="true">SHOW MY REGION: ON</button>
+            <p class="qm-note">No accounts, chat or match history. Region comes from your connection, is not stored, and is only used to prefer a rival from another region.</p>
+            <p id="qmRelayStatus" class="qm-status">Checking relay…</p>
+            <div class="qm-actions">
+              <button id="qmFind" class="qm-btn qm-btn-primary" type="button" disabled aria-describedby="qmRelayStatus">FIND RIVAL</button>
+              <a class="qm-btn" href="/duel">PRACTICE VS AI</a>
+              <a class="qm-btn" href="/duel">SAIL SOLO</a>
             </div>
-            <div class="timer" id="centerTimer">—</div>
-            <div class="ship-card foe panel" aria-label="Rival ship">
-              <strong>RIVAL</strong>
-              <div class="line" id="foeHull">HULL —</div>
-              <div class="line" id="foeReload">PORT — · STAR —</div>
-              <div class="line" id="foeSpeed">SPD —</div>
+          </div>
+        </section>
+
+        <section id="qmQueue" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmQueueTitle" hidden>
+          <div class="qm-panel" tabindex="-1">
+            <h2 id="qmQueueTitle">FINDING RIVAL</h2>
+            <p id="qmQueueStatus" class="qm-status">Looking for a stranger in another region…</p>
+            <p id="qmQueueTimer" class="qm-timer" aria-live="off">0:00</p>
+            <button id="qmGhost" class="qm-btn" type="button" hidden aria-describedby="qmGhostNote">PLAY THE STORM GHOST</button>
+            <p id="qmGhostNote" class="qm-note" hidden>Practice vs AI — not a live opponent</p>
+            <div class="qm-actions">
+              <button id="qmCancel" class="qm-btn qm-btn-quiet" type="button">CANCEL</button>
             </div>
           </div>
-          <div class="hints">HOST W/S/A/D · F tap · G dbl || GUEST ↑/↓/←/→ · Enter tap · Shift+Enter dbl</div>
-          <div id="debugPanel" hidden></div>
-        </div>
-        <div class="touch-row">
-          <div class="touch-cluster" aria-label="Host touch controls">
-            <span class="cluster-label">HOST</span>
-            <button type="button" data-slot="0" data-control="left" aria-label="Host steer left">L</button>
-            <button type="button" data-slot="0" data-control="thr" aria-label="Host throttle">FWD</button>
-            <button type="button" data-slot="0" data-control="right" aria-label="Host steer right">R</button>
-            <button type="button" class="wide" data-slot="0" data-control="fire" aria-label="Host fire">FIRE</button>
-            <button type="button" data-slot="0" data-control="dbl" aria-label="Host double shot">DBL</button>
+        </section>
+
+        <section id="qmMatched" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmMatchedTitle" hidden>
+          <div class="qm-panel" tabindex="-1">
+            <h2 id="qmMatchedTitle">MATCHED</h2>
+            <p id="qmRivalLabel">Rival · approx. …</p>
+            <p id="qmConnectStatus" class="qm-status">Opening the relay room…</p>
+            <div class="qm-actions">
+              <button id="qmMatchedCancel" class="qm-btn qm-btn-quiet" type="button">CANCEL</button>
+            </div>
           </div>
-          <div class="touch-cluster" aria-label="Guest touch controls">
-            <span class="cluster-label">GUEST</span>
-            <button type="button" data-slot="1" data-control="left" aria-label="Guest steer left">L</button>
-            <button type="button" data-slot="1" data-control="thr" aria-label="Guest throttle">FWD</button>
-            <button type="button" data-slot="1" data-control="right" aria-label="Guest steer right">R</button>
-            <button type="button" class="wide" data-slot="1" data-control="fire" aria-label="Guest fire">FIRE</button>
-            <button type="button" data-slot="1" data-control="dbl" aria-label="Guest double shot">DBL</button>
+        </section>
+
+        <section id="qmCountdown" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmCountdownTitle" hidden>
+          <div class="qm-panel qm-center" tabindex="-1">
+            <h2 id="qmCountdownTitle">STARTING</h2>
+            <p id="qmCountdownText" class="qm-big">3</p>
+            <p class="qm-note">No pause online. Leaving concedes the duel.</p>
           </div>
-        </div>
+        </section>
+
+        <section id="qmResult" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmResultTitle" hidden>
+          <div class="qm-panel qm-center" tabindex="-1">
+            <h2 id="qmResultTitle">—</h2>
+            <p id="qmResultDetail">—</p>
+            <p id="qmResultRival" class="qm-note">—</p>
+            <p id="qmResultSeed" class="qm-note">—</p>
+            <div class="qm-actions">
+              <button id="qmNewRival" class="qm-btn qm-btn-primary" type="button">FIND NEW RIVAL</button>
+              <a class="qm-btn" href="/duel">SAIL SOLO</a>
+            </div>
+          </div>
+        </section>
+
+        <section id="qmError" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmErrorTitle" hidden>
+          <div class="qm-panel" tabindex="-1">
+            <h2 id="qmErrorTitle">QUICK MATCH</h2>
+            <p id="qmErrorText" class="qm-status">Quick Match is unavailable right now</p>
+            <div class="qm-actions">
+              <button id="qmErrorRetry" class="qm-btn qm-btn-primary" type="button">TRY AGAIN</button>
+              <a class="qm-btn" href="/duel">PLAY GHOST</a>
+              <a class="qm-btn" href="/duel">SAIL SOLO</a>
+            </div>
+          </div>
+        </section>
+
+        <section id="qmLeaveConfirm" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmLeaveTitle" hidden>
+          <div class="qm-panel" tabindex="-1">
+            <h2 id="qmLeaveTitle">LEAVE DUEL?</h2>
+            <p>You will concede.</p>
+            <div class="qm-actions">
+              <button id="qmStay" class="qm-btn qm-btn-primary" type="button">STAY</button>
+              <button id="qmConcede" class="qm-btn qm-btn-quiet" type="button">LEAVE</button>
+            </div>
+          </div>
+        </section>
       </div>
+
+      <div id="qmToast" class="qm-toast" role="status" hidden></div>
+      <div id="qmSrStatus" class="qm-sr" role="status" aria-atomic="true"></div>
+      <div id="qmDebug" class="qm-debug" hidden></div>
     </div>
+
     <div id="bootError" hidden>
       <div>
         <h2>WebGL2 required</h2>
-        <p id="bootErrorText">This local harness needs a WebGL2-capable browser.</p>
+        <p id="bootErrorText">Quick Match needs a WebGL2-capable browser.</p>
       </div>
     </div>
-    <script type="module" src="/src/quickMain.ts"></script>
+    <script type="module" src="/src/quickBoot.ts"></script>
   </body>
 </html>

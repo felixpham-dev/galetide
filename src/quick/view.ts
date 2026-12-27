@@ -1,0 +1,298 @@
+// Browser view adapter: GameView + perspective + FX for host and guest render frames.
+import { GameView } from '../render/scene.ts';
+import {
+  extraRenderZones,
+  hudModel,
+  resultCopy,
+  toRenderDuel,
+  type HudModel,
+  type LocalSlot,
+  type ResultCopy,
+} from '../render/perspective.ts';
+import {
+  PVP_AMP_SCALE,
+  type PvpLightningZone,
+  type PvpOutcome,
+  type PvpOutcomeReason,
+  type PvpSlot,
+  type PvpState,
+} from '../sim/pvp.ts';
+import { makeDuelWaveSet, sampleWave, type WaveSet } from '../sim/waves.ts';
+import { encodeEvent, type GuestSample, type WireEvent } from '../net/client.ts';
+import type { SnapOutcome, SnapShip } from '../net/protocol.ts';
+import type { ShipState } from '../sim/duelShared.ts';
+import { ARENA_RADIUS } from '../sim/duelShared.ts';
+
+const OUTCOME_REASONS: PvpOutcomeReason[] = ['sunk', 'timeout', 'surrender', 'disconnect', 'idle'];
+
+function toOutcome(wire: SnapOutcome | null): PvpOutcome | null {
+  if (!wire) return null;
+  const winner: PvpSlot | null = wire.winner === 'host' ? 0 : wire.winner === 'guest' ? 1 : null;
+  const reason = OUTCOME_REASONS.includes(wire.reason as PvpOutcomeReason) ? (wire.reason as PvpOutcomeReason) : 'timeout';
+  return { winner, reason, tick: wire.tick };
+}
+
+function snapShipToShip(s: SnapShip, slot: PvpSlot): ShipState {
+  return {
+    side: slot === 0 ? 'player' : 'enemy',
+    x: s.x,
+    y: s.y,
+    z: s.z,
+    yaw: s.yaw,
+    speed: s.speed,
+    throttle: s.throttle,
+    rudder: s.rudder,
+    hull: s.hull,
+    hullMax: 100,
+    reloadPort: s.reloadPort,
+    reloadStar: s.reloadStar,
+    pitch: 0,
+    roll: 0,
+    dead: s.dead,
+    sinkT: s.sinkT,
+  };
+}
+
+export class QuickView {
+  readonly view: GameView;
+  readonly seed: number;
+  readonly waves: WaveSet;
+  localSlot: LocalSlot = 0;
+  outcomeT = 0;
+  private localFireCueAt = -1;
+  private skipSelfFired = 0;
+  private lastFrame: PvpState | null = null;
+  private zones: PvpLightningZone[] = [];
+
+  constructor(canvas: HTMLCanvasElement, seed: number) {
+    this.seed = seed;
+    this.waves = makeDuelWaveSet(seed);
+    this.view = new GameView(canvas, this.waves, seed);
+    this.view.enableDuel({ low: false, postfx: this.view.supportsHighPostfx() });
+    this.view.setDuelEnemyKind('duel');
+    this.view.setDuelGhost(null);
+    this.applyComfort();
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    try {
+      mq.addEventListener('change', this.applyComfort);
+    } catch {
+      // older engines: no dynamic subscribe
+    }
+  }
+
+  applyComfort = (): void => {
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    this.view.setDuelComfort(reduced, 1);
+  };
+
+  reset(_seed: number, localSlot: LocalSlot, state: PvpState): void {
+    this.localSlot = localSlot;
+    this.outcomeT = 0;
+    this.skipSelfFired = 0;
+    this.localFireCueAt = -1;
+    this.lastFrame = state;
+    this.zones = state.lightning.zones;
+    this.view.resetCameraDuel(toRenderDuel(state, localSlot, 0));
+    this.view.setDuelEnemyKind('duel');
+    this.view.setDuelGhost(null);
+  }
+
+  private frameFromGuest(sample: GuestSample): PvpState {
+    const ships: [ShipState, ShipState] = [snapShipToShip(sample.ships[0], 0), snapShipToShip(sample.ships[1], 1)];
+    const self = sample.predictedSelf;
+    if (self && !ships[1].dead && sample.offset.ttlMs > 0) {
+      ships[1].x = self.x + sample.offset.x;
+      ships[1].z = self.z + sample.offset.z;
+      ships[1].yaw = self.yaw + sample.offset.yaw;
+      ships[1].speed = self.speed;
+    } else if (self && !ships[1].dead) {
+      ships[1].x = self.x;
+      ships[1].z = self.z;
+      ships[1].yaw = self.yaw;
+      ships[1].speed = self.speed;
+    }
+    for (const slot of [0, 1] as const) {
+      const ship = ships[slot];
+      ship.x = Math.max(-ARENA_RADIUS, Math.min(ARENA_RADIUS, ship.x));
+      ship.z = Math.max(-ARENA_RADIUS, Math.min(ARENA_RADIUS, ship.z));
+      ship.hull = Math.max(0, Math.min(100, ship.hull));
+      ship.reloadPort = Math.max(0, Math.min(60, ship.reloadPort));
+      ship.reloadStar = Math.max(0, Math.min(60, ship.reloadStar));
+      ship.sinkT = Math.max(0, Math.min(10, ship.sinkT));
+    }
+    // cosmetic buoyancy always from the single world presentation tick
+    const t = sample.tick / 60;
+    for (const slot of [0, 1] as const) {
+      const ship = ships[slot];
+      if (!ship.dead) ship.y = sampleWave(this.waves, ship.x, ship.z, t, PVP_AMP_SCALE).y;
+    }
+    const shells = sample.shells.map((sh) => ({
+      x: sh.x,
+      y: sh.y,
+      z: sh.z,
+      vx: sh.vx,
+      vy: sh.vy,
+      vz: sh.vz,
+      owner: sh.owner === 0 ? ('player' as const) : ('enemy' as const),
+      damage: sh.damage,
+      age: sh.age,
+    }));
+    return {
+      seed: sample.seed,
+      tick: sample.tick,
+      rngState: { ship: [0, 0], hazards: 0, lightning: 0 },
+      ships,
+      shells,
+      reefs: sample.reefs,
+      lightning: { nextAtTick: null, nextGapTicks: 0, zones: sample.zones, roundsDone: 0 },
+      outcome: toOutcome(sample.outcome),
+      timeLeftMs: sample.timeLeftMs,
+      reefCooldown: [0, 0],
+    };
+  }
+
+  renderHost(state: PvpState, dtSeconds: number): void {
+    this.updateSlot(this.localSlot);
+    this.lastFrame = state;
+    this.zones = state.lightning.zones;
+    const rd = toRenderDuel(state, this.localSlot, this.outcomeT);
+    const extra = extraRenderZones(state, this.localSlot)[0] ?? null;
+    this.view.updateDuel(dtSeconds, rd, state.tick / 60, 0.85, PVP_AMP_SCALE, 0, false, extra);
+  }
+
+  renderGuest(sample: GuestSample, dtSeconds: number): void {
+    this.updateSlot(this.localSlot);
+    const frame = this.frameFromGuest(sample);
+    this.lastFrame = frame;
+    this.zones = frame.lightning.zones;
+    const rd = toRenderDuel(frame, this.localSlot, this.outcomeT);
+    const extra = extraRenderZones(frame, this.localSlot)[0] ?? null;
+    this.view.updateDuel(dtSeconds, rd, sample.tick / 60, 0.85, PVP_AMP_SCALE, 0, false, extra);
+  }
+
+  setLocalSlot(slot: LocalSlot): void {
+    if (slot === this.localSlot) return;
+    this.localSlot = slot;
+    if (this.lastFrame) this.view.resetCameraDuel(toRenderDuel(this.lastFrame, slot, this.outcomeT));
+  }
+
+  private updateSlot(slot: LocalSlot): void {
+    if (slot !== this.localSlot) this.setLocalSlot(slot);
+  }
+
+  hud(frame: PvpState | null): HudModel | null {
+    if (!frame) return null;
+    return hudModel(frame, this.localSlot);
+  }
+
+  result(frame: PvpState | null): ResultCopy {
+    return resultCopy(frame ? frame.outcome : null, this.localSlot);
+  }
+
+  /** Local predicted muzzle cue for the guest; authoritative self `fired` is then suppressed once. */
+  predictLocalFire(slot: PvpSlot, side: 1 | -1, double: boolean, ship: ShipState | null, nowMs: number): void {
+    if (slot !== this.localSlot || !ship || !this.lastFrame) return;
+    const rd = toRenderDuel(this.lastFrame, this.localSlot, this.outcomeT);
+    this.view.broadsideFx(rd.player, side, double);
+    this.view.addShake(0.14);
+    this.skipSelfFired = Math.min(4, this.skipSelfFired + 1);
+    this.localFireCueAt = nowMs;
+  }
+
+  applyHostEvents(events: { t: string }[], tick: number): number {
+    const wire: WireEvent[] = [];
+    for (const e of events) {
+      try {
+        wire.push(encodeEvent(e as never, tick));
+      } catch {
+        // ignore unknown host event shapes
+      }
+    }
+    return this.applyWireEvents(wire, tick, true);
+  }
+
+  /** Apply wire events once; returns number of accepted events. */
+  applyWireEvents(events: WireEvent[], renderTick: number, isHost: boolean): number {
+    if (!this.lastFrame) return 0;
+    const rd = toRenderDuel(this.lastFrame, this.localSlot, this.outcomeT);
+    let applied = 0;
+    let lightningShakenRound = -1;
+    for (const e of events) {
+      switch (e.k) {
+        case 'fired': {
+          if (!isHost && e.slot === this.localSlot && this.skipSelfFired > 0) {
+            this.skipSelfFired--;
+            break;
+          }
+          const ship = e.slot === this.localSlot ? rd.player : rd.enemy;
+          this.view.broadsideFx(ship, e.side, e.double);
+          this.view.addShake(e.slot === this.localSlot ? 0.18 : 0.1);
+          applied++;
+          break;
+        }
+        case 'hit': {
+          const target = e.targetSlot === this.localSlot ? rd.player : rd.enemy;
+          this.view.woodHitFx(target, e.x, e.y, e.z, e.rake);
+          applied++;
+          break;
+        }
+        case 'splash': {
+          const selfShip = this.lastFrame.ships[this.localSlot];
+          const near = Math.hypot(e.x - selfShip.x, e.z - selfShip.z) < 60;
+          this.view.splashFx(e.x, e.y, e.z, near ? 1 : 0.8);
+          applied++;
+          break;
+        }
+        case 'reef': {
+          const ship = e.slot === this.localSlot ? rd.player : rd.enemy;
+          this.view.reefShipFx(ship, e.x, e.y, e.z);
+          this.view.addShake(e.slot === this.localSlot ? 0.35 : 0.18);
+          applied++;
+          break;
+        }
+        case 'reefShellHit':
+          this.view.reefShellFx(e.x, e.y, e.z);
+          applied++;
+          break;
+        case 'lightningStrike': {
+          const time = renderTick / 60;
+          for (const zone of e.zones) {
+            const y = sampleWave(this.waves, zone.x, zone.z, time, PVP_AMP_SCALE).y;
+            this.view.lightningStrikeFx(zone.x, y, zone.z, zone.radius);
+          }
+          if (lightningShakenRound !== e.round) {
+            lightningShakenRound = e.round;
+            this.view.addShake(e.hitSlots[this.localSlot] ? 0.7 : 0.35);
+          }
+          applied++;
+          break;
+        }
+        case 'lightningWarn':
+          applied++;
+          break;
+      }
+    }
+    this.localFireCueAt = this.localFireCueAt;
+    return applied;
+  }
+
+  getFrame(): PvpState | null {
+    return this.lastFrame;
+  }
+
+  getZoneCount(): number {
+    return this.zones.length;
+  }
+
+  getLayout(): ReturnType<GameView['getLayoutInfo']> {
+    return this.view.getLayoutInfo();
+  }
+
+  dispose(): void {
+    try {
+      this.view.dispose();
+    } catch {
+      // ignore
+    }
+  }
+}
