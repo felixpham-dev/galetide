@@ -1,0 +1,295 @@
+import { DEFAULT_CONFIG, MAX_LOBBY_BYTES, normalizeRegion, parseMode, type Mode } from '../../../src/net/config.ts';
+import { parseJsonFrame, validateLobbyClientMsg, type MatchedMsg } from '../../../src/net/protocol.ts';
+import { randomId, signToken } from '../../../src/net/tokens.ts';
+import {
+  reduceLobby,
+  type LobbyCtx,
+  type LobbyEffect,
+  type LobbyEntry,
+  type LobbyEvent,
+  type LobbyMatch,
+  type LobbyState,
+} from '../../../src/net/lobbyCore.ts';
+import { jsonResponse, safeClose, safeSend, socketUsable, type Env } from './http.ts';
+
+interface LobbyAttachment {
+  v: 2;
+  connId: string;
+  entry?: LobbyEntry;
+}
+
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isLobbyEntry(value: unknown, connId: string): value is LobbyEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const e = value as Record<string, unknown>;
+  if (e.connId !== connId) return false;
+  if (e.st !== 'new' && e.st !== 'queued' && e.st !== 'matched') return false;
+  if (typeof e.region !== 'string' || typeof e.rulesetHash !== 'string') return false;
+  for (const k of ['joinedAt', 'relaxAt', 'polls', 'lastSeen', 'bucketTokens', 'bucketLast']) {
+    if (typeof e[k] !== 'number' || !Number.isFinite(e[k])) return false;
+  }
+  return true;
+}
+
+function readAttachment(ws: WebSocket): LobbyAttachment | null {
+  try {
+    const raw = ws.deserializeAttachment();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const o = raw as Record<string, unknown>;
+    if (o.v !== 2 || typeof o.connId !== 'string' || o.connId.length === 0 || o.connId.length > 64) return null;
+    if (DANGEROUS_KEYS.has(o.connId)) return null;
+    if (o.entry !== undefined && !isLobbyEntry(o.entry, o.connId)) return null;
+    return o as unknown as LobbyAttachment;
+  } catch {
+    return null;
+  }
+}
+
+export class Lobby {
+  private readonly ctx: DurableObjectState;
+  private readonly env: Env;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+
+  private mode(): Mode {
+    return parseMode(this.env.QUICK_MATCH_MODE);
+  }
+
+  private ctxOf(now: number): LobbyCtx {
+    return {
+      now,
+      config: DEFAULT_CONFIG,
+      mode: this.mode(),
+      makeIds: {
+        roomId: () => randomId(16),
+        nonce: () => randomId(16),
+        seed: () => {
+          const buf = new Uint32Array(1);
+          crypto.getRandomValues(buf);
+          return buf[0]! & 0x7fffffff;
+        },
+      },
+    };
+  }
+
+  private load(): { entries: Record<string, LobbyEntry>; sockets: Map<string, WebSocket> } {
+    const entries: Record<string, LobbyEntry> = {};
+    const sockets = new Map<string, WebSocket>();
+    for (const ws of this.ctx.getWebSockets()) {
+      if (!socketUsable(ws)) continue;
+      const att = readAttachment(ws);
+      if (!att) {
+        safeClose(ws, 1011, 'internal');
+        continue;
+      }
+      if (sockets.has(att.connId)) {
+        safeClose(ws, 1011, 'internal');
+        continue;
+      }
+      sockets.set(att.connId, ws);
+      if (att.entry) entries[att.connId] = att.entry;
+    }
+    return { entries, sockets };
+  }
+
+  private persist(state: LobbyState, sockets: Map<string, WebSocket>): void {
+    for (const [connId, ws] of sockets) {
+      if (!socketUsable(ws)) continue;
+      const entry = Object.prototype.hasOwnProperty.call(state.entries, connId) ? state.entries[connId] : undefined;
+      const att: LobbyAttachment = entry ? { v: 2, connId, entry } : { v: 2, connId };
+      try {
+        ws.serializeAttachment(att);
+      } catch {
+        safeClose(ws, 1011, 'internal');
+      }
+    }
+  }
+
+  private applyEffects(effects: LobbyEffect[], sockets: Map<string, WebSocket>): void {
+    for (const e of effects) {
+      const ws = sockets.get(e.connId);
+      if (!ws) continue;
+      if (e.t === 'send') safeSend(ws, e.msg);
+      else safeClose(ws, e.code, e.reason);
+    }
+  }
+
+  private drop(ws: WebSocket, connId: string, code: number, reason: string): void {
+    try {
+      ws.serializeAttachment({ v: 2, connId } satisfies LobbyAttachment);
+    } catch {
+      // already closing
+    }
+    safeClose(ws, code, reason);
+  }
+
+  private handleCloseEvent(connId: string): void {
+    const { entries, sockets } = this.load();
+    const res = reduceLobby({ entries }, { t: 'close', connId }, this.ctxOf(Date.now()));
+    this.persist(res.state, sockets);
+    this.applyEffects(res.effects, sockets);
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const mode = this.mode();
+    if (mode !== 'on') return jsonResponse({ error: 'quick_unavailable', mode }, 503, { 'Retry-After': '60' });
+    if (!this.env.TICKET_SECRET) return jsonResponse({ error: 'server_misconfigured' }, 503);
+    const { entries, sockets } = this.load();
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    const connId = randomId(16);
+    sockets.set(connId, server);
+    const now = Date.now();
+    const region = normalizeRegion(request.headers.get('x-gal-country'));
+    const result = reduceLobby({ entries }, { t: 'open', connId, region }, this.ctxOf(now));
+    this.ctx.acceptWebSocket(server);
+    this.persist(result.state, sockets);
+    this.applyEffects(result.effects, sockets);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+    const att = readAttachment(ws);
+    if (!att) {
+      safeClose(ws, 1011, 'internal');
+      return;
+    }
+    if (!att.entry) {
+      this.drop(ws, att.connId, 1011, 'internal');
+      return;
+    }
+    const parsed = parseJsonFrame(raw, MAX_LOBBY_BYTES);
+    if (!parsed.ok) {
+      this.drop(ws, att.connId, parsed.code, parsed.reason);
+      return;
+    }
+    const valid = validateLobbyClientMsg(parsed.value);
+    if (!valid.ok) {
+      this.drop(ws, att.connId, valid.code, valid.reason);
+      return;
+    }
+    const msg = valid.value;
+    const connId = att.connId;
+    let event: LobbyEvent;
+    if (msg.t === 'hello') event = { t: 'hello', connId, v: msg.v, rulesetHash: msg.rulesetHash };
+    else if (msg.t === 'poll') event = { t: 'poll', connId };
+    else event = { t: 'bye', connId };
+    const now = Date.now();
+    const { entries, sockets } = this.load();
+    if (!sockets.has(connId)) {
+      safeClose(ws, 1011, 'internal');
+      return;
+    }
+    const result = reduceLobby({ entries }, event, this.ctxOf(now));
+    this.persist(result.state, sockets);
+    this.applyEffects(result.effects, sockets);
+    if (result.matches.length > 0) await this.sendMatches(result.matches, sockets, now);
+  }
+
+  webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    const att = readAttachment(ws);
+    if (att) this.handleCloseEvent(att.connId);
+    if (code !== 1006) safeClose(ws, code, reason);
+  }
+
+  webSocketError(ws: WebSocket): void {
+    const att = readAttachment(ws);
+    if (att) this.handleCloseEvent(att.connId);
+    safeClose(ws, 1011, 'ws_error');
+  }
+
+  private dropPair(m: LobbyMatch): void {
+    const live = this.load();
+    const h = live.sockets.get(m.hostConnId);
+    const g = live.sockets.get(m.guestConnId);
+    if (h) this.drop(h, m.hostConnId, 1011, 'internal');
+    if (g) this.drop(g, m.guestConnId, 1011, 'internal');
+  }
+
+  private async sendMatches(matches: LobbyMatch[], sockets: Map<string, WebSocket>, now: number): Promise<void> {
+    const secret = this.env.TICKET_SECRET;
+    if (!secret) {
+      for (const m of matches) {
+        const h = sockets.get(m.hostConnId);
+        const g = sockets.get(m.guestConnId);
+        if (h) this.drop(h, m.hostConnId, 1011, 'internal');
+        if (g) this.drop(g, m.guestConnId, 1011, 'internal');
+      }
+      return;
+    }
+    const livePair = (m: LobbyMatch): { host: WebSocket; guest: WebSocket } | null => {
+      const live = this.load();
+      const host = live.sockets.get(m.hostConnId);
+      const guest = live.sockets.get(m.guestConnId);
+      const ok =
+        host !== undefined &&
+        guest !== undefined &&
+        live.entries[m.hostConnId]?.st === 'matched' &&
+        live.entries[m.guestConnId]?.st === 'matched';
+      if (!ok) {
+        if (host) this.drop(host, m.hostConnId, 1011, 'internal');
+        if (guest) this.drop(guest, m.guestConnId, 1011, 'internal');
+        return null;
+      }
+      return { host, guest };
+    };
+    for (const m of matches) {
+      let pair = livePair(m);
+      if (!pair) continue;
+      let hostToken: string;
+      let guestToken: string;
+      try {
+        hostToken = await signToken(secret, {
+          roomId: m.roomId,
+          role: 'h',
+          nowMs: now,
+          nonce: m.nonce,
+          ttlS: DEFAULT_CONFIG.tokenTtlS,
+        });
+        guestToken = await signToken(secret, {
+          roomId: m.roomId,
+          role: 'g',
+          nowMs: now,
+          nonce: m.nonce,
+          ttlS: DEFAULT_CONFIG.tokenTtlS,
+        });
+      } catch {
+        this.dropPair(m);
+        continue;
+      }
+      // Re-read after await: a socket can enter CLOSING or lose its matched entry while signing.
+      pair = livePair(m);
+      if (!pair) continue;
+      const hostMsg: MatchedMsg = {
+        v: 1,
+        t: 'matched',
+        roomId: m.roomId,
+        role: m.hostRole,
+        token: hostToken,
+        relayPath: '/ws/room',
+        peerRegion: m.peerRegionHost,
+        seed: m.seed,
+        rulesetHash: m.rulesetHash,
+      };
+      const guestMsg: MatchedMsg = {
+        v: 1,
+        t: 'matched',
+        roomId: m.roomId,
+        role: m.guestRole,
+        token: guestToken,
+        relayPath: '/ws/room',
+        peerRegion: m.peerRegionGuest,
+        seed: m.seed,
+        rulesetHash: m.rulesetHash,
+      };
+      const hostSent = safeSend(pair.host, hostMsg);
+      const guestSent = safeSend(pair.guest, guestMsg);
+      if (!hostSent || !guestSent) this.dropPair(m);
+    }
+  }
+}

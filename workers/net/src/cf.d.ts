@@ -1,10 +1,11 @@
-// Minimal Workers/DO ambient types for the spike; avoids adding @cloudflare/workers-types.
+// Minimal Workers/DO ambient types; avoids adding @cloudflare/workers-types.
 
 interface Fetcher {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 }
 
 interface DurableObjectId {
+  readonly name?: string;
   toString(): string;
 }
 
@@ -14,8 +15,9 @@ interface DurableObjectNamespace {
 }
 
 interface DurableObjectState {
-  acceptWebSocket(ws: WebSocket): void;
-  getWebSockets(): WebSocket[];
+  readonly id: DurableObjectId;
+  acceptWebSocket(ws: WebSocket, tags?: string[]): void;
+  getWebSockets(tag?: string): WebSocket[];
 }
 
 interface WebSocket {
