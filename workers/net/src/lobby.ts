@@ -1,5 +1,5 @@
-import { DEFAULT_CONFIG, MAX_LOBBY_BYTES, normalizeRegion, parseMode, type Mode } from '../../../src/net/config.ts';
-import { parseJsonFrame, validateLobbyClientMsg, type MatchedMsg } from '../../../src/net/protocol.ts';
+import { DEFAULT_CONFIG, MAX_LOBBY_BYTES, normalizeRegion, parseMode, validateConfig, type Mode } from '../../../src/net/config.ts';
+import { parseJsonFrame, validateLobbyClientMsg, type CloseCode, type MatchedMsg } from '../../../src/net/protocol.ts';
 import { randomId, signToken } from '../../../src/net/tokens.ts';
 import {
   reduceLobby,
@@ -11,6 +11,7 @@ import {
   type LobbyState,
 } from '../../../src/net/lobbyCore.ts';
 import { jsonResponse, safeClose, safeSend, socketUsable, type Env } from './http.ts';
+import { logEvent } from './obs.ts';
 
 interface LobbyAttachment {
   v: 2;
@@ -19,16 +20,21 @@ interface LobbyAttachment {
 }
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const REGION_RE = /^[A-Z]{2}$/;
 
 function isLobbyEntry(value: unknown, connId: string): value is LobbyEntry {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const e = value as Record<string, unknown>;
   if (e.connId !== connId) return false;
   if (e.st !== 'new' && e.st !== 'queued' && e.st !== 'matched') return false;
-  if (typeof e.region !== 'string' || typeof e.rulesetHash !== 'string') return false;
+  if (typeof e.region !== 'string' || !REGION_RE.test(e.region)) return false;
+  if (typeof e.rulesetHash !== 'string' || e.rulesetHash.length > 64) return false;
+  if (e.st === 'matched' && e.rulesetHash === '') return false;
   for (const k of ['joinedAt', 'relaxAt', 'polls', 'lastSeen', 'bucketTokens', 'bucketLast']) {
-    if (typeof e[k] !== 'number' || !Number.isFinite(e[k])) return false;
+    if (typeof e[k] !== 'number' || !Number.isFinite(e[k]) || e[k] < 0) return false;
   }
+  if (!Number.isSafeInteger(e.polls) || (e.polls as number) > 10) return false;
+  if ((e.bucketTokens as number) > DEFAULT_CONFIG.lobbyBucket.capacity) return false;
   return true;
 }
 
@@ -53,6 +59,8 @@ export class Lobby {
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
     this.env = env;
+    const check = validateConfig(DEFAULT_CONFIG);
+    if (!check.ok) throw new Error('invalid_net_config:' + check.reason);
   }
 
   private mode(): Mode {
@@ -79,6 +87,7 @@ export class Lobby {
   private load(): { entries: Record<string, LobbyEntry>; sockets: Map<string, WebSocket> } {
     const entries: Record<string, LobbyEntry> = {};
     const sockets = new Map<string, WebSocket>();
+    const seen = new Map<string, { ws: WebSocket; att: LobbyAttachment }>();
     for (const ws of this.ctx.getWebSockets()) {
       if (!socketUsable(ws)) continue;
       const att = readAttachment(ws);
@@ -86,12 +95,20 @@ export class Lobby {
         safeClose(ws, 1011, 'internal');
         continue;
       }
-      if (sockets.has(att.connId)) {
-        safeClose(ws, 1011, 'internal');
-        continue;
+      const prev = seen.get(att.connId);
+      if (prev) {
+        try {
+          prev.ws.serializeAttachment({ v: 0 });
+        } catch {
+          // ignore
+        }
+        safeClose(prev.ws, 1011, 'duplicate');
       }
-      sockets.set(att.connId, ws);
-      if (att.entry) entries[att.connId] = att.entry;
+      seen.set(att.connId, { ws, att });
+    }
+    for (const [connId, { ws, att }] of seen) {
+      sockets.set(connId, ws);
+      if (att.entry) entries[connId] = att.entry;
     }
     return { entries, sockets };
   }
@@ -114,7 +131,10 @@ export class Lobby {
       const ws = sockets.get(e.connId);
       if (!ws) continue;
       if (e.t === 'send') safeSend(ws, e.msg);
-      else safeClose(ws, e.code, e.reason);
+      else {
+        sockets.delete(e.connId);
+        safeClose(ws, e.code, e.reason);
+      }
     }
   }
 
@@ -137,7 +157,7 @@ export class Lobby {
   async fetch(request: Request): Promise<Response> {
     const mode = this.mode();
     if (mode !== 'on') return jsonResponse({ error: 'quick_unavailable', mode }, 503, { 'Retry-After': '60' });
-    if (!this.env.TICKET_SECRET) return jsonResponse({ error: 'server_misconfigured' }, 503);
+    if (!this.env.TICKET_SECRET) return jsonResponse({ error: 'server_misconfigured' }, 503, { 'Retry-After': '60' });
     const { entries, sockets } = this.load();
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -163,22 +183,21 @@ export class Lobby {
       this.drop(ws, att.connId, 1011, 'internal');
       return;
     }
-    const parsed = parseJsonFrame(raw, MAX_LOBBY_BYTES);
-    if (!parsed.ok) {
-      this.drop(ws, att.connId, parsed.code, parsed.reason);
-      return;
-    }
-    const valid = validateLobbyClientMsg(parsed.value);
-    if (!valid.ok) {
-      this.drop(ws, att.connId, valid.code, valid.reason);
-      return;
-    }
-    const msg = valid.value;
     const connId = att.connId;
     let event: LobbyEvent;
-    if (msg.t === 'hello') event = { t: 'hello', connId, v: msg.v, rulesetHash: msg.rulesetHash };
-    else if (msg.t === 'poll') event = { t: 'poll', connId };
-    else event = { t: 'bye', connId };
+    const parsed = parseJsonFrame(raw, MAX_LOBBY_BYTES);
+    const valid = parsed.ok ? validateLobbyClientMsg(parsed.value) : parsed;
+    if (!parsed.ok || !valid.ok) {
+      // Malformed frames go through the lobby reducer so they charge the token bucket before close.
+      const code: CloseCode = !parsed.ok ? parsed.code : valid.ok ? 4003 : valid.code;
+      const reason = !parsed.ok ? parsed.reason : valid.ok ? 'protocol' : valid.reason;
+      event = { t: 'invalid', connId, code, reason };
+    } else {
+      const msg = valid.value;
+      if (msg.t === 'hello') event = { t: 'hello', connId, v: msg.v, rulesetHash: msg.rulesetHash };
+      else if (msg.t === 'poll') event = { t: 'poll', connId };
+      else event = { t: 'bye', connId };
+    }
     const now = Date.now();
     const { entries, sockets } = this.load();
     if (!sockets.has(connId)) {
@@ -188,6 +207,9 @@ export class Lobby {
     const result = reduceLobby({ entries }, event, this.ctxOf(now));
     this.persist(result.state, sockets);
     this.applyEffects(result.effects, sockets);
+    if (event.t === 'hello' && result.state.entries[connId]?.st === 'queued') {
+      logEvent('queue', { queueMs: Math.max(0, Math.round(now - att.entry.joinedAt)) });
+    }
     if (result.matches.length > 0) await this.sendMatches(result.matches, sockets, now);
   }
 
@@ -290,6 +312,10 @@ export class Lobby {
       const hostSent = safeSend(pair.host, hostMsg);
       const guestSent = safeSend(pair.guest, guestMsg);
       if (!hostSent || !guestSent) this.dropPair(m);
+      else {
+        const crossRegion = m.peerRegionHost !== m.peerRegionGuest && m.peerRegionHost !== 'XX' && m.peerRegionGuest !== 'XX';
+        logEvent('match', { matchId: randomId(12), crossRegion });
+      }
     }
   }
 }

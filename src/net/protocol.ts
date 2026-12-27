@@ -1,4 +1,4 @@
-import { DEFAULT_CONFIG, PROTOCOL_VERSION, RULESET_HASH, type NetConfig } from './config.ts';
+import { COUNTDOWN_TICKS, DEFAULT_CONFIG, MATCH_CAP_TICKS, PROTOCOL_VERSION, RULESET_HASH, type NetConfig } from './config.ts';
 
 export { PROTOCOL_VERSION, RULESET_HASH };
 
@@ -208,6 +208,15 @@ const SHIP_KEYS = [
 ] as const;
 const SHELL_KEYS = ['x', 'y', 'z', 'vx', 'vy', 'vz', 'owner', 'damage', 'age'] as const;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_TICK_BOUND = MATCH_CAP_TICKS + COUNTDOWN_TICKS + 100; // mirrors PVP match cap + countdown + slack
+const MAX_TIME_LEFT_MS = 100000 + 1000; // PVP_TIME_LIMIT_MS + 1s slack
+const MAX_SEQ = 1_000_000;
+const MAX_PING_ID = 1_000_000_000;
+const MAX_PING_TS = 1_000_000_000_000_000;
+const MAX_RULESET_HASH_CHARS = 64;
+const MAX_JSON_DEPTH = 8;
+const MAX_JSON_KEYS = 32;
+const MAX_JSON_ARRAY = 64;
 
 const encoder = new TextEncoder();
 
@@ -258,24 +267,28 @@ function hasExactKeys(obj: JsonObject, required: readonly string[], optional: re
 }
 
 function isJsonFinite(v: unknown): boolean {
-  // Iterative so deep nesting within the frame byte cap cannot overflow the stack;
-  // no hidden depth/key/array caps beyond the frame cap (O3 owns detailed shapes).
-  const stack: unknown[] = [v];
+  // Iterative so deep nesting within the frame byte cap cannot overflow the stack; O5 bounds
+  // depth/keys/array size so a tiny-but-pathological JSON graph cannot burn validator time.
+  const stack: Array<{ x: unknown; depth: number }> = [{ x: v, depth: 0 }];
   while (stack.length > 0) {
-    const x = stack.pop();
+    const { x, depth } = stack.pop()!;
+    if (depth > MAX_JSON_DEPTH) return false;
     if (x === null || typeof x === 'string' || typeof x === 'boolean') continue;
     if (typeof x === 'number') {
       if (!Number.isFinite(x)) return false;
       continue;
     }
     if (Array.isArray(x)) {
-      for (const item of x) stack.push(item);
+      if (x.length > MAX_JSON_ARRAY) return false;
+      for (const item of x) stack.push({ x: item, depth: depth + 1 });
       continue;
     }
     if (isPlainObject(x)) {
-      for (const key of Object.keys(x)) {
+      const keys = Object.keys(x);
+      if (keys.length > MAX_JSON_KEYS) return false;
+      for (const key of keys) {
         if (FORBIDDEN_KEYS.has(key)) return false;
-        stack.push(x[key]);
+        stack.push({ x: x[key], depth: depth + 1 });
       }
       continue;
     }
@@ -312,7 +325,7 @@ export function validateLobbyClientMsg(msg: unknown): Result<LobbyClientMsg> {
   if (typeof msg.t !== 'string') return fail(4003, 'type');
   if (msg.t === 'hello') {
     if (!hasExactKeys(msg, ['v', 't', 'rulesetHash'])) return fail(4003, 'field');
-    if (typeof msg.rulesetHash !== 'string') return fail(4003, 'field');
+    if (typeof msg.rulesetHash !== 'string' || msg.rulesetHash.length > MAX_RULESET_HASH_CHARS) return fail(4003, 'field');
     if (msg.rulesetHash !== RULESET_HASH) return fail(4001, 'version');
     return { ok: true, value: { v: 1, t: 'hello', rulesetHash: RULESET_HASH } };
   }
@@ -380,19 +393,20 @@ export function validateLobbyServerMsg(msg: unknown): Result<LobbyServerMsg> {
   return fail(4003, 'type');
 }
 
-function validateInMsg(msg: JsonObject, cfg: NetConfig): Result<InMsg> {
+function validateInMsg(msg: JsonObject, cfg: NetConfig, rawBytes?: number): Result<InMsg> {
   if (!hasExactKeys(msg, ['v', 't', 'seq', 'throttle', 'rudder'], ['fire', 'fireSeq'])) return fail(4003, 'field');
   if (msg.t !== 'in') return fail(4003, 'type');
-  if (!isSafeInt(msg.seq)) return fail(4003, 'field');
+  if (!isSafeInt(msg.seq) || msg.seq > MAX_SEQ) return fail(4003, 'field');
   if (!isFiniteNumber(msg.throttle) || msg.throttle < 0 || msg.throttle > 1) return fail(4003, 'field');
   if (!isFiniteNumber(msg.rudder) || msg.rudder < -1 || msg.rudder > 1) return fail(4003, 'field');
-  if (byteLength(JSON.stringify(msg)) > cfg.maxInputBytes) return fail(4003, 'field');
+  const size = rawBytes ?? byteLength(JSON.stringify(msg));
+  if (size > cfg.maxInputBytes) return fail(rawBytes !== undefined ? 1009 : 4003, rawBytes !== undefined ? 'too_big' : 'field');
   const hasFire = Object.prototype.hasOwnProperty.call(msg, 'fire');
   const hasFireSeq = Object.prototype.hasOwnProperty.call(msg, 'fireSeq');
   if (hasFire !== hasFireSeq) return fail(4003, 'field');
   if (hasFire) {
     if (msg.fire !== 'tap' && msg.fire !== 'double') return fail(4003, 'field');
-    if (!isSafeInt(msg.fireSeq, 1)) return fail(4003, 'field');
+    if (!isSafeInt(msg.fireSeq, 1) || msg.fireSeq > MAX_SEQ) return fail(4003, 'field');
   }
   const out: InMsg = {
     v: 1,
@@ -436,10 +450,11 @@ function validateOutcome(v: unknown): v is SnapOutcome {
   if (!isPlainObject(v) || !hasExactKeys(v, ['winner', 'reason', 'tick'])) return false;
   if (typeof v.winner !== 'string' || !OUTCOME_WINNERS.includes(v.winner as OutcomeWinner)) return false;
   if (typeof v.reason !== 'string' || !OUTCOME_REASONS.includes(v.reason as OutcomeReason)) return false;
-  return isSafeInt(v.tick);
+  return isSafeInt(v.tick) && v.tick <= MAX_TICK_BOUND;
 }
 
-function validateSnapMsg(msg: JsonObject, cfg: NetConfig): Result<SnapMsg> {
+function validateSnapMsg(msg: JsonObject, cfg: NetConfig, rawBytes?: number): Result<SnapMsg> {
+  if (rawBytes !== undefined && rawBytes > cfg.snapshotTargetBytes) return fail(1009, 'too_big');
   if (!hasExactKeys(
     msg,
     ['v', 't', 'tick', 'ackIn', 'ships', 'shells', 'outcome', 'timeLeftMs'],
@@ -447,7 +462,9 @@ function validateSnapMsg(msg: JsonObject, cfg: NetConfig): Result<SnapMsg> {
   )) {
     return fail(4003, 'field');
   }
-  if (!isSafeInt(msg.tick) || !isSafeInt(msg.ackIn)) return fail(4003, 'field');
+  if (!isSafeInt(msg.tick) || msg.tick > MAX_TICK_BOUND || !isSafeInt(msg.ackIn) || msg.ackIn > MAX_TICK_BOUND) {
+    return fail(4003, 'field');
+  }
   if (!Array.isArray(msg.ships) || msg.ships.length !== 2 || !validateShip(msg.ships[0]) || !validateShip(msg.ships[1])) {
     return fail(4003, 'field');
   }
@@ -456,7 +473,7 @@ function validateSnapMsg(msg: JsonObject, cfg: NetConfig): Result<SnapMsg> {
     if (!validateShell(shell)) return fail(4003, 'field');
   }
   if (msg.outcome !== null && !validateOutcome(msg.outcome)) return fail(4003, 'field');
-  if (!isSafeInt(msg.timeLeftMs)) return fail(4003, 'field');
+  if (!isSafeInt(msg.timeLeftMs) || msg.timeLeftMs > MAX_TIME_LEFT_MS) return fail(4003, 'field');
   if (Object.prototype.hasOwnProperty.call(msg, 'lightning')) {
     const l = msg.lightning;
     if ((!isPlainObject(l) && !Array.isArray(l)) || !isJsonFinite(l)) return fail(4003, 'field');
@@ -477,9 +494,12 @@ function validateSnapMsg(msg: JsonObject, cfg: NetConfig): Result<SnapMsg> {
   };
 }
 
-function validateEvMsg(msg: JsonObject, cfg: NetConfig): Result<EvMsg> {
+function validateEvMsg(msg: JsonObject, cfg: NetConfig, rawBytes?: number): Result<EvMsg> {
+  if (rawBytes !== undefined && rawBytes > cfg.maxFrameBytes) return fail(1009, 'too_big');
   if (!hasExactKeys(msg, ['v', 't', 'evSeq', 'tick', 'events'])) return fail(4003, 'field');
-  if (!isSafeInt(msg.evSeq, 1) || !isSafeInt(msg.tick)) return fail(4003, 'field');
+  if (!isSafeInt(msg.evSeq, 1) || msg.evSeq > MAX_SEQ || !isSafeInt(msg.tick) || msg.tick > MAX_TICK_BOUND) {
+    return fail(4003, 'field');
+  }
   if (!Array.isArray(msg.events) || msg.events.length < 1 || msg.events.length > cfg.maxEventsPerFrame) {
     return fail(4003, 'field');
   }
@@ -500,12 +520,12 @@ export function parseIn(msg: unknown, cfg: NetConfig = DEFAULT_CONFIG): Result<I
   return validateInMsg(msg, cfg);
 }
 
-export function validateSnap(msg: unknown, cfg: NetConfig = DEFAULT_CONFIG): Result<SnapMsg> {
+export function validateSnap(msg: unknown, cfg: NetConfig = DEFAULT_CONFIG, rawBytes?: number): Result<SnapMsg> {
   if (!isPlainObject(msg)) return fail(4003, 'bad_json');
   const ver = checkVersion(msg);
   if (!ver.ok) return ver;
   if (msg.t !== 'snap') return fail(4003, 'type');
-  return validateSnapMsg(msg, cfg);
+  return validateSnapMsg(msg, cfg, rawBytes);
 }
 
 export function validateEv(msg: unknown, cfg: NetConfig = DEFAULT_CONFIG): Result<EvMsg> {
@@ -520,6 +540,7 @@ export function validateRoomClientMsg(
   role: RoomRole,
   msg: unknown,
   cfg: NetConfig = DEFAULT_CONFIG,
+  rawBytes?: number,
 ): Result<RoomClientMsg> {
   if (!isPlainObject(msg)) return fail(4003, 'bad_json');
   const ver = checkVersion(msg);
@@ -528,15 +549,15 @@ export function validateRoomClientMsg(
   const t = msg.t;
   if (t === 'in') {
     if (role !== 'guest') return fail(4003, 'type');
-    return validateInMsg(msg, cfg);
+    return validateInMsg(msg, cfg, rawBytes);
   }
   if (t === 'snap') {
     if (role !== 'host') return fail(4003, 'type');
-    return validateSnapMsg(msg, cfg);
+    return validateSnapMsg(msg, cfg, rawBytes);
   }
   if (t === 'ev') {
     if (role !== 'host') return fail(4003, 'type');
-    return validateEvMsg(msg, cfg);
+    return validateEvMsg(msg, cfg, rawBytes);
   }
   if (t !== 'ctrl') return fail(4003, 'type');
   if (typeof msg.c !== 'string') return fail(4003, 'field');
@@ -553,7 +574,8 @@ export function validateRoomClientMsg(
     }
     if (c === 'ping') {
       if (!hasExactKeys(msg, ['v', 't', 'c', 'id', 'ts'])) return fail(4003, 'field');
-      if (!isSafeInt(msg.id, 1) || !isFiniteNumber(msg.ts)) return fail(4003, 'field');
+      if (!isSafeInt(msg.id, 1) || msg.id > MAX_PING_ID) return fail(4003, 'field');
+      if (!isFiniteNumber(msg.ts) || msg.ts < 0 || msg.ts > MAX_PING_TS) return fail(4003, 'field');
       return { ok: true, value: { v: 1, t: 'ctrl', c: 'ping', id: msg.id, ts: msg.ts } };
     }
     return fail(4003, 'type');
@@ -562,7 +584,7 @@ export function validateRoomClientMsg(
     if (!hasExactKeys(msg, ['v', 't', 'c', 'seed', 'rulesetHash', 'tick', 'countdownTicks', 'hostSlot'])) {
       return fail(4003, 'field');
     }
-    if (typeof msg.rulesetHash !== 'string') return fail(4003, 'field');
+    if (typeof msg.rulesetHash !== 'string' || msg.rulesetHash.length > MAX_RULESET_HASH_CHARS) return fail(4003, 'field');
     if (msg.rulesetHash !== RULESET_HASH) return fail(4001, 'version');
     if (!isSafeInt(msg.seed) || msg.seed > 0x7fffffff) return fail(4003, 'field');
     if (msg.tick !== 0 || msg.countdownTicks !== 90 || msg.hostSlot !== 0) return fail(4003, 'field');
@@ -588,7 +610,7 @@ export function validateRoomClientMsg(
     if (typeof msg.reason !== 'string' || !OUTCOME_REASONS.includes(msg.reason as OutcomeReason)) {
       return fail(4003, 'field');
     }
-    if (!isSafeInt(msg.tick)) return fail(4003, 'field');
+    if (!isSafeInt(msg.tick) || msg.tick > MAX_TICK_BOUND) return fail(4003, 'field');
     return {
       ok: true,
       value: {
@@ -607,7 +629,8 @@ export function validateRoomClientMsg(
   }
   if (c === 'pong') {
     if (!hasExactKeys(msg, ['v', 't', 'c', 'id', 'ts'])) return fail(4003, 'field');
-    if (!isSafeInt(msg.id, 1) || !isFiniteNumber(msg.ts)) return fail(4003, 'field');
+    if (!isSafeInt(msg.id, 1) || msg.id > MAX_PING_ID) return fail(4003, 'field');
+    if (!isFiniteNumber(msg.ts) || msg.ts < 0 || msg.ts > MAX_PING_TS) return fail(4003, 'field');
     return { ok: true, value: { v: 1, t: 'ctrl', c: 'pong', id: msg.id, ts: msg.ts } };
   }
   return fail(4003, 'type');

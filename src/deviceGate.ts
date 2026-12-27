@@ -16,7 +16,7 @@ export function parseFallbackReason(raw: string | null | undefined): FallbackRea
   return raw === 'webgl2' || raw === 'load' || raw === 'init' ? raw : null;
 }
 
-/** Keeps only same-origin /duel or /run path+search+hash targets; null if unsafe. */
+/** Keeps only same-origin /duel, /run or /quick path+search+hash targets; null if unsafe. */
 export function sanitizeRetryTarget(raw: string | null | undefined, origin: string): string | null {
   if (typeof raw !== 'string') return null;
   if (raw.length === 0 || raw.length > FALLBACK_RETRY_MAX_LENGTH) return null;
@@ -46,7 +46,7 @@ export function sanitizeRetryTarget(raw: string | null | undefined, origin: stri
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   if (parsed.username || parsed.password) return null;
   const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
-  if (pathname !== '/duel' && pathname !== '/run') return null;
+  if (pathname !== '/duel' && pathname !== '/run' && pathname !== '/quick') return null;
   if (parsed.hash.replace(/^#/, '').length > FALLBACK_HASH_MAX_LENGTH) return null;
   const target = pathname + parsed.search + parsed.hash;
   return target.length <= FALLBACK_RETRY_MAX_LENGTH ? target : null;

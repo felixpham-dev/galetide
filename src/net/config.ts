@@ -112,3 +112,42 @@ export function normalizeRegion(raw: unknown): string {
   const v = raw.trim().toUpperCase();
   return /^[A-Z]{2}$/.test(v) ? v : 'XX';
 }
+
+// Fail-closed config validation for Worker/DO startup and tests; no wire impact.
+export function validateConfig(cfg: NetConfig): { ok: true } | { ok: false; reason: string } {
+  const bad = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
+  if (!cfg || typeof cfg !== 'object') return bad('config');
+  const positiveNums: (keyof NetConfig)[] = [
+    'tickHz', 'countdownTicks', 'matchCapTicks', 'guestInputStaleTicks', 'maxLobbyBytes', 'maxFrameBytes',
+    'maxInputBytes', 'snapshotTargetBytes', 'maxEventsPerFrame', 'maxShells', 'maxErrorMsgChars', 'relaxAfterMs',
+    'ghostOfferMs', 'clientEndMs', 'staleAfterMs', 'matchedTtlMs', 'roomConnectTimeoutMs', 'snapshotWatchdogMs',
+    'peerLostMs', 'idleWarnMs', 'idleConcedeMs', 'requeueCooldownMs', 'countdownMs', 'tokenTtlS', 'queueCap',
+    'maxLobbyEntries', 'maxQueuePolls',
+  ];
+  for (const k of positiveNums) {
+    const v = cfg[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return bad(k);
+  }
+  for (const k of ['tickHz', 'countdownTicks', 'matchCapTicks', 'guestInputStaleTicks', 'maxLobbyBytes', 'maxFrameBytes',
+    'maxInputBytes', 'snapshotTargetBytes', 'maxEventsPerFrame', 'maxShells', 'maxErrorMsgChars', 'tokenTtlS', 'queueCap',
+    'maxLobbyEntries', 'maxQueuePolls'] as const) {
+    if (!Number.isInteger(cfg[k])) return bad(k);
+  }
+  for (const bk of ['lobbyBucket', 'roomBucket'] as const) {
+    const b = cfg[bk];
+    if (!b || typeof b !== 'object') return bad(bk);
+    if (typeof b.capacity !== 'number' || !Number.isFinite(b.capacity) || b.capacity <= 0) return bad(bk + '.capacity');
+    if (typeof b.refillPerSec !== 'number' || !Number.isFinite(b.refillPerSec) || b.refillPerSec <= 0) return bad(bk + '.refillPerSec');
+  }
+  if (cfg.relaxAfterMs >= cfg.clientEndMs) return bad('relaxAfterMs>=clientEndMs');
+  if (cfg.clientEndMs >= cfg.staleAfterMs) return bad('clientEndMs>=staleAfterMs');
+  if (cfg.ghostOfferMs >= cfg.clientEndMs) return bad('ghostOfferMs>=clientEndMs');
+  if (cfg.maxInputBytes > cfg.maxFrameBytes) return bad('maxInputBytes>maxFrameBytes');
+  if (cfg.snapshotTargetBytes > cfg.maxFrameBytes) return bad('snapshotTargetBytes>maxFrameBytes');
+  if (cfg.maxLobbyBytes > cfg.maxFrameBytes) return bad('maxLobbyBytes>maxFrameBytes');
+  if (cfg.snapshotWatchdogMs >= cfg.peerLostMs) return bad('snapshotWatchdogMs>=peerLostMs');
+  if (cfg.idleWarnMs >= cfg.idleConcedeMs) return bad('idleWarnMs>=idleConcedeMs');
+  if (cfg.queueCap > cfg.maxLobbyEntries) return bad('queueCap>maxLobbyEntries');
+  if (cfg.roomConnectTimeoutMs >= cfg.matchedTtlMs) return bad('roomConnectTimeoutMs>=matchedTtlMs');
+  return { ok: true };
+}

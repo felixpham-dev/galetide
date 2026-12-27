@@ -81,7 +81,10 @@ html, body {
   font-size: 14px;
   line-height: 1.45;
 }
-.qm-panel:focus { outline: none; }
+.qm-panel h2:focus-visible { outline: 2px solid #6fe3f2; outline-offset: 3px; }
+.qm-help { margin: 4px 0 8px; font-size: 12px; color: #cfe6ee; }
+.qm-help summary { cursor: pointer; min-height: 32px; padding: 4px 0; font-weight: 700; color: #eaf8fc; }
+.qm-help p { margin: 0 0 4px; }
 .qm-panel h2 { margin: 0 0 8px; font-size: clamp(18px, 5vw, 26px); letter-spacing: 0.05em; }
 .qm-panel p { margin: 0 0 8px; }
 .qm-center { text-align: center; }
@@ -105,10 +108,10 @@ html, body {
   cursor: pointer;
   touch-action: manipulation;
 }
-.qm-btn:active, .qm-btn[aria-pressed="true"], .qm-touch button[aria-pressed="true"] { background: rgba(40, 120, 150, 0.96); }
+.qm-btn:active, .qm-btn[aria-pressed="true"], .qm-touch button[aria-pressed="true"] { background: rgba(40, 120, 150, 0.96); border-color: #9ff3ff; box-shadow: inset 0 0 0 1px #9ff3ff; }
 .qm-btn-primary { background: rgba(24, 116, 122, 0.96); border-color: rgba(140, 240, 235, 0.7); }
 .qm-btn-quiet { background: rgba(14, 44, 58, 0.9); }
-.qm-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.qm-btn:disabled { opacity: 1; color: #c2d8e2; background: rgba(14, 44, 58, 0.94); border-color: rgba(180, 220, 235, 0.55); cursor: not-allowed; }
 .qm-btn:focus-visible, .qm-touch button:focus-visible { outline: 2px solid #6fe3f2; outline-offset: 3px; }
 .qm-toast {
   position: fixed;
@@ -128,12 +131,17 @@ html, body {
 .qm-debug { position: fixed; left: 6px; bottom: 6px; z-index: 25; max-width: 92vw; padding: 4px 6px; background: rgba(0, 0, 0, 0.75); font: 10px ui-monospace, monospace; overflow-wrap: anywhere; white-space: pre-wrap; pointer-events: none; }
 #bootError { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; padding: 24px; text-align: center; background: #06131c; }
 @media (max-height: 380px) {
-  .qm-panel { padding: 10px 12px; font-size: 13px; }
-  .qm-panel h2 { font-size: 17px; margin-bottom: 4px; }
-  .qm-panel p { margin-bottom: 4px; }
-  .qm-btn { min-height: 44px; padding: 6px 10px; }
+  .qm-overlay { padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); }
+  .qm-panel { padding: 8px 10px; font-size: 12px; line-height: 1.3; }
+  .qm-panel h2 { font-size: 15px; margin-bottom: 3px; }
+  .qm-panel p { margin-bottom: 3px; }
+  .qm-note { font-size: 11px; line-height: 1.25; }
+  .qm-help { margin: 2px 0 4px; font-size: 11px; line-height: 1.25; }
+  .qm-help summary { min-height: 24px; padding: 2px 0; }
+  .qm-actions { gap: 4px; margin-top: 4px; }
+  .qm-btn { min-height: 44px; padding: 4px 8px; }
   .qm-big { font-size: 32px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .qm-overlay, .qm-panel, .qm-toast, .qm-btn { transition: none !important; animation: none !important; }
+  .qm-overlay, .qm-panel, .qm-toast, .qm-btn, .qm-touch button, .qm-pill, .qm-big, .qm-help { transition: none !important; animation: none !important; }
 }

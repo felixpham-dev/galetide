@@ -3,7 +3,16 @@ main = "src/index.ts"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
-# Observability stays off: automatic invocation logs capture headers (Sec-WebSocket-Protocol token risk); revisit in O5.
+# Anonymous structured logs only (obs.ts allowlist); automatic invocation logs stay OFF because
+# they capture request headers (Sec-WebSocket-Protocol token risk) and URLs. Never use wrangler tail here.
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = false
+head_sampling_rate = 0.1
+
 [vars]
 QUICK_MATCH_MODE = "stop"
 

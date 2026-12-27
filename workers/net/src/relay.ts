@@ -1,4 +1,4 @@
-import { DEFAULT_CONFIG, parseMode } from '../../../src/net/config.ts';
+import { DEFAULT_CONFIG, parseMode, validateConfig } from '../../../src/net/config.ts';
 import type { RoomRole } from '../../../src/net/protocol.ts';
 import { BASE_PROTOCOL, randomId } from '../../../src/net/tokens.ts';
 import {
@@ -8,7 +8,8 @@ import {
   type RoomEffect,
   type RoomState,
 } from '../../../src/net/roomCore.ts';
-import { jsonResponse, modeOf, ROOM_ID_RE, safeClose, socketUsable, type Env } from './http.ts';
+import { jsonResponse, modeOf, ROOM_ID_RE, safeClose, safeSend, socketUsable, type Env } from './http.ts';
+import { logEvent } from './obs.ts';
 
 interface RelayAttachment {
   v: 2;
@@ -24,27 +25,43 @@ interface MemberSocket {
   ws: WebSocket;
 }
 
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const OUTCOME_WINNERS = new Set<string>(['host', 'guest', 'draw']);
+const OUTCOME_REASONS = new Set<string>(['sunk', 'timeout', 'surrender', 'disconnect', 'idle']);
+const MAX_TICK = 6190;
+
 function isRoomMember(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const m = value as Record<string, unknown>;
-  if (typeof m.connId !== 'string' || m.connId.length === 0) return false;
+  if (typeof m.connId !== 'string' || m.connId.length === 0 || m.connId.length > 64 || DANGEROUS_KEYS.has(m.connId)) return false;
   if (!m.bucket || typeof m.bucket !== 'object' || Array.isArray(m.bucket)) return false;
   const b = m.bucket as Record<string, unknown>;
-  return typeof b.tokens === 'number' && Number.isFinite(b.tokens) && typeof b.last === 'number' && Number.isFinite(b.last);
+  if (typeof b.tokens !== 'number' || !Number.isFinite(b.tokens) || b.tokens < 0 || b.tokens > DEFAULT_CONFIG.roomBucket.capacity) return false;
+  return typeof b.last === 'number' && Number.isFinite(b.last) && b.last >= 0;
 }
 
 function isRoomState(value: unknown): value is RoomState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const s = value as Record<string, unknown>;
+  if (Object.keys(s).some((k) => DANGEROUS_KEYS.has(k))) return false;
   if (!s.members || typeof s.members !== 'object' || Array.isArray(s.members)) return false;
   const m = s.members as Record<string, unknown>;
+  if (Object.keys(m).some((k) => k !== 'host' && k !== 'guest')) return false;
   if (m.host !== undefined && !isRoomMember(m.host)) return false;
   if (m.guest !== undefined && !isRoomMember(m.guest)) return false;
+  const host = m.host as { connId: string } | undefined;
+  const guest = m.guest as { connId: string } | undefined;
+  if (host && guest && host.connId === guest.connId) return false;
   if (typeof s.guestReady !== 'boolean' || typeof s.started !== 'boolean' || typeof s.finished !== 'boolean') return false;
+  if (s.finished !== (s.outcome !== null)) return false;
   if (s.outcome !== null) {
+    if (!s.started) return false;
     if (!s.outcome || typeof s.outcome !== 'object' || Array.isArray(s.outcome)) return false;
     const o = s.outcome as Record<string, unknown>;
-    if (typeof o.winner !== 'string' || typeof o.reason !== 'string' || typeof o.tick !== 'number') return false;
+    if (Object.keys(o).some((k) => k !== 'winner' && k !== 'reason' && k !== 'tick')) return false;
+    if (typeof o.winner !== 'string' || !OUTCOME_WINNERS.has(o.winner)) return false;
+    if (typeof o.reason !== 'string' || !OUTCOME_REASONS.has(o.reason)) return false;
+    if (typeof o.tick !== 'number' || !Number.isSafeInteger(o.tick) || o.tick < 0 || o.tick > MAX_TICK) return false;
   }
   return true;
 }
@@ -55,16 +72,13 @@ function readAttachment(ws: WebSocket): RelayAttachment | null {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const o = raw as Record<string, unknown>;
     if (o.v !== 2) return null;
-    if (typeof o.connId !== 'string' || o.connId.length === 0 || o.connId.length > 64) return null;
+    if (typeof o.connId !== 'string' || o.connId.length === 0 || o.connId.length > 64 || DANGEROUS_KEYS.has(o.connId)) return null;
     if (o.role !== 'host' && o.role !== 'guest') return null;
     if (typeof o.room !== 'string' || !ROOM_ID_RE.test(o.room)) return null;
     if (!isRoomState(o.state)) return null;
-    const host = o.state.members.host;
-    const guest = o.state.members.guest;
-    if (host && guest && host.connId === guest.connId) return null;
     const own = o.state.members[o.role];
     const other = o.state.members[o.role === 'host' ? 'guest' : 'host'];
-    if (own && own.connId !== o.connId) return null;
+    if (!own || own.connId !== o.connId) return null;
     if (other && other.connId === o.connId) return null;
     return o as unknown as RelayAttachment;
   } catch {
@@ -75,31 +89,61 @@ function readAttachment(ws: WebSocket): RelayAttachment | null {
 export class Relay {
   private readonly ctx: DurableObjectState;
   private readonly env: Env;
+  // Anonymous per-room correlation id; ephemeral DO memory, never roomId/token/IP.
+  private readonly matchId = randomId(12);
+  private matchStartedAt = 0;
+  private msgIn = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
     this.env = env;
+    const check = validateConfig(DEFAULT_CONFIG);
+    if (!check.ok) throw new Error('invalid_net_config:' + check.reason);
   }
 
   private ctxOf(now: number): RoomCtx {
     return { now, config: DEFAULT_CONFIG, mode: parseMode(this.env.QUICK_MATCH_MODE) };
   }
 
+  private dropSocket(ws: WebSocket, code: number, reason: string): void {
+    if (parseMode(this.env.QUICK_MATCH_MODE) === 'stop') {
+      safeSend(ws, { v: 1, t: 'ctrl', c: 'stop' });
+      safeClose(ws, 1012, 'unavailable');
+    } else {
+      safeClose(ws, code, reason);
+    }
+  }
+
   private load(room: string): { state: RoomState; sockets: Map<string, WebSocket>; members: MemberSocket[] } {
     const sockets = new Map<string, WebSocket>();
     const members: MemberSocket[] = [];
     const bound = this.ctx.id.name;
-    let state: RoomState | null = null;
-    let stateJson = '';
+    const seen = new Map<string, { ws: WebSocket; att: RelayAttachment }>();
     for (const ws of this.ctx.getWebSockets()) {
       if (!socketUsable(ws)) continue;
       const att = readAttachment(ws);
       if (!att || att.room !== room || (bound !== undefined && att.room !== bound)) {
-        safeClose(ws, 1011, 'internal');
+        this.dropSocket(ws, 1011, 'internal');
         continue;
       }
-      if (sockets.has(att.connId) || members.some((m) => m.role === att.role)) {
-        safeClose(ws, 1011, 'internal');
+      // Duplicate connId: the newest socket wins; invalidate the older attachment before
+      // closing so its close event cannot remove the winning socket's member.
+      const prev = seen.get(att.connId);
+      if (prev) {
+        try {
+          prev.ws.serializeAttachment({ v: 0 });
+        } catch {
+          // ignore
+        }
+        this.dropSocket(prev.ws, 1011, 'duplicate');
+      }
+      seen.set(att.connId, { ws, att });
+    }
+    let state: RoomState | null = null;
+    let stateJson = '';
+    for (const { ws, att } of seen.values()) {
+      if (members.some((m) => m.role === att.role)) {
+        this.dropSocket(ws, 1011, 'internal');
         continue;
       }
       const json = JSON.stringify(att.state);
@@ -107,7 +151,7 @@ export class Relay {
         state = att.state;
         stateJson = json;
       } else if (json !== stateJson) {
-        safeClose(ws, 1011, 'internal');
+        this.dropSocket(ws, 1011, 'internal');
         continue;
       }
       sockets.set(att.connId, ws);
@@ -116,19 +160,22 @@ export class Relay {
     return { state: state ?? emptyRoomState(), sockets, members };
   }
 
-  private persist(state: RoomState, members: MemberSocket[], room: string): void {
+  private persist(state: RoomState, members: MemberSocket[], room: string): string[] {
+    const failed: string[] = [];
     for (const m of members) {
       if (!socketUsable(m.ws)) continue;
       const att: RelayAttachment = { v: 2, connId: m.connId, role: m.role, room, state };
       try {
         m.ws.serializeAttachment(att);
       } catch {
+        failed.push(m.connId);
         safeClose(m.ws, 1011, 'internal');
       }
     }
+    return failed;
   }
 
-  private applyEffects(effects: RoomEffect[], sockets: Map<string, WebSocket>): string[] {
+  private applyEffects(effects: RoomEffect[], sockets: Map<string, WebSocket>, members?: MemberSocket[]): string[] {
     const failed: string[] = [];
     for (const e of effects) {
       const ws = sockets.get(e.connId);
@@ -142,14 +189,32 @@ export class Relay {
         } catch {
           if (!failed.includes(e.connId)) failed.push(e.connId);
         }
-      } else if (ws) {
-        safeClose(ws, e.code, e.reason);
+      } else {
+        // Atomic cleanup: remove the member/socket before closing so a closing socket can never be
+        // resurrected or conflict with a fresh joiner while the close handshake is in flight.
+        sockets.delete(e.connId);
+        if (members) {
+          const idx = members.findIndex((m) => m.connId === e.connId);
+          if (idx >= 0) members.splice(idx, 1);
+        }
+        if (ws) safeClose(ws, e.code, e.reason);
       }
     }
     return failed;
   }
 
-  private cleanupFailedSends(failed: string[], room: string, ctx: RoomCtx): void {
+  private sweepStop(cur: { sockets: Map<string, WebSocket>; members: MemberSocket[] }, mode: RoomCtx['mode']): void {
+    if (mode !== 'stop') return;
+    for (const [connId, ws] of [...cur.sockets]) {
+      safeSend(ws, { v: 1, t: 'ctrl', c: 'stop' });
+      safeClose(ws, 1012, 'unavailable');
+      cur.sockets.delete(connId);
+    }
+    cur.members.length = 0;
+  }
+
+  private cleanupFailedSends(failed: string[], room: string, ctx: RoomCtx, baseState?: RoomState): RoomState {
+    let state = baseState ?? this.load(room).state;
     const queue = [...new Set(failed)];
     const seen = new Set<string>();
     while (queue.length > 0) {
@@ -157,28 +222,87 @@ export class Relay {
       if (seen.has(connId)) continue;
       seen.add(connId);
       const cur = this.load(room);
-      const res = reduceRoom(cur.state, { t: 'leave', connId }, ctx);
-      this.persist(res.state, cur.members, room);
-      const nextFailed = this.applyEffects(res.effects, cur.sockets);
+      const res = reduceRoom(state, { t: 'leave', connId }, ctx);
+      state = res.state;
+      const nextFailed = this.applyEffects(res.effects, cur.sockets, cur.members);
       const w = cur.sockets.get(connId);
       if (w) safeClose(w, 1011, 'internal');
       for (const f of nextFailed) if (!seen.has(f)) queue.push(f);
+      this.sweepStop(cur, ctx.mode);
+      const pfailed = this.persist(state, cur.members, room);
+      for (const f of pfailed) if (!seen.has(f)) queue.push(f);
     }
+    return state;
+  }
+
+  private finishReduction(
+    room: string,
+    cur: { state: RoomState; sockets: Map<string, WebSocket>; members: MemberSocket[] },
+    ctx: RoomCtx,
+    res: { state: RoomState; effects: RoomEffect[] },
+  ): RoomState {
+    const closed: string[] = [];
+    for (const e of res.effects) if (e.t === 'close') closed.push(e.connId);
+    const failed = this.applyEffects(res.effects, cur.sockets, cur.members);
+    let state = res.state;
+    if (failed.length > 0) {
+      this.cleanupFailedSends(failed, room, ctx, state);
+      const fresh = this.load(room);
+      cur.state = fresh.state;
+      cur.sockets = fresh.sockets;
+      cur.members = fresh.members;
+      state = fresh.state;
+    }
+    for (const connId of closed) {
+      const role = state.members.host?.connId === connId ? 'host' : state.members.guest?.connId === connId ? 'guest' : null;
+      if (!role) continue;
+      if (ctx.mode === 'stop') {
+        state = emptyRoomState();
+        break;
+      }
+      const leaveRes = reduceRoom(state, { t: 'leave', connId }, ctx);
+      state = leaveRes.state;
+      const failedLeave = this.applyEffects(leaveRes.effects, cur.sockets, cur.members);
+      if (failedLeave.length > 0) {
+        this.cleanupFailedSends(failedLeave, room, ctx, state);
+        const fresh = this.load(room);
+        cur.state = fresh.state;
+        cur.sockets = fresh.sockets;
+        cur.members = fresh.members;
+        state = fresh.state;
+      }
+    }
+    this.sweepStop(cur, ctx.mode);
+    const pfailed = this.persist(state, cur.members, room);
+    if (pfailed.length > 0) state = this.cleanupFailedSends(pfailed, room, ctx, state);
+    return state;
   }
 
   private handleLeave(room: string, connId: string): void {
     const cur = this.load(room);
-    const ctx = this.ctxOf(Date.now());
+    const now = Date.now();
+    const ctx = this.ctxOf(now);
+    const role = cur.state.members.host?.connId === connId ? 'host' : cur.state.members.guest?.connId === connId ? 'guest' : null;
+    if (role === null) return;
+    if (cur.state.started && !cur.state.finished && ctx.mode === 'on') {
+      logEvent('finish', {
+        matchId: this.matchId,
+        role,
+        outcome: 'defeat',
+        reason: 'disconnect',
+        msgIn: this.msgIn + 1,
+        durationMs: this.matchStartedAt > 0 ? Math.max(0, now - this.matchStartedAt) : 0,
+      });
+    }
+    this.msgIn += 1;
     const res = reduceRoom(cur.state, { t: 'leave', connId }, ctx);
-    this.persist(res.state, cur.members, room);
-    const failed = this.applyEffects(res.effects, cur.sockets);
-    if (failed.length > 0) this.cleanupFailedSends(failed, room, ctx);
+    this.finishReduction(room, cur, ctx, res);
   }
 
   async fetch(request: Request): Promise<Response> {
     const mode = modeOf(this.env);
     if (mode !== 'on') return jsonResponse({ error: 'quick_unavailable', mode }, 503, { 'Retry-After': '60' });
-    if (!this.env.TICKET_SECRET) return jsonResponse({ error: 'server_misconfigured' }, 503);
+    if (!this.env.TICKET_SECRET) return jsonResponse({ error: 'server_misconfigured' }, 503, { 'Retry-After': '60' });
     const url = new URL(request.url);
     const role = request.headers.get('x-gal-role');
     const headerRoom = request.headers.get('x-gal-room') ?? '';
@@ -214,9 +338,11 @@ export class Relay {
     cur.sockets.set(connId, server);
     cur.members.push({ connId, role, ws: server });
     this.ctx.acceptWebSocket(server);
-    this.persist(res.state, cur.members, room);
-    const failed = this.applyEffects(res.effects, cur.sockets);
-    if (failed.length > 0) this.cleanupFailedSends(failed, room, ctx);
+    const pfailed = this.persist(res.state, cur.members, room);
+    const failed = this.applyEffects(res.effects, cur.sockets, cur.members);
+    const allFailed = [...new Set([...failed, ...pfailed])];
+    if (allFailed.length > 0) this.cleanupFailedSends(allFailed, room, ctx, res.state);
+    if (pfailed.includes(connId)) return jsonResponse({ error: 'unavailable' }, 503, { 'Retry-After': '60' });
     return new Response(null, {
       status: 101,
       webSocket: client,
@@ -241,11 +367,32 @@ export class Relay {
         safeClose(ws, 1011, 'internal');
         return;
       }
-      const ctx = this.ctxOf(Date.now());
+      const now = Date.now();
+      const ctx = this.ctxOf(now);
+      const wasStarted = cur.state.started;
+      const wasFinished = cur.state.finished;
+      this.msgIn += 1;
       const res = reduceRoom(cur.state, { t: 'message', connId: att.connId, raw }, ctx);
-      this.persist(res.state, cur.members, room);
-      const failed = this.applyEffects(res.effects, cur.sockets);
-      if (failed.length > 0) this.cleanupFailedSends(failed, room, ctx);
+      if (!wasStarted && res.state.started) this.matchStartedAt = now;
+      const durationMs = this.matchStartedAt > 0 ? Math.max(0, now - this.matchStartedAt) : 0;
+      for (const e of res.effects) {
+        if (e.t === 'close' && e.connId === att.connId && e.code !== 1000 && ctx.mode === 'on') {
+          logEvent('error', { matchId: this.matchId, role: att.role, reason: e.reason, msgIn: this.msgIn, durationMs });
+        }
+      }
+      if (!wasFinished && res.state.finished && res.state.outcome && ctx.mode === 'on') {
+        const w = res.state.outcome.winner;
+        const outcome = w === 'draw' ? 'draw' : w === att.role ? 'victory' : 'defeat';
+        logEvent('finish', {
+          matchId: this.matchId,
+          role: att.role,
+          outcome,
+          reason: res.state.outcome.reason,
+          msgIn: this.msgIn,
+          durationMs,
+        });
+      }
+      this.finishReduction(room, cur, ctx, res);
     } catch {
       safeClose(ws, 1011, 'internal');
     }

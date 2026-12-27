@@ -20,19 +20,32 @@ export function countryOf(request: Request): string {
   return normalizeRegion(request.cf?.country);
 }
 
-export function originAllowed(origin: string | null, env: Env): boolean {
-  if (!origin) return false;
-  if (origin === PROD_ORIGIN || PREVIEW_ORIGIN.test(origin)) return true;
-  const extra = (env.ALLOWED_ORIGINS ?? '')
+function isSerializedOrigin(entry: string): boolean {
+  if (entry === 'null' || entry.endsWith('/')) return false;
+  try {
+    const u = new URL(entry);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.origin === entry && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+export function allowedOrigins(env: Env): string[] {
+  return (env.ALLOWED_ORIGINS ?? '')
     .split(',')
     .map((s) => s.trim())
-    .filter(Boolean);
-  return extra.includes(origin);
+    .filter((s) => s !== '' && isSerializedOrigin(s));
+}
+
+export function originAllowed(origin: string | null, env: Env): boolean {
+  if (!origin || origin === 'null') return false;
+  if (origin === PROD_ORIGIN || PREVIEW_ORIGIN.test(origin)) return true;
+  return allowedOrigins(env).includes(origin);
 }
 
 export function corsHeaders(request: Request, env: Env): Record<string, string> {
   const origin = request.headers.get('Origin');
-  if (!origin || !originAllowed(origin, env)) return {};
+  if (!origin || origin === 'null' || !originAllowed(origin, env)) return { Vary: 'Origin' };
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET, OPTIONS',
@@ -49,7 +62,11 @@ export function jsonResponse(body: unknown, status: number, extra: Record<string
 }
 
 export function isWebSocketUpgrade(request: Request): boolean {
-  return request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+  if (request.method !== 'GET') return false;
+  if (request.headers.get('Upgrade')?.trim().toLowerCase() !== 'websocket') return false;
+  const connection = request.headers.get('Connection') ?? '';
+  if (!connection.toLowerCase().split(',').some((v) => v.trim() === 'upgrade')) return false;
+  return request.headers.get('Sec-WebSocket-Version')?.trim() === '13';
 }
 
 export function safeSend(ws: WebSocket, body: unknown): boolean {
@@ -80,7 +97,8 @@ export function safeClose(ws: WebSocket, code: number, reason: string): void {
 export function sanitizeHeaders(request: Request): Headers {
   const headers = new Headers(request.headers);
   for (const key of [...headers.keys()]) {
-    if (key.toLowerCase().startsWith('x-gal-')) headers.delete(key);
+    const lower = key.toLowerCase();
+    if (lower.startsWith('x-gal-') || lower === 'sec-websocket-extensions') headers.delete(key);
   }
   return headers;
 }

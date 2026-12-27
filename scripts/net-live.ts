@@ -877,52 +877,7 @@ async function runRoomFlow(
   relay.bytes = host.sentBytes + guest.sentBytes;
   relay.durationSec = args.duration;
 
-  idx = guest.msgs.length;
-  host.send({ v: 1, t: 'ctrl', c: 'finish', winner: 'host', reason: 'sunk', tick: tick + 1 });
-  const fin = await guest.waitForFrom((m) => m.t === 'ctrl' && m.c === 'finish', idx, 3000);
-  rec.add(
-    'room.finish_forwarded',
-    sameKeys(fin, ['v', 't', 'c', 'winner', 'reason', 'tick']) &&
-      fin.v === 1 &&
-      fin.t === 'ctrl' &&
-      fin.c === 'finish' &&
-      fin.winner === 'host' &&
-      fin.reason === 'sunk' &&
-      fin.tick === tick + 1,
-    'host/sunk exact',
-    JSON.stringify(fin).slice(0, 120),
-  );
-
-  idx = guest.msgs.length;
-  try {
-    host.send({ v: 1, t: 'ctrl', c: 'finish', winner: 'guest', reason: 'timeout', tick: tick + 2 });
-  } catch {
-    // ignore
-  }
-  await sleep(200);
-  const secondFin = guest.msgs.slice(idx).some((m) => m.t === 'ctrl' && m.c === 'finish');
-  rec.add('room.finish_first_wins', !secondFin && host.closeInfo === null && guest.closeInfo === null, 'second finish dropped, both open', secondFin ? 'forwarded' : `${closeOf(host)} / ${closeOf(guest)}`);
-
-  idx = host.msgs.length;
-  try {
-    guest.send(inMsg(seq + 1));
-  } catch {
-    // ignore
-  }
-  await sleep(200);
-  const lateIn = host.msgs.slice(idx).some((m) => m.t === 'in');
-  rec.add('room.post_finish_in_dropped', !lateIn && host.closeInfo === null && guest.closeInfo === null, 'in dropped without close, both open', lateIn ? 'forwarded' : `${closeOf(host)} / ${closeOf(guest)}`);
-
-  const hostLeaveIdx = host.msgs.length;
-  await guest.close(1000, 'done');
-  const left = await host.waitForFrom((m) => m.t === 'peer' && m.joined === false, hostLeaveIdx, 3000);
-  rec.add(
-    'room.peer_left_notice',
-    sameKeys(left, ['v', 't', 'joined']) && left.v === 1 && left.t === 'peer' && left.joined === false,
-    'host got new peer joined:false exact',
-    JSON.stringify(left).slice(0, 120),
-  );
-
+  let finGuest: WsClient = guest;
   if (Date.now() - pair.matchedAt > 50000) {
     rec.skip('room.guard.reconnect', 'token TTL may expire after long duration');
   } else {
@@ -949,6 +904,7 @@ async function runRoomFlow(
       return c;
     };
 
+    await guest.close(1000, 'done');
     let g = await reconnectGuest('oversize');
     if (g) {
       g.sendString('x'.repeat(8500));
@@ -995,7 +951,63 @@ async function runRoomFlow(
       const ci = await g.waitClose(4000);
       rec.add('room.guard.rate', ci?.code === 4004 && ci.reason === 'rate', '4004 rate', fmtClose(ci));
     }
+    g = await reconnectGuest('final');
+    finGuest = g ?? guest;
   }
+
+  // Finish/post-finish run after reconnects: O5 rejects new joins once the room is finished.
+  idx = finGuest.msgs.length;
+  host.send({ v: 1, t: 'ctrl', c: 'finish', winner: 'host', reason: 'sunk', tick: tick + 1 });
+  const fin = await finGuest.waitForFrom((m) => m.t === 'ctrl' && m.c === 'finish', idx, 3000);
+  rec.add(
+    'room.finish_forwarded',
+    sameKeys(fin, ['v', 't', 'c', 'winner', 'reason', 'tick']) &&
+      fin.v === 1 &&
+      fin.t === 'ctrl' &&
+      fin.c === 'finish' &&
+      fin.winner === 'host' &&
+      fin.reason === 'sunk' &&
+      fin.tick === tick + 1,
+    'host/sunk exact',
+    JSON.stringify(fin).slice(0, 120),
+  );
+
+  // Ordering barrier: a later bye on the same sockets must arrive before we assert drops.
+  const guestIdx = finGuest.msgs.length;
+  const hostIdx = host.msgs.length;
+  try {
+    host.send({ v: 1, t: 'ctrl', c: 'finish', winner: 'guest', reason: 'timeout', tick: tick + 2 });
+  } catch {
+    // ignore
+  }
+  try {
+    finGuest.send(inMsg(seq + 1));
+  } catch {
+    // ignore
+  }
+  await finGuest.close(1000, 'done');
+  const left = await host.waitForFrom((m) => m.t === 'peer' && m.joined === false, hostIdx, 3000);
+  const secondFin = finGuest.msgs.slice(guestIdx).some((m) => m.t === 'ctrl' && m.c === 'finish');
+  const lateIn = host.msgs.slice(hostIdx).some((m) => m.t === 'in');
+  rec.add('room.finish_first_wins', !secondFin && host.closeInfo === null, 'second finish dropped, host open', secondFin ? 'forwarded' : `${closeOf(host)} / ${closeOf(finGuest)}`);
+  rec.add('room.post_finish_in_dropped', !lateIn && host.closeInfo === null, 'in dropped without close, host open', lateIn ? 'forwarded' : `${closeOf(host)} / ${closeOf(finGuest)}`);
+  rec.add(
+    'room.peer_left_notice',
+    sameKeys(left, ['v', 't', 'joined']) && left.v === 1 && left.t === 'peer' && left.joined === false,
+    'host got new peer joined:false exact',
+    JSON.stringify(left).slice(0, 120),
+  );
+  const rejoinFinished = await rawUpgrade(base, `/ws/room?room=${encodeURIComponent(pair.roomId)}`, {
+    Origin: origin,
+    'Sec-WebSocket-Protocol': guestProtocols.join(', '),
+  });
+  const rejoinBody = rawJson(rejoinFinished);
+  rec.add(
+    'room.finish_rejoin_rejected',
+    rejoinFinished.status === 503 && rejoinFinished.headers['retry-after'] === '60' && rejoinBody?.error === 'unavailable',
+    '503 unavailable + Retry-After 60 for join after finish',
+    `status ${rejoinFinished.status} retry ${rejoinFinished.headers['retry-after'] ?? '<none>'} body ${rejoinFinished.body.slice(0, 80)}`,
+  );
 
   await host.close(1000, 'done');
   recordClose(relay, 'host', host.closeInfo);
@@ -1049,7 +1061,8 @@ async function main(): Promise<void> {
       corsProbe: geo.headers.get('access-control-allow-origin') === args.origin,
     };
     rec.add('geo.status', geo.status === 200, '200', String(geo.status));
-    rec.add('geo.shape', geo.json?.v === 1 && REGION_RE.test(baseCountry) && ['on', 'drain', 'stop'].includes(baseMode), '{v:1,country,mode}', JSON.stringify(geo.json));
+    rec.add('geo.shape', geo.json?.v === 1 && REGION_RE.test(baseCountry) && ['on', 'drain', 'stop'].includes(baseMode) && typeof geo.json?.quick === 'boolean', '{v:1,country,mode,quick}', JSON.stringify(geo.json));
+    rec.add('geo.quick', geo.json?.quick === (baseMode === 'on'), `quick=${baseMode === 'on'}`, String(geo.json?.quick));
     rec.add('geo.no_store', (geo.headers.get('cache-control') ?? '').includes('no-store'), 'no-store', geo.headers.get('cache-control') ?? '');
     rec.add('geo.cors', geo.headers.get('access-control-allow-origin') === args.origin, `ACAO ${evOrigin}`, geo.headers.get('access-control-allow-origin') ?? '<none>');
     rec.add('geo.vary', (geo.headers.get('vary') ?? '').toLowerCase().includes('origin'), 'Vary: Origin', geo.headers.get('vary') ?? '');
@@ -1058,7 +1071,7 @@ async function main(): Promise<void> {
     rec.add('geo.evil_no_cors', !evil.headers.get('access-control-allow-origin'), 'no ACAO', evil.headers.get('access-control-allow-origin') ?? '<none>');
 
     const opt = await geoRequest(args.base, args.origin, { method: 'OPTIONS' });
-    rec.add('geo.options', opt.status === 204 && opt.headers.get('access-control-allow-origin') === args.origin, '204 + ACAO', `status ${opt.status}`);
+    rec.add('geo.options', opt.status === 204 && opt.headers.get('access-control-allow-origin') === args.origin && (opt.headers.get('cache-control') ?? '').includes('no-store'), '204 + ACAO + no-store', `status ${opt.status} cc ${opt.headers.get('cache-control') ?? '<none>'}`);
     const evilOpt = await geoRequest(args.base, 'https://evil.example', { method: 'OPTIONS' });
     rec.add('geo.options_evil_no_cors', evilOpt.status === 204 && !evilOpt.headers.get('access-control-allow-origin'), '204 + no ACAO', `status ${evilOpt.status} ACAO ${evilOpt.headers.get('access-control-allow-origin') ?? '<none>'}`);
 
@@ -1078,7 +1091,19 @@ async function main(): Promise<void> {
     rec.add('origin.missing_403', noOrigin.status === 403, '403', `status ${noOrigin.status}`);
     const evilOrigin = await rawUpgrade(args.base, '/ws/lobby', { Origin: 'https://evil.example' });
     rec.add('origin.evil_403', evilOrigin.status === 403, '403', `status ${evilOrigin.status}`);
-
+    const nullOrigin = await rawUpgrade(args.base, '/ws/lobby', { Origin: 'null' });
+    rec.add('origin.null_403', nullOrigin.status === 403 && rawJson(nullOrigin)?.error === 'origin_forbidden', '403 origin_forbidden', `status ${nullOrigin.status} body ${nullOrigin.body.slice(0, 80)}`);
+    const tokenLobby = await rawUpgrade(args.base, '/ws/lobby?token=SECRET', { Origin: args.origin });
+    rec.add('guard.query_token_lobby_rejected', tokenLobby.status === 400 && rawJson(tokenLobby)?.error === 'token_in_query', '400 token_in_query', `status ${tokenLobby.status} body ${tokenLobby.body.slice(0, 80)}`);
+    const postWsRes = await fetch(`${args.base}/ws/lobby`, { method: 'POST', headers: { Origin: args.origin }, signal: AbortSignal.timeout(5000) });
+    const postWsAllow = postWsRes.headers.get('allow') ?? '';
+    const postWsText = await postWsRes.text();
+    rec.add('guard.ws_post_405', postWsRes.status === 405 && postWsAllow.includes('GET, OPTIONS') && postWsText.includes('method_not_allowed'), '405 Allow GET, OPTIONS', `status ${postWsRes.status} allow ${postWsAllow} body ${postWsText.slice(0, 80)}`);
+    const optsWs = await rawUpgrade(args.base, '/ws/lobby', { Origin: args.origin }, 5000);
+    rec.add('guard.ws_get_upgrade_ok_or_503', optsWs.status === 101 || optsWs.status === 503, '101/503 for valid GET upgrade', `status ${optsWs.status}`);
+    const noUpgradeRes = await fetch(`${args.base}/ws/lobby`, { headers: { Origin: args.origin }, signal: AbortSignal.timeout(5000) });
+    const noUpgradeText = await noUpgradeRes.text();
+    rec.add('guard.ws_upgrade_426', noUpgradeRes.status === 426 && noUpgradeText.includes('upgrade_required'), '426 upgrade_required', `status ${noUpgradeRes.status} body ${noUpgradeText.slice(0, 80)}`);
     if (args.expectMode && baseMode !== args.expectMode) {
       rec.add('mode.expected', false, args.expectMode, baseMode);
     } else if (baseMode !== 'on') {

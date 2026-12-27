@@ -23,7 +23,8 @@ export type LobbyEvent =
   | { t: 'hello'; connId: string; v: number; rulesetHash: string }
   | { t: 'poll'; connId: string }
   | { t: 'bye'; connId: string }
-  | { t: 'close'; connId: string };
+  | { t: 'close'; connId: string }
+  | { t: 'invalid'; connId: string; code?: CloseCode; reason?: string };
 
 export type LobbyEffect =
   | { t: 'send'; connId: string; msg: LobbyServerMsg }
@@ -192,6 +193,16 @@ export function reduceLobby(state: LobbyState, event: LobbyEvent, ctx: LobbyCtx)
   }
   entry = charged.entry;
   entries[event.connId] = entry;
+
+  if (event.t === 'invalid') {
+    if (ctx.mode !== 'on') {
+      doSend(event.connId, errorMsg('unavailable', 'unavailable'));
+      doClose(event.connId, 1012, 'unavailable');
+      return { state: { entries }, effects, matches };
+    }
+    doClose(event.connId, event.code ?? 4003, event.reason ?? 'protocol');
+    return { state: { entries }, effects, matches };
+  }
 
   if (event.t === 'hello') {
     if (event.v !== 1 || event.rulesetHash !== RULESET_HASH) {

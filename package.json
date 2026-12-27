@@ -6,7 +6,7 @@
   "description": "GALETIDE \u2014 Broadside Duel and Storm Run: storm-ocean tall-ship duels \u2014 static Three.js, free on Cloudflare Pages.",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && vite build --config vite.quick.config.ts",
+    "build": "tsc --noEmit && vite build && vite build --config vite.quick.config.ts && node --experimental-strip-types scripts/buildHeaders.ts",
     "preview": "vite preview --port 4173",
     "check": "node --experimental-strip-types scripts/selfcheck.ts",
     "check:mobile": "node --experimental-strip-types scripts/mobilecheck.ts",

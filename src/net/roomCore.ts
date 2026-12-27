@@ -38,7 +38,7 @@ export interface RoomState {
 export type RoomEvent =
   | { t: 'join'; connId: string; role: RoomRole }
   | { t: 'leave'; connId: string }
-  | { t: 'message'; connId: string; raw: string | ArrayBuffer }
+  | { t: 'message'; connId: string; raw: string | ArrayBuffer | Uint8Array }
   | { t: 'stop' };
 
 export type RoomEffect =
@@ -114,6 +114,10 @@ export function reduceRoom(state: RoomState, event: RoomEvent, ctx: RoomCtx): { 
       close(event.connId, 1012, 'unavailable');
       return { state: next, effects };
     }
+    if (next.finished) {
+      close(event.connId, 4003, 'finished');
+      return { state: next, effects };
+    }
     if (next.members[event.role] || roleOf(next, event.connId)) {
       close(event.connId, 4002, 'role_taken');
       return { state: next, effects };
@@ -163,16 +167,35 @@ export function reduceRoom(state: RoomState, event: RoomEvent, ctx: RoomCtx): { 
   bucket.tokens -= 1;
   next.members[role] = { connId: member.connId, bucket };
 
-  const parsed = parseJsonFrame(event.raw, cfg.maxFrameBytes);
+  const rawBytes = typeof event.raw === 'string'
+    ? byteLength(event.raw)
+    : event.raw instanceof ArrayBuffer
+      ? event.raw.byteLength
+      : event.raw.byteLength;
+  // Binary frames are not part of the MVP wire protocol; cap them at the input budget before parsing.
+  if (typeof event.raw !== 'string' && rawBytes > cfg.maxInputBytes) {
+    close(event.connId, 1009, 'too_big');
+    return { state: next, effects };
+  }
+  const rawForParse: string | ArrayBuffer = typeof event.raw === 'string'
+    ? event.raw
+    : event.raw instanceof ArrayBuffer
+      ? event.raw
+      : event.raw.buffer.slice(event.raw.byteOffset, event.raw.byteOffset + event.raw.byteLength) as ArrayBuffer;
+  const parsed = parseJsonFrame(rawForParse, cfg.maxFrameBytes);
   if (!parsed.ok) {
     close(event.connId, parsed.code, parsed.reason);
     return { state: next, effects };
   }
-  if (parsed.value.t === 'in' && typeof event.raw === 'string' && byteLength(event.raw) > cfg.maxInputBytes) {
+  if (parsed.value.t === 'in' && rawBytes > cfg.maxInputBytes) {
     close(event.connId, 1009, 'too_big');
     return { state: next, effects };
   }
-  const validated = validateRoomClientMsg(role, parsed.value, cfg);
+  if (parsed.value.t === 'snap' && rawBytes > cfg.snapshotTargetBytes) {
+    close(event.connId, 1009, 'too_big');
+    return { state: next, effects };
+  }
+  const validated = validateRoomClientMsg(role, parsed.value, cfg, rawBytes);
   if (!validated.ok) {
     close(event.connId, validated.code, validated.reason);
     return { state: next, effects };
@@ -224,10 +247,12 @@ export function reduceRoom(state: RoomState, event: RoomEvent, ctx: RoomCtx): { 
     return { state: next, effects };
   }
   if (c === 'ping') {
+    if (next.finished) return { state: next, effects };
     if (peer) send(peer.connId, msg);
     return { state: next, effects };
   }
   if (c === 'pong') {
+    if (next.finished) return { state: next, effects };
     if (peer) send(peer.connId, msg);
     return { state: next, effects };
   }

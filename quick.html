@@ -10,22 +10,22 @@
   </head>
   <body>
     <div id="quickApp">
-      <canvas id="quickCanvas" aria-label="Quick Match storm arena"></canvas>
+      <canvas id="quickCanvas" role="img" aria-label="Quick Match storm arena; ship status is listed in the HUD"></canvas>
 
       <div id="quickHud" hidden>
         <div class="qm-hud-top">
-          <span id="qmPill" class="qm-pill" role="status">Live via relay</span>
+          <span id="qmPill" class="qm-pill" aria-live="off">Live via relay</span>
           <span id="qmTimer" class="qm-timer" aria-live="off">—</span>
           <button id="qmLeave" class="qm-btn qm-btn-quiet" type="button">LEAVE</button>
         </div>
         <div class="qm-hud-ships">
-          <div class="qm-ship qm-self" aria-label="Your ship">
+          <div class="qm-ship qm-self" role="group" aria-label="Your ship">
             <strong>YOU</strong>
             <div id="qmSelfHull">HULL —</div>
             <div id="qmSelfReload">PORT — · STAR —</div>
             <div id="qmSelfSpeed">SPD —</div>
           </div>
-          <div class="qm-ship qm-foe" aria-label="Rival ship">
+          <div class="qm-ship qm-foe" role="group" aria-label="Rival ship">
             <strong>RIVAL</strong>
             <div id="qmFoeHull">HULL —</div>
             <div id="qmFoeReload">PORT — · STAR —</div>
@@ -47,8 +47,16 @@
             <h2 id="qmPreflightTitle">BROADSIDE QUICK MATCH</h2>
             <p>1v1 stranger · Standard rules · 35–100s · Unranked</p>
             <p id="qmRegionLine">Your region: approx. <span id="qmRegionName">…</span> (from your connection)</p>
-            <button id="qmRegionToggle" class="qm-btn qm-btn-quiet" type="button" aria-pressed="true">SHOW MY REGION: ON</button>
-            <p class="qm-note">No accounts, chat or match history. Region comes from your connection, is not stored, and is only used to prefer a rival from another region.</p>
+            <button id="qmRegionToggle" class="qm-btn qm-btn-quiet" type="button" aria-label="Show my region on screen / hide my region on screen" aria-pressed="true">HIDE MY REGION ON SCREEN</button>
+            <p class="qm-note">No accounts, chat or match history. Rivals still receive your approximate region — this toggle only hides it on your screen.</p>
+            <p class="qm-note">Keep screen on — hiding or locking concedes the duel.</p>
+            <details id="qmHelp" class="qm-help">
+              <summary>Help &amp; controls</summary>
+              <p>Desktop: W/S or Up/Down throttle, A/D or Left/Right rudder, F or Space tap fire, G or double-click double shot, Esc or Leave = concede.</p>
+              <p>Touch: hold L / FWD / R, tap FIRE, tap DBL for a double shot, LEAVE = concede.</p>
+              <p>No pause online. Leaving concedes the duel. Keep screen on — hiding or locking concedes the duel.</p>
+              <p>Privacy: no accounts, chat or match history; no analytics or ads; no IP, token or payload logs. Anonymous ops logs are kept 7 days.</p>
+            </details>
             <p id="qmRelayStatus" class="qm-status">Checking relay…</p>
             <div class="qm-actions">
               <button id="qmFind" class="qm-btn qm-btn-primary" type="button" disabled aria-describedby="qmRelayStatus">FIND RIVAL</button>
@@ -86,7 +94,7 @@
           <div class="qm-panel qm-center" tabindex="-1">
             <h2 id="qmCountdownTitle">STARTING</h2>
             <p id="qmCountdownText" class="qm-big">3</p>
-            <p class="qm-note">No pause online. Leaving concedes the duel.</p>
+            <p class="qm-note">No pause online. Leaving concedes the duel. Keep screen on — hiding or locking concedes the duel.</p>
           </div>
         </section>
 
@@ -103,7 +111,7 @@
           </div>
         </section>
 
-        <section id="qmError" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmErrorTitle" hidden>
+        <section id="qmError" class="qm-overlay" role="dialog" aria-modal="true" aria-labelledby="qmErrorTitle" aria-describedby="qmErrorText" hidden>
           <div class="qm-panel" tabindex="-1">
             <h2 id="qmErrorTitle">QUICK MATCH</h2>
             <p id="qmErrorText" class="qm-status">Quick Match is unavailable right now</p>
@@ -127,7 +135,7 @@
         </section>
       </div>
 
-      <div id="qmToast" class="qm-toast" role="status" hidden></div>
+      <div id="qmToast" class="qm-toast" aria-hidden="true" hidden></div>
       <div id="qmSrStatus" class="qm-sr" role="status" aria-atomic="true"></div>
       <div id="qmDebug" class="qm-debug" hidden></div>
     </div>

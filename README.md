@@ -1,12 +1,12 @@
 # GALETIDE — Broadside Duel
 
-Sail a tall ship in a storm and out-gun your rival. No external assets, no backend, no accounts — a static Three.js site, free on Cloudflare Pages.
+Sail a tall ship in a storm and out-gun your rival. Solo modes are a static Three.js site, no external assets, no accounts, free on Cloudflare Pages. The unlisted Broadside Quick Match (`/quick`) adds a 1v1 relay on Cloudflare Workers + Durable Objects, also within the $0 free tier.
 
 **Live:** https://galetide.pages.dev (root redirects to `/duel`)
 
 ## Play — Broadside Duel (default `/` → `/duel`)
 
-The root URL opens Broadside Duel; Storm Run lives at `/run`. Phones and tablets load the game directly — `/duel` and `/run` are touch-first on coarse/touch devices (rotate to landscape to play), while desktop keeps keyboard + mouse. If WebGL2 or game boot fails, the page falls back to `/mobile` with a reason and a safe retry link back to the original `/duel`/`/run` URL. The site is also a PWA-lite installable app (manifest + self-generated icons, no service worker).
+The root URL opens Broadside Duel; Storm Run lives at `/run`. Phones and tablets load the game directly — `/duel` and `/run` are touch-first on coarse/touch devices (rotate to landscape to play), while desktop keeps keyboard + mouse. If WebGL2 or game boot fails, the page falls back to `/mobile` with a reason and a safe retry link back to the original `/duel`/`/run`/`/quick` URL. The site is also a PWA-lite installable app (manifest + self-generated icons, no service worker).
 
 ### Touch controls (phones / tablets)
 
@@ -20,7 +20,7 @@ The root URL opens Broadside Duel; Storm Run lives at `/run`. Phones and tablets
 
 - `?desktop=1` is a legacy snapshot/debug flag only: it no longer gates entry or changes touch/quality; phones no longer need it.
 - `?low=1` forces the low-quality path (no bloom, reduced particles).
-- `/mobile?reason=webgl2|load|init&retry=...` is the static fallback page: one inline script, no game bundle, copy per reason, and a sanitized same-origin retry back to `/duel` or `/run` preserving query + hash. Opening `/mobile` directly shows generic WebGL2 guidance. Boot falls back on missing WebGL2, failed module import, or init errors.
+- `/mobile?reason=webgl2|load|init&retry=...` is the static fallback page: one inline script, no game bundle, copy per reason, and a sanitized same-origin retry back to `/duel`, `/run` or `/quick` preserving query + hash. Opening `/mobile` directly shows generic WebGL2 guidance. Boot falls back on missing WebGL2, failed module import, or init errors.
 
 ### Broadside Duel (`/duel`)
 
@@ -58,6 +58,23 @@ Between fights, repair **+25 hull** (capped at 100) or choose one refit (refits 
 
 Losing ends the run. **R** retries the current fight while sailing/counting down, is ignored once sinking or at the refit screen, and starts a new run from the result screen. Local best (most fights cleared out of 3) and win streak (consecutive completed runs) are saved in `localStorage`. Stage transitions use the shorter/skipped pacing pass, and `/run` never offers Casual assist or practice skip. First run on a touch device shows the touch coach lines (steer ◀/▶, drag THROTTLE, tap FIRE, hold for a double-shot).
 
+### Broadside Quick Match (`/quick`, unlisted)
+
+`/quick` is a 1v1 unranked duel against a random stranger. It is unlisted for now: no link from `/duel`, `/run`, `/`, the manifest or 404 page until rollout. Match state lives only in memory on Cloudflare Durable Objects and in your browser; there are no accounts, chat, match history, analytics, ads or payments.
+
+- **Controls** — Desktop: W/S or Up/Down throttle, A/D or Left/Right rudder, F or Space tap fire, G or double-click double shot, Esc or Leave = concede. Touch: hold L / FWD / R, tap FIRE, tap DBL for a double shot, LEAVE = concede. **No pause online; leaving, hiding the tab or locking the screen concedes the duel** (a brief window blur warns first). Keep the screen on during a duel.
+- **Region** — your approximate region comes from the Cloudflare edge connection, is held in memory only (never stored or logged), and is used to prefer cross-region pairing. Your rival still receives your approximate region when matched; the preflight toggle only hides it on your screen. A true hide-from-rival option needs a protocol change before public release.
+- **Privacy & logs** — no IP address, token, header or payload is logged. The Worker writes a small allowlisted anonymous operations record (`queue`, `match`, `finish`, `error` with an ephemeral random match id, role, outcome, reason, duration and message count) to Cloudflare Workers Logs (7-day retention, sampled); automatic invocation logs (which could include headers/URL tokens) are disabled in `wrangler.toml`, and `wrangler tail` must not be used on the production Worker. No cookies are set by Quick Match; `localStorage` stores only the screen toggle `galetide.quick.showRegion.v1` and reads solo quality/motion preferences without writing them.
+- **Fallback** — if WebGL2 or boot fails, `/quick` redirects to `/mobile` with a safe retry link back to `/quick`.
+- **Security headers** — `public/_headers` scopes a strict CSP to `/quick` and `/quick.html` (`script-src 'self'`, `style-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`, `connect-src 'self'` plus Worker http/ws origins injected at build time from `VITE_NET_BASE` by `scripts/buildHeaders.ts`). Solo pages keep their existing inline scripts/styles and are untouched.
+
+#### Quick Match ops, quota & kill switch
+
+- **Free-tier budget (no card):** Workers 100k requests/day, Durable Objects 100k requests/day + 13k GB-s/day, WebSocket incoming messages free 20:1 vs outgoing, Workers Logs 0.5 GB/day retained 7 days; quotas reset 00:00 UTC. Derived worst case is ~110 DO requests + ~9 GB-s per 70 s match; keep soft launch under ~10% of daily budget (~10k requests/day, ~80–90 matches/day) and check the Cloudflare dashboard weekly. If a quota is exceeded the relay fails closed: `/api/geo` stops advertising `quick`, clients show the error panel with `TRY AGAIN` / solo links, and solo modes keep working. Never add a credit card, paid plan or usage-billed service.
+- **Kill switch:** the Worker/DO reads `QUICK_MATCH_MODE` (`on` | `drain` | `stop`). `drain` rejects new queue joins and `/api/geo` reports `quick:false` while existing matches finish; `stop` rejects joins and closes sockets that send traffic (`ctrl stop` + 1012). Idle hibernated sockets without traffic cannot be closed by a timerless DO — treat them as a known limit and confirm in a live drill. Change the mode with `wrangler deploy --var QUICK_MATCH_MODE:drain|stop` only with explicit owner permission; the committed default is `stop`.
+- **Deploy boundary:** this repository never deploys or mutates Cloudflare secrets automatically. Deploying the Worker (`wrangler deploy` with `TICKET_SECRET`, `ALLOWED_ORIGINS`, explicit `QUICK_MATCH_MODE`), fighting live drills, real-device mobile lock/background/audio checks and CSP on Pages are O6 steps requiring explicit permission and a staging check first.
+
+
 ## Develop
 
 ```bash
@@ -66,7 +83,19 @@ npm run dev           # local dev server
 npm run check         # assert-based sim + static/meta/manifest/help self-check
 npm run check:mobile  # fallback reason + retry URL sanitizer + fallback URL checks
 npm run check:smoke   # headless Chrome CDP lane suite (run "npm run build" first)
-npm run build         # tsc --noEmit && vite build → dist/ (index redirect + duel/run/mobile + 404.html + manifest/icons)
+npm run check:net     # pure net core + Worker hardening/logging tests
+npm run check:worker  # Worker/DO TypeScript check
+npm run check:quick-smoke  # local Wrangler + Chrome/CDP quick match + kill/mock lanes
+npm run build         # tsc --noEmit && vite builds → dist/ (index + duel/run/mobile + 404.html + manifest/icons + quick + buildHeaders → dist/_headers)
+```
+
+Quick Match local relay (optional; no Cloudflare account needed):
+
+```bash
+npx wrangler dev --config workers/net/wrangler.toml --local --port 8787 \
+  --var QUICK_MATCH_MODE:on --var TICKET_SECRET:<local-test-secret> \
+  --var ALLOWED_ORIGINS:http://127.0.0.1:4173
+VITE_NET_BASE=http://127.0.0.1:8787 npm run build   # injects Worker origins into the /quick CSP
 ```
 
 ## Deploy (Cloudflare Pages, free tier)
@@ -75,6 +104,8 @@ npm run build         # tsc --noEmit && vite build → dist/ (index redirect + d
 npm run build
 npx wrangler@4 pages deploy dist --project-name galetide --branch main
 ```
+
+This deploys the static Pages site only. The Quick Match Worker (`workers/net`) is deployed separately and only with explicit owner approval; its committed `QUICK_MATCH_MODE` default is `stop`.
 
 ## Stack
 
