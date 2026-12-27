@@ -39,7 +39,8 @@ export type TimerId =
   | 'peerLost'
   | 'idleWarn'
   | 'idleConcede'
-  | 'requeueCooldown';
+  | 'requeueCooldown'
+  | 'matched';
 
 export interface SessionOutcome {
   result: 'victory' | 'defeat' | 'draw';
@@ -60,6 +61,8 @@ export interface SessionState {
   queueStartedAt: number | null;
   matchStartedAt: number | null;
   pollsSent: number;
+  cooldownUntil?: number | null;
+  timerGen?: Partial<Record<TimerId, number>>;
 }
 
 export type SessionEffect =
@@ -68,9 +71,9 @@ export type SessionEffect =
   | { t: 'sendLobby'; msg: unknown }
   | { t: 'roomCredentials'; payload: unknown }
   | { t: 'connectRoom'; role: RoomRole }
-  | { t: 'closeRoom' }
+  | { t: 'closeRoom'; bye?: boolean }
   | { t: 'sendRoom'; msg: unknown }
-  | { t: 'armTimer'; id: TimerId; delayMs: number; deadlineAt: number }
+  | { t: 'armTimer'; id: TimerId; delayMs: number; deadlineAt: number; gen?: number }
   | { t: 'cancelTimer'; id: TimerId }
   | { t: 'notify'; code: QuickErrorCode }
   | { t: 'ui'; screen: string };
@@ -83,24 +86,24 @@ export type SessionEvent =
   | { t: 'lobbyConnected'; attemptId?: number; region?: string }
   | { t: 'lobbyError'; code?: QuickErrorCode; closeCode?: number; attemptId?: number }
   | { t: 'matched'; role: RoomRole; region?: string; matched?: unknown; attemptId?: number }
-  | { t: 'openRoom' }
-  | { t: 'roomOpened' }
-  | { t: 'peerJoined' }
-  | { t: 'guestReady'; startMsg: unknown }
-  | { t: 'startReceived' }
-  | { t: 'timerFired'; id: TimerId; attemptId?: number }
-  | { t: 'cancel' }
-  | { t: 'leave' }
-  | { t: 'surrender' }
-  | { t: 'pagehide' }
-  | { t: 'peerLeft' }
-  | { t: 'socketClosed' }
-  | { t: 'roomError'; code?: QuickErrorCode }
-  | { t: 'finishReceived'; winner: OutcomeWinner; reason: OutcomeReason; tick: number }
-  | { t: 'sinkDone' }
-  | { t: 'snapshotReceived' }
-  | { t: 'peerInputSeen' }
-  | { t: 'requeue' };
+  | { t: 'openRoom'; attemptId?: number }
+  | { t: 'roomOpened'; attemptId?: number }
+  | { t: 'peerJoined'; attemptId?: number }
+  | { t: 'guestReady'; startMsg: unknown; attemptId?: number }
+  | { t: 'startReceived'; attemptId?: number }
+  | { t: 'timerFired'; id: TimerId; attemptId?: number; gen?: number }
+  | { t: 'cancel'; attemptId?: number }
+  | { t: 'leave'; attemptId?: number }
+  | { t: 'surrender'; attemptId?: number }
+  | { t: 'pagehide'; attemptId?: number }
+  | { t: 'peerLeft'; attemptId?: number }
+  | { t: 'socketClosed'; attemptId?: number; closeCode?: number }
+  | { t: 'roomError'; code?: QuickErrorCode; attemptId?: number; closeCode?: number }
+  | { t: 'finishReceived'; winner: OutcomeWinner; reason: OutcomeReason; tick: number; attemptId?: number }
+  | { t: 'sinkDone'; attemptId?: number }
+  | { t: 'snapshotReceived'; attemptId?: number }
+  | { t: 'peerInputSeen'; attemptId?: number }
+  | { t: 'requeue'; attemptId?: number };
 
 export interface NetDebugMetrics {
   queueMs?: number;
@@ -137,6 +140,8 @@ export function initialSessionState(): SessionState {
     queueStartedAt: null,
     matchStartedAt: null,
     pollsSent: 0,
+    cooldownUntil: null,
+    timerGen: {},
   };
 }
 
@@ -156,7 +161,12 @@ export function mapCloseCode(code: number): QuickErrorCode {
     case 1000:
       return 'network';
     case 1012:
+    case 503:
       return 'relay_unavailable';
+    case 409:
+      return 'busy';
+    case 429:
+      return 'rate_limited';
     case 401:
     case 403:
       return 'token_expired';
@@ -169,6 +179,7 @@ function cloneState(state: SessionState): SessionState {
   return {
     ...state,
     timers: { ...state.timers },
+    timerGen: { ...(state.timerGen ?? {}) },
     outcome: state.outcome ? { ...state.outcome } : null,
   };
 }
@@ -193,20 +204,18 @@ export function reduceSession(
   const next = cloneState(state);
   const timers = next.timers;
 
-  if (
-    (event.t === 'lobbyConnected' || event.t === 'matched' || event.t === 'lobbyError') &&
-    event.attemptId !== undefined &&
-    event.attemptId !== state.attemptId
-  ) {
-    return { state, effects: [] };
-  }
-  if (event.t === 'timerFired' && event.attemptId !== undefined && event.attemptId !== state.attemptId) {
+  const evAttempt = (event as { attemptId?: number }).attemptId;
+  if (evAttempt !== undefined && evAttempt !== state.attemptId) {
     return { state, effects: [] };
   }
 
   const arm = (id: TimerId, deadlineAt: number): void => {
+    if (timers[id] !== undefined) effects.push({ t: 'cancelTimer', id });
+    const gen = (next.timerGen?.[id] ?? 0) + 1;
+    if (!next.timerGen) next.timerGen = {};
+    next.timerGen[id] = gen;
     timers[id] = deadlineAt;
-    effects.push({ t: 'armTimer', id, delayMs: Math.max(0, deadlineAt - now), deadlineAt });
+    effects.push({ t: 'armTimer', id, delayMs: Math.max(0, deadlineAt - now), deadlineAt, gen });
   };
   const cancel = (id: TimerId): void => {
     if (timers[id] !== undefined) {
@@ -265,12 +274,19 @@ export function reduceSession(
   };
 
   if (event.t === 'timerFired') {
+    if (event.gen !== undefined && event.gen !== (next.timerGen?.[event.id] ?? 0)) {
+      return { state, effects: [] };
+    }
     const deadline = timers[event.id];
     if (deadline === undefined || now < deadline) return { state, effects: [] };
     delete timers[event.id];
     if (event.id === 'connect') {
       if (next.phase === 'connecting') toPreflight('network', { closeLobby: true, notify: 'network' });
       else if (next.phase === 'roomConnecting') toPreflight('room_timeout', { closeRoom: true, notify: 'room_timeout' });
+      return { state: next, effects };
+    }
+    if (event.id === 'matched' && next.phase === 'matched') {
+      toPreflight('room_timeout', { closeRoom: true, notify: 'room_timeout' });
       return { state: next, effects };
     }
     if (event.id === 'poll' && next.phase === 'queued') {
@@ -352,6 +368,11 @@ export function reduceSession(
         effects.push({ t: 'notify', code: 'relay_unavailable' });
         return { state: next, effects };
       }
+      if (next.cooldownUntil != null && now < next.cooldownUntil) {
+        effects.push({ t: 'notify', code: 'cooldown' });
+        return { state: next, effects };
+      }
+      next.cooldownUntil = null;
       next.phase = 'connecting';
       next.attemptId = state.attemptId + 1;
       next.role = null;
@@ -394,11 +415,13 @@ export function reduceSession(
       cancel('poll');
       cancel('ghostOffer');
       cancel('queueEnd');
+      arm('matched', now + cfg.roomConnectTimeoutMs);
       return { state: next, effects };
     }
     case 'openRoom': {
       if (next.phase !== 'matched') return { state: next, effects };
       next.phase = 'roomConnecting';
+      cancel('matched');
       arm('connect', now + cfg.roomConnectTimeoutMs);
       effects.push({ t: 'connectRoom', role: next.role ?? 'host' });
       return { state: next, effects };
@@ -460,23 +483,32 @@ export function reduceSession(
     }
     case 'socketClosed': {
       if (next.phase === 'racing') {
-        concede('disconnect');
+        // 1012/503 close without a ctrl stop frame is still the operator kill switch.
+        if (event.closeCode !== undefined && mapCloseCode(event.closeCode) === 'relay_unavailable') {
+          toPreflight('relay_unavailable', { closeRoom: true, notify: 'relay_unavailable' });
+        } else {
+          concede('disconnect');
+        }
       } else if (isPreRace(next.phase)) {
-        cancelPreRace('disconnected');
+        cancelPreRace(event.closeCode !== undefined ? mapCloseCode(event.closeCode) : 'disconnected');
       }
       return { state: next, effects };
     }
     case 'roomError': {
+      const errCode = event.code ?? (event.closeCode !== undefined ? mapCloseCode(event.closeCode) : 'relay_unavailable');
       if (next.phase === 'roomConnecting' || next.phase === 'countdown') {
-        const code = event.code ?? 'relay_unavailable';
-        toPreflight(code, { closeRoom: true, notify: code });
+        toPreflight(errCode, { closeRoom: true, notify: errCode });
       } else if (next.phase === 'racing') {
-        concede('disconnect');
+        // Operator kill switch (ctrl stop / 1012 / unavailable) ends the match with a terminal error panel.
+        if (errCode === 'relay_unavailable') toPreflight(errCode, { closeRoom: true, notify: errCode });
+        else concede('disconnect');
       }
       return { state: next, effects };
     }
     case 'finishReceived': {
-      if (next.phase === 'racing' && next.outcome === null) {
+      if ((next.phase === 'matched' || next.phase === 'roomConnecting' || next.phase === 'countdown') && next.outcome === null) {
+        toPreflight('network', { closeRoom: true, notify: 'network' });
+      } else if (next.phase === 'racing' && next.outcome === null) {
         next.outcome = makeOutcome(next.role, event.winner, event.reason, event.tick);
         next.phase = 'sinking';
         clearAll();
@@ -488,9 +520,11 @@ export function reduceSession(
       if (next.phase === 'sinking') {
         next.phase = 'result';
         next.resultAt = now;
+        next.cooldownUntil = now + cfg.requeueCooldownMs;
         clearAll();
         arm('requeueCooldown', now + cfg.requeueCooldownMs);
         effects.push({ t: 'ui', screen: 'result' });
+        effects.push({ t: 'closeRoom', bye: true });
       }
       return { state: next, effects };
     }
@@ -520,10 +554,12 @@ export function reduceSession(
       next.error = null;
       next.outcome = null;
       next.resultAt = null;
+      next.cooldownUntil = null;
       next.queueStartedAt = null;
       next.matchStartedAt = null;
       clearAll();
       arm('connect', now + cfg.roomConnectTimeoutMs);
+      effects.push({ t: 'closeRoom' });
       effects.push({ t: 'connectLobby', attemptId: next.attemptId });
       return { state: next, effects };
     }
@@ -545,18 +581,26 @@ export function reduceSession(
           toPreflight(null, { closeRoom: true });
           return { state: next, effects };
         case 'racing':
+          if (next.role === 'guest') effects.push({ t: 'sendRoom', msg: { v: 1, t: 'ctrl', c: 'surrender' } });
           concede('surrender');
           return { state: next, effects };
-        case 'sinking':
-          if (next.outcome === null) next.outcome = concedeOutcome(next.role, 'surrender');
+        case 'sinking': {
+          if (next.outcome === null) {
+            if (next.role === 'guest') effects.push({ t: 'sendRoom', msg: { v: 1, t: 'ctrl', c: 'surrender' } });
+            next.outcome = concedeOutcome(next.role, 'surrender');
+          }
           next.phase = 'result';
           next.resultAt = now;
+          next.cooldownUntil = now + cfg.requeueCooldownMs;
           clearAll();
           effects.push({ t: 'closeRoom' });
           arm('requeueCooldown', now + cfg.requeueCooldownMs);
           effects.push({ t: 'ui', screen: 'result' });
           return { state: next, effects };
-        case 'result':
+        }
+        case 'result': {
+          const until = next.cooldownUntil ?? timers.requeueCooldown ?? null;
+          const keepCooldown = until !== null && now < until;
           next.phase = 'preflight';
           next.error = null;
           next.outcome = null;
@@ -566,8 +610,12 @@ export function reduceSession(
           next.matchStartedAt = null;
           next.pollsSent = 0;
           clearAll();
+          next.cooldownUntil = keepCooldown ? until : null;
+          if (keepCooldown) arm('requeueCooldown', until);
+          effects.push({ t: 'closeRoom' });
           effects.push({ t: 'ui', screen: 'preflight' });
           return { state: next, effects };
+        }
       }
       return { state: next, effects };
     }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
+import { buildHeadersText, netOrigins } from './buildHeaders.ts';
 import {
   TouchControls,
   TOUCH_DOUBLE_HOLD_MS,
@@ -6456,11 +6457,126 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(!!pkg.dependencies && Object.keys(pkg.dependencies).length === 1 && pkg.dependencies.three === '0.187.0', 'O4 no new dependencies');
     const viteCfg = readFileSync(new URL('vite.config.ts', root), 'utf8');
     ok(!/quick/i.test(viteCfg), 'O4 solo vite.config.ts unchanged (no quick entry)');
-    for (const page of ['index.html', 'mobile.html', 'duel.html', 'run.html']) {
+    for (const page of ['index.html', 'duel.html', 'run.html']) {
       const pageSrc = readFileSync(new URL(page, root), 'utf8');
       ok(!/quick\.html|quickMain|\/quick\b/.test(pageSrc), `O4 ${page} does not expose quick by default`);
     }
+    // O5: mobile.html keeps the fallback whitelist only (single /quick token on the whitelist line, no link/exposure).
+    const mobileSrc = readFileSync(new URL('mobile.html', root), 'utf8');
+    const mobileQuickLines = mobileSrc.split('\n').filter((line) => /\/quick\b/.test(line));
+    ok(!/quick\.html|quickMain/.test(mobileSrc) && mobileQuickLines.length === 1 && /path === '\/quick'/.test(mobileQuickLines[0]) && !/href|src=|window\.location|location\.href/.test(mobileQuickLines[0]), 'O5 mobile.html only whitelists /quick retry target');
   }
+}
+
+// ---------- O5: hardening, a11y, audio/quality, CSP, docs static audit ----------
+{
+  const root = new URL('../', import.meta.url);
+  const read = (rel: string): string => readFileSync(new URL(rel, root), 'utf8');
+  const quickHtml = read('quick.html');
+  const quickCss = read('src/quick/quick.css');
+  const quickMain = read('src/quickMain.ts');
+  const quickView = read('src/quick/view.ts');
+  const quickInput = read('src/quick/input.ts');
+  const quickCopy = read('src/quick/copy.ts');
+  const transport = read('src/quick/transport.ts');
+  const headers = read('public/_headers');
+  const wrangler = read('workers/net/wrangler.toml');
+  const readme = read('README.md');
+  const pkg = JSON.parse(read('package.json')) as { scripts?: Record<string, string> };
+
+  // CSP scoped to /quick + /quick.html
+  const cspLines = headers.split('\n').filter((l) => l.includes('Content-Security-Policy:'));
+  ok(cspLines.length === 2 && headers.includes('/quick\n') && headers.includes('/quick.html\n'), 'O5 headers: CSP scoped to /quick and /quick.html only');
+  for (const line of cspLines) {
+    ok(/default-src 'self'/.test(line) && /script-src 'self'/.test(line) && /style-src 'self'/.test(line), 'O5 headers: strict default/script/style');
+    ok(/object-src 'none'/.test(line) && /frame-ancestors 'none'/.test(line) && /worker-src 'none'/.test(line) && /base-uri 'self'/.test(line) && /form-action 'none'/.test(line), 'O5 headers: CSP lockdown directives');
+    ok(/connect-src 'self'/.test(line) && !/unsafe-inline|unsafe-eval/.test(line), 'O5 headers: connect-src self and no unsafe directives');
+  }
+  ok(headers.includes('X-Frame-Options: DENY') && headers.includes('X-Content-Type-Options: nosniff') && headers.includes('Referrer-Policy: strict-origin-when-cross-origin'), 'O5 headers: global security headers kept');
+  const injected = buildHeadersText(headers, 'https://galetide-net.felixpham-ai.workers.dev');
+  ok(injected.includes("connect-src 'self' wss://galetide-net.felixpham-ai.workers.dev https://galetide-net.felixpham-ai.workers.dev; manifest-src"), 'O5 headers: buildHeaders injects worker http+ws origins');
+  ok(buildHeadersText(headers, undefined) === headers, 'O5 headers: unset VITE_NET_BASE keeps same-origin CSP');
+  const trailing = buildHeadersText("/*\n  Content-Security-Policy: default-src 'self'; connect-src 'self' https://static.example; img-src 'self'", 'https://net.example.workers.dev');
+  ok(trailing.includes("connect-src 'self' wss://net.example.workers.dev https://net.example.workers.dev https://static.example; img-src 'self'"), 'O5 headers: buildHeaders keeps existing connect-src sources');
+  ok(/invalid VITE_NET_BASE/.test(read('scripts/buildHeaders.ts')), 'O5 headers: buildHeaders fails closed on invalid VITE_NET_BASE');
+  ok(netOrigins('http://127.0.0.1:8787').join(',') === 'ws://127.0.0.1:8787,http://127.0.0.1:8787', 'O5 headers: local http worker maps to ws+http');
+  ok(netOrigins('javascript:alert(1)').length === 0 && netOrigins('not a url').length === 0, 'O5 headers: invalid base yields no origins');
+  ok(pkg.scripts?.build?.includes('scripts/buildHeaders.ts') === true, 'O5 build chain runs buildHeaders');
+  ok(!/\sstyle=/.test(quickHtml) && !/<style/.test(quickHtml) && !/\son[a-z]+\s*=/.test(quickHtml), 'O5 quick.html stays clean for strict CSP');
+
+  // A11y/copy/help/privacy
+  ok(quickHtml.includes('aria-describedby="qmErrorText"'), 'O5 a11y: error dialog describedby');
+  ok(/class="qm-ship qm-self" role="group"/.test(quickHtml) && /class="qm-ship qm-foe" role="group"/.test(quickHtml), 'O5 a11y: ship HUD groups');
+  ok(/id="quickCanvas"[^>]*role="img"/.test(quickHtml), 'O5 a11y: canvas role img + label');
+  ok(!/id="qmToast"[^>]*role="status"/.test(quickHtml) && /id="qmSrStatus"[^>]*role="status"/.test(quickHtml), 'O5 a11y: single live status channel');
+  ok(quickHtml.includes('<details id="qmHelp"') && quickHtml.includes('<summary>Help &amp; controls</summary>'), 'O5 help: accessible details reference');
+  ok(quickHtml.includes('Keep screen on — hiding or locking concedes the duel.'), 'O5 help: keep-screen-on warning');
+  ok(quickHtml.includes('W/S or Up/Down throttle') && quickHtml.includes('tap DBL'), 'O5 help: desktop + touch controls reference');
+  ok(quickHtml.includes('Rivals still receive your approximate region'), 'O5 region: honest local-only notice');
+  ok(quickHtml.includes('No accounts, chat or match history.') && /no analytics or ads/.test(quickHtml) && /no IP, token or payload logs/i.test(quickHtml), 'O5 privacy: notice wording');
+  ok(quickHtml.includes('SHOW MY REGION ON SCREEN') || quickMain.includes('SHOW MY REGION ON SCREEN'), 'O5 region: local-only toggle label');
+  ok(quickMain.includes("'HIDE MY REGION ON SCREEN'") && quickMain.includes("'SHOW MY REGION ON SCREEN'"), 'O5 region: toggle labels wired');
+  ok(/const modal = name !== null;/.test(quickMain), 'O5 a11y: countdown is modal/inert');
+  ok(/lastFocusOutside/.test(quickMain) && /heading\.focus\(\)/.test(quickMain) && /removeEventListener\('change', this\.applyComfort\)/.test(quickView), 'O5 a11y: focus restore + view listener cleanup');
+  ok(/const first = focusables\[0\]/.test(quickMain) && /activeFocusable/.test(quickMain), 'O5 a11y: focus trap containment');
+  ok(quickMain.includes('errorPanelTitle') && quickMain.includes('errorRetryLabel') && quickCopy.includes("'CONNECTION FAILED'"), 'O5 copy: timeout error panel uses pure helper');
+  ok(/RIVAL DISCONNECTED/.test(quickCopy) && /YOU WERE IDLE/.test(quickCopy) && /RIVAL WENT IDLE/.test(quickCopy) && /'SURRENDER'/.test(quickCopy), 'O5 copy: result reasons mapped for win/lose/draw');
+  ok(quickMain.includes('PEER_IDLE_TEXT') && quickMain.includes('announceOnce') && /resetAnnounce\(\)/.test(quickMain), 'O5 copy: single announce channel');
+  ok(/result\|\$\{fsm\.attemptId\}/.test(quickMain), 'O5 copy: result announced once per attempt');
+  ok(quickCss.includes('.qm-btn:disabled') && !/\.qm-btn:disabled \{ opacity: 0\.55/.test(quickCss) && /box-shadow: inset 0 0 0 1px #9ff3ff/.test(quickCss), 'O5 a11y: disabled contrast + non-color pressed cue');
+  ok(/prefers-reduced-motion: reduce[\s\S]*transition: none/.test(quickCss), 'O5 a11y: reduced-motion CSS expanded');
+
+  // Input keyboard/AT + cleanup
+  ok(/AbortController/.test(quickInput) && /buttonAbort\?\.abort\(\)/.test(quickInput), 'O5 input: rebind/destroy aborts listeners');
+  ok(/closest\('button, a, input, select, textarea, \[role="button"\]/.test(quickInput), 'O5 input: global keys do not steal button activation');
+  ok(/detail !== 0/.test(quickInput) && /addEventListener\('click'/.test(quickInput), 'O5 input: fire/dbl AT click support');
+  ok(/addEventListener\('keydown'/.test(quickInput) && /ke\.key !== ' ' && ke\.key !== 'Enter'/.test(quickInput), 'O5 input: hold controls keyboard support');
+
+  // Lifecycle
+  ok(quickMain.includes('BLUR_AWAY_GRACE_MS = 3000') && quickMain.includes('awayConcede'), 'O5 lifecycle: blur grace + away concede');
+  ok(quickMain.includes("addEventListener('blur'") && quickMain.includes("addEventListener('focus'") && quickMain.includes("addEventListener('pageshow'") && quickMain.includes("addEventListener('offline'") && quickMain.includes("addEventListener('online'"), 'O5 lifecycle: blur/focus/pageshow/offline/online handlers');
+  ok(/if \(away \|\| document\.hidden\) return;/.test(quickMain) && /\|\| away \|\| document\.hidden\)/.test(quickMain), 'O5 lifecycle: host stepping gated when hidden/away');
+  ok(quickMain.includes('wakeLock') && /navigator as Navigator & \{ wakeLock/.test(quickMain), 'O5 lifecycle: guarded wake lock');
+  ok(quickMain.includes('function syncPill') && !/pill\.textContent = 'Live via relay'/.test(quickMain), 'O5 lifecycle: single pill sync (no blind online live text)');
+  ok(/pendingPing = null;\s*lastPingSentAt = 0;/.test(quickMain) && /gen: t\.gen/.test(quickMain), 'O5 lifecycle: reconcile deadlines with gen + clear pending ping');
+  ok(quickMain.includes('pagehide') && /bestEffortBye\(\)/.test(quickMain), 'O5 lifecycle: pagehide/offline best-effort bye');
+  ok(/window\.addEventListener\('blur'/.test(quickMain) && !/match continues/.test(quickMain), 'O5 lifecycle: no old hidden-match-continues copy');
+
+  // Audio/quality/reduced motion
+  ok(/import \{ GameAudio \} from '\.\/audio\.ts'/.test(quickMain) && /const audio = new GameAudio\(\)/.test(quickMain), 'O5 audio: single GameAudio singleton');
+  ok(/findBtn\.addEventListener\('click', \(\) => \{\s*startAudio\(\);/.test(quickMain) && /function startAudio/.test(quickMain), 'O5 audio: start inside FIND RIVAL gesture');
+  ok(/audio\.setHidden\(true\)/.test(quickMain) && /audio\.sync\(\)/.test(quickMain) && /audio\.suspend\(\)/.test(quickMain) && /audio\.dispose\(\)/.test(quickMain), 'O5 audio: visibility lifecycle hooks');
+  ok(/audio\.sinking\(/.test(quickMain) && /audio\.stinger\(/.test(quickMain), 'O5 audio: outcome cues');
+  ok(/setAudio\(/.test(quickMain) && /audio\?\.cannon\(/.test(quickView) && /audio\?\.hitWood\(/.test(quickView) && /audio\?\.splash\(/.test(quickView) && /audio\?\.reefHit\(/.test(quickView) && /audio\?\.lightningWarn\(/.test(quickView) && /audio\?\.lightningStrike\(/.test(quickView), 'O5 audio: existing cue map wired without new cues');
+  ok(/DUEL_QUALITY_KEY/.test(quickView) && /DUEL_MOTION_KEY/.test(quickView) && /bootQuality\(/.test(quickView) && /setDuelQuality\(tier\)/.test(quickView), 'O5 quality: read-only solo tier + setDuelQuality');
+  ok(/setDuelComfort\(reduced, reduced \? 0 : 1\)/.test(quickView) && /effectiveReduceMotion\(/.test(quickView), 'O5 motion: effective reduce motion + shakeScale 0');
+  ok(/localStorage\.getItem\(key\)/.test(quickView) && !/localStorage\.(setItem|removeItem)/.test(quickView), 'O5 quality: solo prefs read-only (never written by quick)');
+  ok(!/new AudioContext/.test(quickMain + quickView + transport), 'O5 audio: no second AudioContext outside GameAudio');
+
+  // Worker logging/obs config
+  ok(/\[observability\]/.test(wrangler) && /\[observability\.logs\]/.test(wrangler) && /invocation_logs = false/.test(wrangler) && /head_sampling_rate = 0\.1/.test(wrangler), 'O5 worker: observability without invocation logs');
+  ok(/QUICK_MATCH_MODE = "stop"/.test(wrangler), 'O5 worker: committed mode stays stop');
+  const workerHttp = read('workers/net/src/http.ts');
+  ok(/Connection/.test(workerHttp) && /Sec-WebSocket-Version/.test(workerHttp) && /origin === 'null'/.test(workerHttp) && /u\.origin === entry/.test(workerHttp), 'O5 worker: upgrade Connection/version + Origin null + ALLOWED_ORIGINS validation');
+  ok(/headers\.get\('Connection'\)/.test(workerHttp) && /=== 'upgrade'/.test(workerHttp) && /Sec-WebSocket-Version'\)\?\.trim\(\) === '13'/.test(workerHttp), 'O5 worker: upgrade requires Connection upgrade + version 13');
+  ok(/logEvent\('queue'/.test(read('workers/net/src/lobby.ts')) && /logEvent\('match'/.test(read('workers/net/src/lobby.ts')) && /logEvent\('finish'/.test(read('workers/net/src/relay.ts')) && /logEvent\('error'/.test(read('workers/net/src/relay.ts')), 'O5 worker: obs insert points');
+
+  // README / privacy / ops
+  ok(readme.includes('### Broadside Quick Match (`/quick`, unlisted)'), 'O5 README: quick section');
+  ok(/no IP address, token, header or payload is logged/i.test(readme) && /7-day retention/.test(readme) && /wrangler tail/.test(readme), 'O5 README: privacy + log retention + tail ban');
+  ok(/Kill switch/.test(readme) && /QUICK_MATCH_MODE/.test(readme) && /100k requests\/day/.test(readme) && /10%/.test(readme), 'O5 README: quota + ops + kill switch');
+  ok(/VITE_NET_BASE/.test(readme) && /check:quick-smoke/.test(readme) && /only with explicit owner approval/.test(readme), 'O5 README: dev commands + deploy boundary');
+  ok(/Rivals? still receive|rival still receives/i.test(readme) && /toggle only hides it on your screen/.test(readme), 'O5 README: region Option B honesty');
+  ok(/unlisted/.test(readme) && /no link from/i.test(readme), 'O5 README: unlisted policy');
+  ok(!/no backend, no accounts/.test(readme), 'O5 README: no false no-backend claim');
+
+  // No console outside obs.ts in workers/net
+  const workerDir = new URL('workers/net/src/', root);
+  for (const entry of readdirSync(workerDir, { withFileTypes: true })) {
+    if (!entry.name.endsWith('.ts') || entry.name === 'obs.ts') continue;
+    ok(!/console\./.test(readFileSync(new URL(entry.name, workerDir), 'utf8')), `O5 worker: ${entry.name} no console`);
+  }
+  ok(/console\.log/.test(read('workers/net/src/obs.ts')), 'O5 worker: obs.ts owns console.log');
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

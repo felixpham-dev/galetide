@@ -22,6 +22,33 @@ import { encodeEvent, type GuestSample, type WireEvent } from '../net/client.ts'
 import type { SnapOutcome, SnapShip } from '../net/protocol.ts';
 import type { ShipState } from '../sim/duelShared.ts';
 import { ARENA_RADIUS } from '../sim/duelShared.ts';
+import {
+  DUEL_MOTION_KEY,
+  DUEL_QUALITY_KEY,
+  bootQuality,
+  effectiveReduceMotion,
+  parseMotionPref,
+  parseQualityPref,
+  qualityPostfx,
+  type DuelQualityTier,
+} from '../sim/duelSettings.ts';
+
+export interface QuickAudioSink {
+  cannon(power?: number, dist?: number, double?: boolean): void;
+  splash(impact?: number, dist?: number): void;
+  hitWood(power?: number, dist?: number, rake?: boolean): void;
+  reefHit(power?: number, dist?: number): void;
+  lightningWarn(duration?: number): void;
+  lightningStrike(dist?: number): void;
+}
+
+function readSoloPref(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
 
 const OUTCOME_REASONS: PvpOutcomeReason[] = ['sunk', 'timeout', 'surrender', 'disconnect', 'idle'];
 
@@ -63,26 +90,46 @@ export class QuickView {
   private skipSelfFired = 0;
   private lastFrame: PvpState | null = null;
   private zones: PvpLightningZone[] = [];
+  private audio: QuickAudioSink | null = null;
+  private readonly mq: MediaQueryList;
+  readonly qualityTier: DuelQualityTier;
+  reducedMotion = false;
 
   constructor(canvas: HTMLCanvasElement, seed: number) {
     this.seed = seed;
     this.waves = makeDuelWaveSet(seed);
     this.view = new GameView(canvas, this.waves, seed);
-    this.view.enableDuel({ low: false, postfx: this.view.supportsHighPostfx() });
+    // Read solo quality preference read-only; never write solo keys from /quick.
+    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    const lowCores = typeof navigator.hardwareConcurrency === 'number' && navigator.hardwareConcurrency > 0 && navigator.hardwareConcurrency <= 4;
+    const tier = bootQuality(parseQualityPref(readSoloPref(DUEL_QUALITY_KEY)), {
+      coarse,
+      lowCores,
+      canHigh: this.view.supportsHighPostfx(),
+    });
+    this.qualityTier = tier;
+    this.view.enableDuel({ low: tier === 'low', postfx: qualityPostfx(tier) });
+    this.view.setDuelQuality(tier);
     this.view.setDuelEnemyKind('duel');
     this.view.setDuelGhost(null);
+    this.mq = window.matchMedia('(prefers-reduced-motion: reduce)');
     this.applyComfort();
-    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
     try {
-      mq.addEventListener('change', this.applyComfort);
+      this.mq.addEventListener('change', this.applyComfort);
     } catch {
       // older engines: no dynamic subscribe
     }
   }
 
+  setAudio(sink: QuickAudioSink | null): void {
+    this.audio = sink;
+  }
+
   applyComfort = (): void => {
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    this.view.setDuelComfort(reduced, 1);
+    const pref = parseMotionPref(readSoloPref(DUEL_MOTION_KEY));
+    const reduced = effectiveReduceMotion(pref, this.mq.matches);
+    this.reducedMotion = reduced;
+    this.view.setDuelComfort(reduced, reduced ? 0 : 1);
   };
 
   reset(_seed: number, localSlot: LocalSlot, state: PvpState): void {
@@ -197,6 +244,7 @@ export class QuickView {
     this.view.addShake(0.14);
     this.skipSelfFired = Math.min(4, this.skipSelfFired + 1);
     this.localFireCueAt = nowMs;
+    this.audio?.cannon(double ? 1 : 0.7, 0, double);
   }
 
   applyHostEvents(events: { t: string }[], tick: number): number {
@@ -227,12 +275,14 @@ export class QuickView {
           const ship = e.slot === this.localSlot ? rd.player : rd.enemy;
           this.view.broadsideFx(ship, e.side, e.double);
           this.view.addShake(e.slot === this.localSlot ? 0.18 : 0.1);
+          this.audio?.cannon(e.double ? 1 : 0.7, 0, e.double);
           applied++;
           break;
         }
         case 'hit': {
           const target = e.targetSlot === this.localSlot ? rd.player : rd.enemy;
           this.view.woodHitFx(target, e.x, e.y, e.z, e.rake);
+          this.audio?.hitWood(1, 0, e.rake);
           applied++;
           break;
         }
@@ -240,6 +290,7 @@ export class QuickView {
           const selfShip = this.lastFrame.ships[this.localSlot];
           const near = Math.hypot(e.x - selfShip.x, e.z - selfShip.z) < 60;
           this.view.splashFx(e.x, e.y, e.z, near ? 1 : 0.8);
+          this.audio?.splash(near ? 1 : 0.8, 0);
           applied++;
           break;
         }
@@ -247,11 +298,13 @@ export class QuickView {
           const ship = e.slot === this.localSlot ? rd.player : rd.enemy;
           this.view.reefShipFx(ship, e.x, e.y, e.z);
           this.view.addShake(e.slot === this.localSlot ? 0.35 : 0.18);
+          this.audio?.reefHit(1, 0);
           applied++;
           break;
         }
         case 'reefShellHit':
           this.view.reefShellFx(e.x, e.y, e.z);
+          this.audio?.splash(0.5, 0);
           applied++;
           break;
         case 'lightningStrike': {
@@ -260,6 +313,7 @@ export class QuickView {
             const y = sampleWave(this.waves, zone.x, zone.z, time, PVP_AMP_SCALE).y;
             this.view.lightningStrikeFx(zone.x, y, zone.z, zone.radius);
           }
+          this.audio?.lightningStrike(0);
           if (lightningShakenRound !== e.round) {
             lightningShakenRound = e.round;
             this.view.addShake(e.hitSlots[this.localSlot] ? 0.7 : 0.35);
@@ -268,6 +322,7 @@ export class QuickView {
           break;
         }
         case 'lightningWarn':
+          this.audio?.lightningWarn();
           applied++;
           break;
       }
@@ -289,6 +344,12 @@ export class QuickView {
   }
 
   dispose(): void {
+    try {
+      this.mq.removeEventListener('change', this.applyComfort);
+    } catch {
+      // older engines: no listener API
+    }
+    this.audio = null;
     try {
       this.view.dispose();
     } catch {

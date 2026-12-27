@@ -68,6 +68,8 @@ import {
 } from '../src/net/client.ts';
 import { computeClock, emptySnapBuffer, pushSnapshot, sampleTimeline, TICK_MS } from '../src/net/timeline.ts';
 import { makePvp, stepPvp } from '../src/sim/pvp.ts';
+import { ERROR_COPY, PEER_IDLE_TEXT, errorPanelTitle, errorRetryLabel, resultCopyLocal } from '../src/quick/copy.ts';
+import { parseGeoBody } from '../src/quick/transport.ts';
 
 
 function sampleShellsDeterministic(buf: ReturnType<typeof emptySnapBuffer>): boolean {
@@ -678,7 +680,8 @@ function arm(effects: { t: string; id?: string; deadlineAt?: number }[], id: str
   s = out.state;
   eq(s.phase, 'matched', 'fsm: matched phase');
   eq(s.role, 'guest', 'fsm: role stored');
-  eq(s.timers, {}, 'fsm: matched cancels queue timers');
+  // O5: matched now keeps a room-connect deadline timer until openRoom/cancel.
+  eq(s.timers, { matched: 15000 }, 'fsm: matched cancels queue timers and arms matched deadline');
   out = reduceSession(s, { t: 'openRoom' }, 7100, CFG);
   s = out.state;
   eq(s.phase, 'roomConnecting', 'fsm: openRoom moves to roomConnecting');
@@ -974,10 +977,11 @@ function arm(effects: { t: string; id?: string; deadlineAt?: number }[], id: str
   const bigText = JSON.stringify({ ...sampleSnap, lightning: bigLightning });
   ok(byteLength(bigText) <= 8192, 'snapshot: extended lightning frame within cap');
   const bigParsed = parseJsonFrame(bigText, 8192);
-  ok(bigParsed.ok && validateSnap(bigParsed.value).ok, 'snapshot: lightning not capped by hidden depth/key/array limits');
+  // O5 deliberately bounds lightning/event JSON graphs (depth <=8, keys <=32, array <=64).
+  ok(bigParsed.ok && !validateSnap(bigParsed.value).ok, 'snapshot: O5 bounds reject oversized lightning graph');
   const wideEv: Record<string, unknown> = {};
   for (let i = 0; i < 300; i++) wideEv['k' + i] = i;
-  ok(validateEv({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [wideEv] }).ok, 'ev: event payload accepts >256 keys within frame cap');
+  ok(!validateEv({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [wideEv] }).ok, 'ev: O5 bounds reject >32-key event payload');
   ok(Number.isFinite(round3(1e308)), 'protocol: round3 large finite stays finite');
   eq(round3(-0.0001), 0, 'protocol: round3 negative tiny becomes zero');
   eq(round3(-1.2346), -1.235, 'protocol: round3 negative rounding');
@@ -1810,4 +1814,354 @@ function resultSnapshot(): SessionState {
   eq(rB.reconcile?.action, 'none', 'o4c: steady prediction does not trigger blend');
 }
 
+
+// ---------- O5: hardening, lifecycle-adjacent pure contracts ----------
+{
+  // --- O5 FSM hardening ---
+  const mkRace = (role: 'host' | 'guest'): SessionState => {
+    let s = initialSessionState();
+    s = reduceSession(s, { t: 'enter' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'startSearch' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'lobbyConnected' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'matched', role }, 100, CFG).state;
+    s = reduceSession(s, { t: 'openRoom' }, 200, CFG).state;
+    s = reduceSession(s, { t: 'peerJoined' }, 300, CFG).state;
+    if (role === 'host') s = reduceSession(s, { t: 'guestReady', startMsg: {} }, 400, CFG).state;
+    else s = reduceSession(s, { t: 'startReceived' }, 400, CFG).state;
+    return reduceSession(s, { t: 'timerFired', id: 'countdown' }, 1900, CFG).state;
+  };
+  const armEv = (effects: readonly { t: string; id?: string; deadlineAt?: number; gen?: number }[], id: string) =>
+    effects.find((e) => e.t === 'armTimer' && e.id === id);
+
+  // matched timeout arm / early / fire / cancel by openRoom
+  let mt: SessionState = initialSessionState();
+  mt = reduceSession(mt, { t: 'enter' }, 0, CFG).state;
+  mt = reduceSession(mt, { t: 'startSearch' }, 0, CFG).state;
+  mt = reduceSession(mt, { t: 'lobbyConnected' }, 0, CFG).state;
+  const mres = reduceSession(mt, { t: 'matched', role: 'host' }, 1000, CFG);
+  eq(armEv(mres.effects as { t: string; id?: string; deadlineAt?: number }[], 'matched')?.deadlineAt, 9000, 'o5 fsm: matched arms room connect timeout');
+  const mtEarly = reduceSession(mres.state, { t: 'timerFired', id: 'matched' }, 8999, CFG);
+  eq(mtEarly.state.phase, 'matched', 'o5 fsm: matched timer before deadline ignored');
+  const mtLate = reduceSession(mres.state, { t: 'timerFired', id: 'matched' }, 9000, CFG);
+  ok(mtLate.state.phase === 'preflight' && mtLate.state.error === 'room_timeout' && hasEffect(mtLate.effects, 'closeRoom') && hasEffect(mtLate.effects, 'notify'), 'o5 fsm: matched timeout returns preflight room_timeout + closeRoom');
+  const mtOpen = reduceSession(mres.state, { t: 'openRoom' }, 2000, CFG);
+  ok(mtOpen.effects.some((e) => e.t === 'cancelTimer' && (e as { id?: string }).id === 'matched'), 'o5 fsm: openRoom cancels matched timer');
+  eq(armEv(mtOpen.effects as { t: string; id?: string; deadlineAt?: number }[], 'connect')?.deadlineAt, 10000, 'o5 fsm: openRoom arms room connect');
+
+  // pre-race finish -> protocol error; racing first-wins stays
+  for (const phase of ['roomConnecting', 'countdown'] as const) {
+    const st: SessionState = { ...mkRace('host'), phase, outcome: null, timers: {} };
+    const r = reduceSession(st, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 1 }, 2000, CFG);
+    ok(r.state.phase === 'preflight' && r.state.error === 'network' && r.state.outcome === null && hasEffect(r.effects, 'closeRoom'), `o5 fsm: finishReceived pre-race (${phase}) protocol error`);
+  }
+  const mfin: SessionState = { ...mt, phase: 'matched', timers: { matched: 9000 } };
+  const mfinR = reduceSession(mfin, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 1 }, 1500, CFG);
+  ok(mfinR.state.phase === 'preflight' && mfinR.state.error === 'network', 'o5 fsm: finishReceived in matched protocol error');
+  const racingF = reduceSession(mkRace('guest'), { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 5 }, 4000, CFG);
+  const racingF2 = reduceSession(racingF.state, { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 6 }, 4100, CFG);
+  ok(racingF.state.phase === 'sinking' && racingF2.state.outcome?.winner === 'host', 'o5 fsm: racing finish first-wins');
+
+  // stale attempt guard for more events + closeCode mapping
+  const staleRoomErr = reduceSession(mkRace('host'), { t: 'roomError', attemptId: 99, code: 'busy' }, 3000, CFG);
+  ok(staleRoomErr.state.phase === 'racing', 'o5 fsm: stale attempt roomError ignored');
+  const stopRace = reduceSession(mkRace('host'), { t: 'roomError', code: 'relay_unavailable' }, 3000, CFG);
+  ok(stopRace.state.phase === 'preflight' && stopRace.state.error === 'relay_unavailable' && stopRace.state.outcome === null && hasEffect(stopRace.effects, 'closeRoom'), 'o5 fsm: relay_unavailable roomError mid-race shows terminal error');
+  const stopRace1012 = reduceSession(mkRace('guest'), { t: 'roomError', closeCode: 1012 }, 3000, CFG);
+  ok(stopRace1012.state.phase === 'preflight' && stopRace1012.state.error === 'relay_unavailable', 'o5 fsm: closeCode 1012 mid-race terminal error');
+  const otherRaceErr = reduceSession(mkRace('host'), { t: 'roomError', code: 'network' }, 3000, CFG);
+  ok(otherRaceErr.state.phase === 'sinking' && otherRaceErr.state.outcome?.reason === 'disconnect', 'o5 fsm: non-unavailable racing roomError still concedes disconnect');
+  const staleSocket = reduceSession(mkRace('host'), { t: 'socketClosed', attemptId: 99 }, 3000, CFG);
+  ok(staleSocket.state.phase === 'racing' && staleSocket.state.outcome === null, 'o5 fsm: stale attempt socketClosed ignored');
+  const stopSocket1012 = reduceSession(mkRace('guest'), { t: 'socketClosed', closeCode: 1012 }, 3000, CFG);
+  ok(stopSocket1012.state.phase === 'preflight' && stopSocket1012.state.error === 'relay_unavailable' && stopSocket1012.state.outcome === null && hasEffect(stopSocket1012.effects, 'closeRoom'), 'o5 fsm: socketClosed closeCode 1012 mid-race shows terminal error');
+  const dropSocket1006 = reduceSession(mkRace('guest'), { t: 'socketClosed', closeCode: 1006 }, 3000, CFG);
+  ok(dropSocket1006.state.phase === 'sinking' && dropSocket1006.state.outcome?.reason === 'disconnect', 'o5 fsm: socketClosed 1006 mid-race still concedes disconnect');
+  const staleFinish = reduceSession(mkRace('host'), { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 1, attemptId: 99 }, 3000, CFG);
+  ok(staleFinish.state.phase === 'racing' && staleFinish.state.outcome === null, 'o5 fsm: stale attempt finishReceived ignored');
+  let pre: SessionState = initialSessionState();
+  pre = reduceSession(pre, { t: 'enter' }, 0, CFG).state;
+  pre = reduceSession(pre, { t: 'startSearch' }, 0, CFG).state;
+  const sc1012 = reduceSession(pre, { t: 'socketClosed', closeCode: 1012 }, 100, CFG);
+  ok(sc1012.state.phase === 'preflight' && sc1012.state.error === 'relay_unavailable', 'o5 fsm: socketClosed closeCode 1012 maps relay_unavailable');
+  let preRoom: SessionState = { ...pre, phase: 'matched', role: 'host', timers: { matched: 9000 }, timerGen: {} } as SessionState;
+  preRoom = reduceSession(preRoom, { t: 'openRoom' }, 200, CFG).state;
+  const re4004 = reduceSession(preRoom, { t: 'roomError', closeCode: 4004 }, 300, CFG);
+  ok(re4004.state.phase === 'preflight' && re4004.state.error === 'rate_limited', 'o5 fsm: roomError closeCode 4004 maps rate_limited');
+  eq(mapCloseCode(409), 'busy', 'o5 fsm: mapCloseCode 409 busy');
+  eq(mapCloseCode(429), 'rate_limited', 'o5 fsm: mapCloseCode 429 rate_limited');
+  eq(mapCloseCode(503), 'relay_unavailable', 'o5 fsm: mapCloseCode 503 relay_unavailable');
+
+  // cooldown preserved result -> preflight and enforced in startSearch
+  let cd: SessionState = initialSessionState();
+  cd = reduceSession(cd, { t: 'enter' }, 0, CFG).state;
+  cd = reduceSession(cd, { t: 'startSearch' }, 0, CFG).state;
+  cd = reduceSession(cd, { t: 'lobbyConnected' }, 0, CFG).state;
+  cd = reduceSession(cd, { t: 'matched', role: 'host' }, 1, CFG).state;
+  cd = reduceSession(cd, { t: 'openRoom' }, 2, CFG).state;
+  cd = reduceSession(cd, { t: 'peerJoined' }, 3, CFG).state;
+  cd = reduceSession(cd, { t: 'guestReady', startMsg: {} }, 4, CFG).state;
+  cd = reduceSession(cd, { t: 'timerFired', id: 'countdown' }, 1504, CFG).state;
+  cd = reduceSession(cd, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 1 }, 2000, CFG).state;
+  const sinkRes = reduceSession(cd, { t: 'sinkDone' }, 2500, CFG);
+  ok(sinkRes.effects.some((e) => e.t === 'closeRoom' && (e as { bye?: boolean }).bye === true), 'o5 fsm: sinkDone emits closeRoom bye');
+  const leftResult = reduceSession(sinkRes.state, { t: 'leave' }, 2600, CFG);
+  ok(leftResult.state.phase === 'preflight' && hasEffect(leftResult.effects, 'closeRoom'), 'o5 fsm: leave result closes room');
+  const earlySearch = reduceSession(leftResult.state, { t: 'startSearch' }, 7000, CFG);
+  ok(earlySearch.state.phase === 'preflight' && earlySearch.effects.some((e) => e.t === 'notify' && e.code === 'cooldown'), 'o5 fsm: startSearch cooldown enforced in preflight');
+  const lateSearch = reduceSession(leftResult.state, { t: 'startSearch' }, 7500, CFG);
+  eq(lateSearch.state.phase, 'connecting', 'o5 fsm: startSearch allowed once cooldown elapsed');
+
+  // guest racing leave sends surrender once; host and disconnect do not
+  const guestLeave = reduceSession(mkRace('guest'), { t: 'leave' }, 3000, CFG);
+  eq(guestLeave.effects.filter((e) => e.t === 'sendRoom' && (e as { msg?: { c?: string } }).msg?.c === 'surrender').length, 1, 'o5 fsm: guest leave racing sends surrender once');
+  const hostLeave = reduceSession(mkRace('host'), { t: 'leave' }, 3000, CFG);
+  eq(hostLeave.effects.filter((e) => e.t === 'sendRoom').length, 0, 'o5 fsm: host leave racing sends no surrender');
+  const guestSocket = reduceSession(mkRace('guest'), { t: 'socketClosed' }, 3000, CFG);
+  eq(guestSocket.effects.filter((e) => e.t === 'sendRoom').length, 0, 'o5 fsm: guest socketClosed sends no surrender');
+  const guestCancel = reduceSession(mkRace('guest'), { t: 'cancel' }, 3000, CFG);
+  eq(guestCancel.effects.filter((e) => e.t === 'sendRoom').length, 1, 'o5 fsm: guest cancel racing sends surrender');
+
+  // requeue closes room defensively
+  const reqState: SessionState = { ...sinkRes.state, resultAt: 0, timers: { requeueCooldown: 5000 }, cooldownUntil: 5000 } as SessionState;
+  const reqOut = reduceSession(reqState, { t: 'requeue' }, 5000, CFG);
+  ok(hasEffect(reqOut.effects, 'closeRoom') && reqOut.effects.some((e) => e.t === 'connectLobby'), 'o5 fsm: requeue closes room then connects lobby');
+
+  // timer generation: stale gen ignored, matching gen fires, missing gen accepted
+  let gs: SessionState = initialSessionState();
+  gs = reduceSession(gs, { t: 'enter' }, 0, CFG).state;
+  const gStart = reduceSession(gs, { t: 'startSearch' }, 0, CFG);
+  const connectArm = armEv(gStart.effects as { t: string; id?: string; deadlineAt?: number; gen?: number }[], 'connect');
+  ok(typeof connectArm?.gen === 'number' && connectArm!.gen! >= 1, 'o5 fsm: armTimer carries gen');
+  const gs2 = reduceSession(gStart.state, { t: 'lobbyConnected' }, 100, CFG);
+  const pollArm = armEv(gs2.effects as { t: string; id?: string; deadlineAt?: number; gen?: number }[], 'poll');
+  const staleGen = reduceSession(gs2.state, { t: 'timerFired', id: 'poll', gen: (pollArm?.gen ?? 1) + 7 }, 20000, CFG);
+  ok(staleGen.state.timers.poll !== undefined && !staleGen.effects.some((e) => e.t === 'sendLobby'), 'o5 fsm: stale timer gen ignored');
+  const goodGen = reduceSession(gs2.state, { t: 'timerFired', id: 'poll', gen: pollArm?.gen }, 20000, CFG);
+  ok(goodGen.effects.some((e) => e.t === 'sendLobby'), 'o5 fsm: matching timer gen fires');
+  const legacyFire = reduceSession(gs2.state, { t: 'timerFired', id: 'poll' }, 20000, CFG);
+  ok(legacyFire.effects.some((e) => e.t === 'sendLobby'), 'o5 fsm: legacy timerFired without gen still fires');
+
+  // --- O5 room abuse ---
+  let r: RoomState = emptyRoomState();
+  r = reduceRoom(r, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  r = reduceRoom(r, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  r = rmsg(r, 'g', { v: 1, t: 'ctrl', c: 'ready', loaded: true }, rctx(1)).state;
+  r = rmsg(r, 'h', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0 }, rctx(2)).state;
+  r = rmsg(r, 'h', { v: 1, t: 'ctrl', c: 'finish', winner: 'host', reason: 'sunk', tick: 10 }, rctx(3)).state;
+  const pingPost = rmsg(r, 'g', { v: 1, t: 'ctrl', c: 'ping', id: 1, ts: 1 }, rctx(4));
+  eq(pingPost.effects, [], 'o5 room: ping after finish not forwarded');
+  const pongPost = rmsg(r, 'h', { v: 1, t: 'ctrl', c: 'pong', id: 1, ts: 1 }, rctx(4));
+  eq(pongPost.effects, [], 'o5 room: pong after finish not forwarded');
+  const rejoinPost = reduceRoom(r, { t: 'join', connId: 'g2', role: 'guest' }, rctx(5));
+  ok(rejoinPost.effects.some((e) => e.t === 'close' && e.code === 4003), 'o5 room: join after finish rejected 4003');
+  let startedR: RoomState = emptyRoomState();
+  startedR = reduceRoom(startedR, { t: 'join', connId: 'h', role: 'host' }, rctx(0)).state;
+  startedR = reduceRoom(startedR, { t: 'join', connId: 'g', role: 'guest' }, rctx(0)).state;
+  startedR = rmsg(startedR, 'g', { v: 1, t: 'ctrl', c: 'ready', loaded: true }, rctx(1)).state;
+  startedR = rmsg(startedR, 'h', { v: 1, t: 'ctrl', c: 'start', seed: 1, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0 }, rctx(2)).state;
+  const paddedBin = new Uint8Array(600);
+  paddedBin.set(new TextEncoder().encode('{"v":1,"t":"in","seq":1,"throttle":0.5,"rudder":0}'));
+  const paddedBinMsg = paddedBin.fill(32, 48);
+  const binRes = reduceRoom(startedR, { t: 'message', connId: 'g', raw: paddedBinMsg.buffer }, rctx(3));
+  ok(binRes.effects.some((e) => e.t === 'close' && e.code === 1009 && e.reason === 'too_big'), 'o5 room: binary padded in >512B closes 1009');
+  const snapBig = JSON.stringify({ v: 1, t: 'snap', tick: 1, ackIn: 1, ships: [{ x: 0, y: 0, z: 0, yaw: 0, speed: 0, throttle: 0, rudder: 0, hull: 100, reloadPort: 0, reloadStar: 0, dead: false, sinkT: 0 }, { x: 0, y: 0, z: 0, yaw: 0, speed: 0, throttle: 0, rudder: 0, hull: 100, reloadPort: 0, reloadStar: 0, dead: false, sinkT: 0 }], shells: [], outcome: null, timeLeftMs: 1 }) + ' '.repeat(4200);
+  const snapRes = rmsg(startedR, 'h', null, rctx(3), snapBig);
+  ok(snapRes.effects.some((e) => e.t === 'close' && e.code === 1009), 'o5 room: snap raw > snapshotTargetBytes rejected 1009');
+  let burst = startedR;
+  for (let i = 0; i < 150; i++) burst = rmsg(burst, 'g', { v: 1, t: 'ctrl', c: 'ping', id: i + 1, ts: 1 }, rctx(100 + i * 1000 / 15)).state;
+  ok(burst.members.guest !== undefined, 'o5 room: 15Hz burst 10s not rate-limited');
+
+  // --- O5 lobby abuse ---
+  let lb = emptyLobbyState();
+  lb = lrun(lb, { t: 'open', connId: 'a', region: 'VN' }, lctx(0)).state;
+  lb = lrun(lb, { t: 'hello', connId: 'a', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  lb = lrun(lb, { t: 'open', connId: 'b', region: 'US' }, lctx(0)).state;
+  lb = lrun(lb, { t: 'hello', connId: 'b', v: 1, rulesetHash: 'quick-v1' }, lctx(1)).state;
+  const invBase: LobbyState = { entries: { ...lb.entries, a: { ...lb.entries['a']!, st: 'new', bucketTokens: 2, bucketLast: 0 } } };
+  const inv = lrun(invBase, { t: 'invalid', connId: 'a', code: 1009, reason: 'too_big' } as unknown as LobbyEvent, lctx(2));
+  ok(inv.effects.some((e) => e.t === 'close' && e.connId === 'a' && e.code === 1009), 'o5 lobby: invalid frame closes with parsed code');
+  ok(inv.state.entries['a'] === undefined, 'o5 lobby: invalid frame removes entry');
+  eq(inv.matches.length, 0, 'o5 lobby: invalid frame does not pair');
+  const emptyBucket: LobbyState = { entries: { a: { ...lb.entries['a']!, bucketTokens: 0, bucketLast: 0 } } };
+  const invRate = lrun(emptyBucket, { t: 'invalid', connId: 'a' } as unknown as LobbyEvent, lctx(1));
+  ok(invRate.effects.some((e) => e.t === 'close' && e.code === 4004), 'o5 lobby: invalid frame charged rate limit 4004');
+  let pl: LobbyState = emptyLobbyState();
+  pl = lrun(pl, { t: 'open', connId: 'x', region: 'VN' }, lctx(0)).state;
+  pl = lrun(pl, { t: 'hello', connId: 'x', v: 1, rulesetHash: 'quick-v1' }, lctx(0)).state;
+  pl = lrun(pl, { t: 'poll', connId: 'x' }, lctx(1000)).state;
+  pl = lrun(pl, { t: 'poll', connId: 'x' }, lctx(2000)).state;
+  const third = lrun(pl, { t: 'poll', connId: 'x' }, lctx(3000));
+  ok(third.effects.some((e) => e.t === 'close' && e.code === 4004 && e.connId === 'x'), 'o5 lobby: third poll closes 4004');
+  ok(third.state.entries['x'] === undefined, 'o5 lobby: third poll removes entry');
+
+  // --- O5 protocol bounds & config ---
+  const deep = (n: number): unknown => { let v: unknown = 1; for (let i = 0; i < n; i++) v = { a: v }; return v; };
+  const snapBase = { v: 1, t: 'snap', tick: 1, ackIn: 1, ships: [{ x: 0, y: 0, z: 0, yaw: 0, speed: 0, throttle: 0, rudder: 0, hull: 100, reloadPort: 0, reloadStar: 0, dead: false, sinkT: 0 }, { x: 0, y: 0, z: 0, yaw: 0, speed: 0, throttle: 0, rudder: 0, hull: 100, reloadPort: 0, reloadStar: 0, dead: false, sinkT: 0 }], shells: [], outcome: null, timeLeftMs: 1 } as const;
+  fail(validateSnap({ ...snapBase, lightning: deep(12) }), 'o5 protocol: nested depth >8 rejected');
+  const wide: Record<string, number> = {};
+  for (let i = 0; i < 40; i++) wide['k' + i] = i;
+  fail(validateSnap({ ...snapBase, lightning: wide }), 'o5 protocol: object >32 keys rejected');
+  fail(validateEv({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [{ arr: Array.from({ length: 65 }, (_, i) => i) }] }), 'o5 protocol: array >64 rejected');
+  fail(validateEv({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [{ ...wide }] }), 'o5 protocol: event wide object rejected');
+  const longHash = validateLobbyClientMsg({ v: 1, t: 'hello', rulesetHash: 'x'.repeat(80) });
+  ok(!longHash.ok && longHash.code === 4003, 'o5 protocol: overlong rulesetHash is field 4003');
+  fail(parseIn({ v: 1, t: 'in', seq: 1e6 + 1, throttle: 0, rudder: 0 }), 'o5 protocol: in seq upper bound');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'ping', id: 1e9 + 1, ts: 1 }), 'o5 protocol: ping id upper bound');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'ping', id: 1, ts: 1e15 + 1 }), 'o5 protocol: ping ts upper bound');
+  fail(validateRoomClientMsg('guest', { v: 1, t: 'ctrl', c: 'ping', id: 1, ts: -1 }), 'o5 protocol: ping ts negative rejected');
+  fail(validateSnap({ ...snapBase, tick: 7000 }), 'o5 protocol: snap tick upper bound');
+  fail(validateSnap({ ...snapBase, ackIn: 7000 }), 'o5 protocol: snap ackIn upper bound');
+  fail(validateSnap({ ...snapBase, timeLeftMs: 102000 }), 'o5 protocol: snap timeLeftMs upper bound');
+  const rawIn = validateRoomClientMsg('guest', { v: 1, t: 'in', seq: 1, throttle: 0, rudder: 0 }, CFG, 600);
+  ok(!rawIn.ok && rawIn.code === 1009, 'o5 protocol: raw input byte budget 1009');
+  const rawSnap = validateRoomClientMsg('host', snapBase, CFG, SNAPSHOT_TARGET_BYTES + 1);
+  ok(!rawSnap.ok && rawSnap.code === 1009, 'o5 protocol: raw snap byte budget 1009');
+
+  const cfgMod = await import(new URL('../src/net/config.ts', import.meta.url).href) as typeof import('../src/net/config.ts');
+  ok(typeof cfgMod.validateConfig === 'function' && cfgMod.validateConfig(DEFAULT_CONFIG).ok === true, 'o5 config: validateConfig accepts default config');
+  if (typeof cfgMod.validateConfig === 'function') {
+    const bads: Array<[string, Partial<NetConfig>]> = [
+      ['NaN relax', { relaxAfterMs: Number.NaN }],
+      ['relax >= clientEnd', { relaxAfterMs: CLIENT_END_MS }],
+      ['idleWarn >= idleConcede', { idleWarnMs: DEFAULT_CONFIG.idleConcedeMs }],
+      ['queueCap > maxLobbyEntries', { queueCap: DEFAULT_CONFIG.maxLobbyEntries + 1 }],
+      ['maxInput > maxFrame', { maxInputBytes: DEFAULT_CONFIG.maxFrameBytes + 1 }],
+      ['bad bucket NaN', { lobbyBucket: { capacity: Number.NaN, refillPerSec: 1 } }],
+      ['zero ttl', { matchedTtlMs: 0 }],
+      ['watchdog >= peerLost', { snapshotWatchdogMs: DEFAULT_CONFIG.peerLostMs }],
+      ['zero token ttl', { tokenTtlS: 0 }],
+    ];
+    for (const [name, patch] of bads) {
+      const bad = { ...DEFAULT_CONFIG, ...patch } as NetConfig;
+      ok(cfgMod.validateConfig(bad).ok === false, `o5 config: rejects ${name}`);
+    }
+  }
+
+  // --- O5 obs allowlist/redaction ---
+  type ObsMod = { makeLog: (evt: string, fields?: Record<string, unknown>) => Record<string, unknown> | null };
+  let obs: ObsMod | null = null;
+  try {
+    obs = await import(new URL('../workers/net/src/obs.ts', import.meta.url).href) as ObsMod;
+  } catch {
+    obs = null;
+  }
+  ok(obs !== null, 'o5 obs: module exists');
+  if (obs) {
+    const poison = {
+      token: 'galetide.tok.SECRET',
+      authorization: 'Bearer SECRET',
+      cookie: 'a=b',
+      ip: '203.0.113.7',
+      ipv6: '2001:db8::1',
+      url: 'https://x/?token=SECRET',
+      payload: '{"input":1}',
+      region: 'VN',
+      err: new Error('SECRET'),
+      queueMs: 1234,
+      role: 'host',
+      matchId: 'm_abc123',
+      crossRegion: true,
+    };
+    const q = obs.makeLog('queue', poison);
+    ok(q !== null, 'o5 obs: queue record produced');
+    const qJson = JSON.stringify(q);
+    for (const bad of ['SECRET', '203.0.113.7', '2001:db8', 'token', 'Authorization', 'Cookie', 'payload', 'region', 'VN', 'Error']) {
+      ok(!qJson.includes(bad), `o5 obs: queue log redacts ${bad}`);
+    }
+    ok(q !== null && q.evt === 'queue' && q.queueMs === 1234 && q.role === 'host' && Object.keys(q).every((k) => ['evt', 'matchId', 'role', 'outcome', 'reason', 'queueMs', 'durationMs', 'msgIn', 'crossRegion'].includes(k)), 'o5 obs: queue allowlist keys only');
+    const f = obs.makeLog('finish', { ...poison, outcome: 'victory', reason: 'sunk', durationMs: 70000, msgIn: 42, role: 'guest', crossRegion: false });
+    ok(f !== null && f.outcome === 'victory' && f.reason === 'sunk' && f.durationMs === 70000 && f.msgIn === 42 && f.crossRegion === false, 'o5 obs: finish fields kept');
+    ok(!JSON.stringify(f).includes('SECRET'), 'o5 obs: finish redacted');
+    const e = obs.makeLog('error', { ...poison, reason: 'rate', msgIn: -5, durationMs: 'x', role: 'admin', outcome: 'win' });
+    ok(e !== null && e.evt === 'error', 'o5 obs: error evt accepted');
+    ok(e !== null && !JSON.stringify(e).includes('admin') && !JSON.stringify(e).includes('"win"') && !JSON.stringify(e).includes('msgIn') && !JSON.stringify(e).includes('durationMs'), 'o5 obs: invalid enum/number fields dropped');
+    ok(obs.makeLog('bogus' as string, poison) === null, 'o5 obs: unknown evt rejected');
+    const mt = obs.makeLog('match', { ...poison, outcome: 'draw', crossRegion: true });
+    ok(mt !== null && mt.crossRegion === true, 'o5 obs: match crossRegion bool kept');
+    const src = readFileSync(new URL('../workers/net/src/obs.ts', import.meta.url), 'utf8');
+    ok(src.includes('console.log') && !src.includes('console.error') && !src.includes('console.warn'), 'o5 obs: single console.log channel');
+  }
+  // Worker HTTP header logic (P-level; workerd intercepts malformed upgrades before the Worker).
+  type HttpMod = {
+    isWebSocketUpgrade(r: Request): boolean;
+    originAllowed(origin: string | null, env: { ALLOWED_ORIGINS?: string }): boolean;
+    corsHeaders(r: Request, env: { ALLOWED_ORIGINS?: string }): Record<string, string>;
+  };
+  let httpMod: HttpMod | null = null;
+  try {
+    httpMod = await import(new URL('../workers/net/src/http.ts', import.meta.url).href) as HttpMod;
+  } catch {
+    httpMod = null;
+  }
+  ok(httpMod !== null, 'o5 http: module exists');
+  if (httpMod) {
+    const up = (h: Record<string, string>, method = 'GET'): Request => new Request('http://x/ws/lobby', { method, headers: h });
+    const goodH = { Upgrade: 'websocket', Connection: 'keep-alive, Upgrade', 'Sec-WebSocket-Version': '13' };
+    ok(httpMod.isWebSocketUpgrade(up(goodH)) === true, 'o5 http: valid websocket upgrade accepted');
+    ok(httpMod.isWebSocketUpgrade(up({ ...goodH, Connection: 'keep-alive' })) === false, 'o5 http: missing Connection upgrade rejected');
+    ok(httpMod.isWebSocketUpgrade(up({ ...goodH, 'Sec-WebSocket-Version': '8' })) === false, 'o5 http: version != 13 rejected');
+    ok(httpMod.isWebSocketUpgrade(up({ ...goodH, Upgrade: '' })) === false, 'o5 http: missing Upgrade rejected');
+    ok(httpMod.isWebSocketUpgrade(up(goodH, 'POST')) === false, 'o5 http: non-GET upgrade rejected');
+    const envBase = { ALLOWED_ORIGINS: 'http://127.0.0.1:4173, https://ok.example, https://bad.example/path, null, https://trail.example/' };
+    ok(httpMod.originAllowed('https://galetide.pages.dev', envBase) === true, 'o5 http: prod origin allowed');
+    ok(httpMod.originAllowed('null', envBase) === false, 'o5 http: null origin rejected');
+    ok(httpMod.originAllowed('http://127.0.0.1:4173', envBase) === true, 'o5 http: serialized extra origin allowed');
+    ok(httpMod.originAllowed('https://ok.example', envBase) === true, 'o5 http: second extra origin allowed');
+    ok(httpMod.originAllowed('https://bad.example/path', envBase) === false, 'o5 http: path in ALLOWED_ORIGINS ignored');
+    ok(httpMod.originAllowed('https://trail.example/', envBase) === false, 'o5 http: trailing slash origin ignored');
+    ok(httpMod.originAllowed('https://sub.galetide.pages.dev', envBase) === true, 'o5 http: preview origin allowed');
+    ok(httpMod.originAllowed('http://galetide.pages.dev', envBase) === false, 'o5 http: scheme mismatch rejected');
+    const deniedCors = httpMod.corsHeaders(new Request('http://x/api/geo', { headers: { Origin: 'https://evil.example' } }), envBase);
+    ok(deniedCors.Vary === 'Origin' && deniedCors['Access-Control-Allow-Origin'] === undefined, 'o5 http: denied CORS still Vary Origin');
+    const okCors = httpMod.corsHeaders(new Request('http://x/api/geo', { headers: { Origin: 'https://galetide.pages.dev' } }), envBase);
+    ok(okCors.Vary === 'Origin' && okCors['Access-Control-Allow-Origin'] === 'https://galetide.pages.dev', 'o5 http: allowed CORS echoes origin + Vary');
+  }
+
+  const workerSrcDir = new URL('../workers/net/src/', import.meta.url);
+  for (const entry of readdirSync(workerSrcDir, { withFileTypes: true })) {
+    if (!entry.name.endsWith('.ts') || entry.name === 'obs.ts') continue;
+    const txt = readFileSync(new URL(entry.name, workerSrcDir), 'utf8');
+    ok(!/console\./.test(txt), `o5 obs: ${entry.name} has no direct console`);
+  }
+}
+
+
+// ---------- O5: copy helpers + geo body compatibility ----------
+{
+  for (const code of ['version_mismatch', 'relay_unavailable', 'queue_timeout', 'room_timeout', 'peer_left', 'peer_idle', 'disconnected', 'surrender', 'oversize', 'rate_limited', 'token_expired', 'network', 'busy', 'cooldown'] as const) {
+    ok(typeof ERROR_COPY[code] === 'string' && ERROR_COPY[code].length > 0, `o5 copy: error copy ${code}`);
+  }
+  eq(errorPanelTitle('queue_timeout'), 'NO STRANGER AVAILABLE', 'o5 copy: queue timeout title');
+  eq(errorPanelTitle('room_timeout'), 'CONNECTION FAILED', 'o5 copy: room timeout title');
+  eq(errorPanelTitle('version_mismatch'), 'UPDATE REQUIRED', 'o5 copy: version title');
+  eq(errorRetryLabel('room_timeout'), 'TRY AGAIN', 'o5 copy: room timeout retry');
+  eq(errorRetryLabel('version_mismatch'), 'RELOAD', 'o5 copy: version reload');
+  eq(PEER_IDLE_TEXT, ERROR_COPY.peer_idle, 'o5 copy: peer_idle toast/announce unified');
+  const win = resultCopyLocal({ winner: 0, reason: 'disconnect', tick: 1 }, 0);
+  eq([win.title, win.detail], ['VICTORY', 'RIVAL DISCONNECTED'], 'o5 copy: win disconnect');
+  const lose = resultCopyLocal({ winner: 0, reason: 'disconnect', tick: 1 }, 1);
+  eq([lose.title, lose.detail], ['DEFEAT', 'YOU DISCONNECTED'], 'o5 copy: lose disconnect');
+  eq(resultCopyLocal({ winner: 1, reason: 'idle', tick: 1 }, 1).detail, 'RIVAL WENT IDLE', 'o5 copy: win idle');
+  eq(resultCopyLocal({ winner: 0, reason: 'idle', tick: 1 }, 1).detail, 'YOU WERE IDLE', 'o5 copy: lose idle');
+  eq(resultCopyLocal({ winner: 0, reason: 'surrender', tick: 1 }, 0).detail, 'SURRENDER', 'o5 copy: win surrender');
+  eq(resultCopyLocal({ winner: 0, reason: 'surrender', tick: 1 }, 1).detail, 'SURRENDER', 'o5 copy: lose surrender');
+  eq(resultCopyLocal({ winner: null, reason: 'sunk', tick: 1 }, 0).detail, 'BOTH SHIPS SUNK', 'o5 copy: draw sunk');
+  eq(resultCopyLocal({ winner: null, reason: 'timeout', tick: 1 }, 0).detail, 'TIME EXPIRED', 'o5 copy: draw timeout');
+  const unknowns = ['disconnect', 'idle', 'surrender'].every((r) => {
+    const d = resultCopyLocal({ winner: null, reason: r as 'disconnect', tick: 1 }, 0).detail;
+    return !d.includes('_') && d === d.toUpperCase() && d.length > 0;
+  });
+  ok(unknowns, 'o5 copy: draw reasons mapped, no raw enum underscores');
+  ok(JSON.stringify(resultCopyLocal({ winner: 0, reason: 'idle' as never, tick: 1 }, 0)).length > 0, 'o5 copy: helper is pure/deterministic');
+
+  // geo body compatibility: missing quick accepted (older worker), quick:false rejected
+  const absent = parseGeoBody({ v: 1, country: 'vn', mode: 'on' });
+  ok(absent.healthy === true && absent.country === 'VN', 'o5 geo: absent quick accepted when mode on');
+  const quickTrue = parseGeoBody({ v: 1, country: 'US', mode: 'on', quick: true });
+  ok(quickTrue.healthy === true && quickTrue.country === 'US', 'o5 geo: quick true healthy');
+  ok(parseGeoBody({ v: 1, country: 'US', mode: 'on', quick: false }).healthy === false, 'o5 geo: quick false unhealthy');
+  ok(parseGeoBody({ v: 1, country: 'US', mode: 'drain', quick: false }).healthy === false, 'o5 geo: drain unhealthy');
+  ok(parseGeoBody({ v: 2, mode: 'on', quick: true }).healthy === false, 'o5 geo: bad version unhealthy');
+  ok(parseGeoBody(null).healthy === false, 'o5 geo: null body unhealthy');
+}
 console.log(`netcheck: ${assertions} assertions passed`);

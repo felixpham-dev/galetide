@@ -34,18 +34,23 @@ export function wsBase(): string {
   return base.startsWith('https://') ? 'wss://' + base.slice(8) : base.startsWith('http://') ? 'ws://' + base.slice(7) : base;
 }
 
+/** Pure geo body parser: tolerates older Workers without `quick`, but `quick:false` is unhealthy. */
+export function parseGeoBody(body: unknown): GeoInfo {
+  const b = (body ?? {}) as { v?: unknown; country?: unknown; mode?: unknown; quick?: unknown };
+  if (b.v !== 1) return { healthy: false, country: 'XX', mode: 'stop' };
+  const mode = typeof b.mode === 'string' ? b.mode : 'stop';
+  const country = normalizeRegion(b.country);
+  const quickOk = b.quick === undefined ? true : b.quick === true;
+  return { healthy: mode === 'on' && quickOk, country, mode };
+}
+
 export async function probeGeo(): Promise<GeoInfo> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
     const res = await fetch(netBase() + '/api/geo', { method: 'GET', cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
     if (!res.ok) return { healthy: false, country: 'XX', mode: 'stop' };
-    const body = (await res.json()) as { v?: unknown; country?: unknown; mode?: unknown; quick?: unknown };
-    if (body.v !== 1) return { healthy: false, country: 'XX', mode: 'stop' };
-    const mode = typeof body.mode === 'string' ? body.mode : 'stop';
-    const country = normalizeRegion(body.country);
-    const quickOk = body.quick === undefined ? true : body.quick === true;
-    return { healthy: mode === 'on' && quickOk, country, mode };
+    return parseGeoBody(await res.json());
   } catch {
     return { healthy: false, country: 'XX', mode: 'stop' };
   } finally {

@@ -1,7 +1,6 @@
 // Production /quick orchestrator: browser transport + FSM + host/guest netcode + UI.
 import { COUNTDOWN_TICKS, DEFAULT_CONFIG, RULESET_HASH } from './net/config.ts';
 import {
-  mapCloseCode,
   initialSessionState,
   reduceSession,
   toNetDebug,
@@ -30,10 +29,12 @@ import {
   makeStartMsg,
   type WireEvent,
 } from './net/client.ts';
-import { makePvp, type PvpFire, type PvpInput, type PvpOutcome } from './sim/pvp.ts';
+import { makePvp, type PvpFire, type PvpInput } from './sim/pvp.ts';
 import { QuickView } from './quick/view.ts';
 import { LocalInput } from './quick/input.ts';
 import { LobbySocket, RoomSocket, probeGeo, type GeoInfo } from './quick/transport.ts';
+import { GameAudio } from './audio.ts';
+import { ERROR_COPY, PEER_IDLE_TEXT, errorPanelTitle, errorRetryLabel, resultCopyLocal } from './quick/copy.ts';
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -43,22 +44,7 @@ function byId<T extends HTMLElement>(id: string): T {
 
 const HEALTHY_LABEL = 'Relay ready';
 const UNHEALTHY_LABEL = 'Relay unavailable — try again';
-const ERROR_COPY: Record<QuickErrorCode, string> = {
-  version_mismatch: 'Please refresh to update Quick Match.',
-  relay_unavailable: 'Quick Match is unavailable right now',
-  queue_timeout: 'No stranger available right now.',
-  room_timeout: "Couldn't connect to the match.",
-  peer_left: 'Your opponent left.',
-  peer_idle: 'Rival is idle',
-  disconnected: 'Connection lost. Try again.',
-  surrender: 'You conceded the duel.',
-  oversize: 'Connection error. Please try again.',
-  rate_limited: 'Too many attempts — wait a moment and try again.',
-  token_expired: 'Your seat expired. Search again.',
-  network: 'Connection lost. Try again.',
-  busy: 'Quick Match is busy right now — try again shortly.',
-  cooldown: 'Wait a moment before searching again.',
-};
+const BLUR_AWAY_GRACE_MS = 3000;
 
 // ---------- DOM ----------
 const canvas = byId<HTMLCanvasElement>('quickCanvas');
@@ -130,13 +116,80 @@ let leaveConfirmOpen = false;
 let activePanel: string | null = null;
 let announceKey = '';
 let toastUntil = 0;
+let lastFocusOutside: HTMLElement | null = null;
+let away = false;
+let awayConceded = false;
+let windowFocused = true;
+let blurTimer: number | null = null;
+let pillText = '';
+let cooldownReadyAnnounced = false;
+let relaxAnnounced = false;
+let ghostAnnounced = false;
 
 const lobby = new LobbySocket();
 const room = new RoomSocket();
 const input = new LocalInput();
 input.bindButtons(document);
+const audio = new GameAudio();
 
-const runtimeTimers = new Map<TimerId, { handle: number; deadline: number }>();
+interface WakeLockLike {
+  released?: boolean;
+  release?: () => Promise<void>;
+  addEventListener?: (type: string, listener: () => void) => void;
+}
+
+let wakeLock: WakeLockLike | null = null;
+let wakeLockPending = false;
+
+function startAudio(): void {
+  try {
+    audio.start();
+    audio.sync();
+  } catch {
+    // audio is best-effort and must never block matchmaking
+  }
+}
+
+async function acquireWakeLock(): Promise<void> {
+  if (wakeLock || wakeLockPending || document.hidden) return;
+  if (fsm.phase !== 'countdown' && fsm.phase !== 'racing') return;
+  wakeLockPending = true;
+  try {
+    const nav = navigator as Navigator & { wakeLock?: { request: (t: string) => Promise<WakeLockLike> } };
+    const wl = await nav.wakeLock?.request('screen');
+    if (!wl || wl.released === true) return;
+    if (document.hidden || (fsm.phase !== 'countdown' && fsm.phase !== 'racing')) {
+      try { await wl.release?.(); } catch { /* ignore */ }
+      return;
+    }
+    wakeLock = wl;
+    try {
+      wl.addEventListener?.('release', () => {
+        if (wakeLock === wl) wakeLock = null;
+      });
+    } catch {
+      // ignore
+    }
+  } catch {
+    // unsupported/denied: copy still warns the player to keep the screen on
+  } finally {
+    wakeLockPending = false;
+  }
+}
+
+function releaseWakeLock(): void {
+  const wl = wakeLock;
+  wakeLock = null;
+  if (!wl) return;
+  try {
+    const pending = wl.release?.();
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+const runtimeTimers = new Map<TimerId, { handle: number; deadline: number; gen?: number }>();
 let inputSeq = 0;
 let fireSeq = 0;
 let guestTick = 0;
@@ -195,20 +248,43 @@ function rivalCopy(): string {
 
 function setOwnRegionUI(): void {
   if (regionHidden) {
-    regionLine.textContent = 'Your region: hidden';
-    regionToggle.textContent = 'SHOW MY REGION: OFF';
+    regionLine.textContent = 'Your region: hidden on this screen (your rival still receives the approximate region)';
+    regionToggle.textContent = 'SHOW MY REGION ON SCREEN';
     regionToggle.setAttribute('aria-pressed', 'false');
   } else {
     regionLine.textContent = `Your region: approx. ${regionLabel(ownRegion)} (from your connection)`;
-    regionToggle.textContent = 'SHOW MY REGION: ON';
+    regionToggle.textContent = 'HIDE MY REGION ON SCREEN';
     regionToggle.setAttribute('aria-pressed', 'true');
   }
+  regionToggle.setAttribute('aria-label', 'Show my region on screen / hide my region on screen');
 }
 
-function announce(text: string): void {
-  if (announceKey === text) return;
-  announceKey = text;
-  srStatus.textContent = text;
+function resetAnnounce(): void {
+  announceKey = '';
+  srStatus.textContent = '';
+}
+
+function announceOnce(key: string, text: string): void {
+  if (!text || announceKey === key) return;
+  announceKey = key;
+  srStatus.textContent = '';
+  window.setTimeout(() => {
+    if (announceKey === key) srStatus.textContent = text;
+  }, 30);
+}
+
+function syncPill(): void {
+  const offline = navigator.onLine === false;
+  const live = !offline && room.isOpen;
+  const text = offline ? 'Offline' : live ? 'Live via relay' : 'Not connected';
+  pill.classList.toggle('qm-offline', !live);
+  if (pillText !== text) {
+    pillText = text;
+    pill.textContent = text;
+    if (fsm.phase === 'racing') {
+      announceOnce('pill|' + text, text === 'Live via relay' ? 'Connected via relay' : text === 'Offline' ? 'Connection offline' : 'Relay connection closed');
+    }
+  }
 }
 
 function showToast(text: string, ms = 2600): void {
@@ -229,18 +305,20 @@ function clearTimer(id: TimerId): void {
   runtimeTimers.delete(id);
 }
 
-function armRuntime(id: TimerId, delayMs: number, deadlineAt: number): void {
+function armRuntime(id: TimerId, delayMs: number, deadlineAt: number, gen?: number): void {
   const attempt = fsm.attemptId;
   const delay = Math.max(0, Math.ceil(delayMs));
   const handle = window.setTimeout(() => {
     runtimeTimers.delete(id);
     if (fsm.attemptId !== attempt) return;
-    dispatch({ t: 'timerFired', id, attemptId: fsm.attemptId });
+    dispatch({ t: 'timerFired', id, attemptId: fsm.attemptId, gen });
     if (fsm.phase === 'queued') {
       if (id === 'poll' || id === 'ghostOffer') renderUI();
     }
   }, delay);
   setTimer(id, handle, deadlineAt);
+  const stored = runtimeTimers.get(id);
+  if (stored) stored.gen = gen;
 }
 
 // ---------- FSM dispatch / effects ----------
@@ -253,15 +331,28 @@ function dispatch(ev: SessionEvent): void {
   const res = reduceSession(fsm, ev, now, DEFAULT_CONFIG);
   fsm = res.state;
   if (fsm.phase !== before) {
+    resetAnnounce();
     if (fsm.phase === 'countdown') onCountdownEnter();
+    if (fsm.phase === 'countdown' || fsm.phase === 'racing') void acquireWakeLock();
+    if (fsm.phase === 'racing') {
+      awayConceded = false;
+      away = false;
+      clearBlurTimer();
+    }
     if (fsm.phase === 'sinking') {
       sinkDoneDispatched = false;
+      try { audio.sinking(2.2); } catch { /* ignore */ }
     }
     if (fsm.phase === 'result') {
+      cooldownReadyAnnounced = false;
+      releaseWakeLock();
+      try { audio.stinger(fsm.outcome?.result === 'victory'); } catch { /* ignore */ }
     }
+    if (fsm.phase === 'preflight' || fsm.phase === 'idle') releaseWakeLock();
     if (before === 'racing' || before === 'countdown') stopGuestInput();
   }
   applyEffects(res.effects);
+  syncPill();
   renderUI();
 }
 
@@ -297,7 +388,7 @@ function applyEffects(effects: SessionEffect[]): void {
       }
       case 'roomCredentials': {
         creds = e.payload as MatchedMsg;
-        dispatch({ t: 'openRoom' });
+        dispatch({ t: 'openRoom', attemptId: attempt });
         break;
       }
       case 'connectRoom': {
@@ -309,26 +400,31 @@ function applyEffects(effects: SessionEffect[]): void {
         room.open(c, {
           onOpen: () => {
             if (fsm.attemptId !== attempt) return;
-            dispatch({ t: 'roomOpened' });
+            dispatch({ t: 'roomOpened', attemptId: attempt });
+            syncPill();
           },
           onMessage: (raw) => {
             if (fsm.attemptId !== attempt) return;
             handleRoomFrame(raw, attempt, c);
           },
           onClose: (code, _reason, intentional) => {
+            pendingPing = null;
+            syncPill();
             if (intentional || fsm.attemptId !== attempt) return;
             creds = null;
             if (fsm.phase === 'roomConnecting' || fsm.phase === 'countdown' || fsm.phase === 'racing') {
-              dispatch({ t: 'roomError', code: mapCloseCode(code) });
+              dispatch({ t: 'roomError', closeCode: code, attemptId: attempt });
             }
           },
         });
         break;
       }
       case 'closeRoom': {
-        if (room.isOpen && fsm.phase !== 'result') room.send({ v: 1, t: 'ctrl', c: 'bye' });
+        if (room.isOpen && (e.bye === true || fsm.phase !== 'result')) room.send({ v: 1, t: 'ctrl', c: 'bye' });
         room.close(1000, 'bye');
         creds = null;
+        pendingPing = null;
+        syncPill();
         break;
       }
       case 'sendRoom': {
@@ -337,7 +433,7 @@ function applyEffects(effects: SessionEffect[]): void {
         break;
       }
       case 'armTimer': {
-        armRuntime(e.id, e.delayMs, e.deadlineAt);
+        armRuntime(e.id, e.delayMs, e.deadlineAt, e.gen);
         break;
       }
       case 'cancelTimer': {
@@ -351,6 +447,10 @@ function applyEffects(effects: SessionEffect[]): void {
       case 'ui': {
         if (e.screen === 'ghostOffer') {
           ghostOffered = true;
+          if (!ghostAnnounced) {
+            ghostAnnounced = true;
+            announceOnce('ghost-offer', 'Storm ghost available');
+          }
           renderUI();
         }
         break;
@@ -361,10 +461,11 @@ function applyEffects(effects: SessionEffect[]): void {
 
 function onNotify(code: QuickErrorCode): void {
   if (code === 'peer_idle') {
-    showToast(fsm.role === 'guest' ? 'Rival connection lost' : 'Rival is idle', 3200);
-    announce('Rival is idle');
+    showToast(PEER_IDLE_TEXT, 3200);
+    announceOnce('notify-peer-idle', PEER_IDLE_TEXT);
   } else if (code === 'cooldown') {
-    showToast('Wait a moment before searching again.');
+    showToast(ERROR_COPY.cooldown);
+    announceOnce('notify-cooldown', ERROR_COPY.cooldown);
   } else if (code !== 'queue_timeout' && code !== 'peer_left') {
     showToast(ERROR_COPY[code] ?? ERROR_COPY.network);
   }
@@ -411,6 +512,14 @@ function handleLobbyFrame(raw: string, attempt: number): void {
     {
       try {
         view = new QuickView(canvas, seed);
+        view.setAudio({
+          cannon: (power, dist, double) => audio.cannon(power, dist, double),
+          splash: (impact, dist) => audio.splash(impact ?? 1, dist),
+          hitWood: (power, dist, rake) => audio.hitWood(power, dist, rake),
+          reefHit: (power, dist) => audio.reefHit(power, dist),
+          lightningWarn: (duration) => audio.lightningWarn(duration),
+          lightningStrike: (dist) => audio.lightningStrike(dist),
+        });
       } catch {
         bootError.hidden = false;
         bootErrorText.textContent = 'Quick Match could not start in this browser.';
@@ -424,6 +533,11 @@ function handleLobbyFrame(raw: string, attempt: number): void {
     hostFinishSent = false;
     viewResetDone = false;
     peerWasJoined = false;
+    awayConceded = false;
+    away = false;
+    clearBlurTimer();
+    relaxAnnounced = false;
+    ghostAnnounced = false;
     fxQueue = [];
     inputSeq = 0;
     fireSeq = 0;
@@ -447,10 +561,10 @@ function codeFromError(msg: string): QuickErrorCode {
   return 'network';
 }
 
-function handleRoomFrame(raw: string, _attempt: number, c: MatchedMsg): void {
+function handleRoomFrame(raw: string, attempt: number, c: MatchedMsg): void {
   const parsed = parseJsonFrame(raw, DEFAULT_CONFIG.maxFrameBytes);
   if (!parsed.ok) {
-    dispatch({ t: 'roomError', code: 'network' });
+    dispatch({ t: 'roomError', code: 'network', attemptId: attempt });
     return;
   }
   const obj = parsed.value;
@@ -459,28 +573,28 @@ function handleRoomFrame(raw: string, _attempt: number, c: MatchedMsg): void {
   if (t === 'peer' || t === 'error' || isCtrl) {
     const srv = validateRoomServerMsg(obj);
     if (!srv.ok) {
-      dispatch({ t: 'roomError', code: 'network' });
+      dispatch({ t: 'roomError', code: 'network', attemptId: attempt });
       return;
     }
     const msg = srv.value;
     if (msg.t === 'peer') {
       if (msg.joined) {
         peerWasJoined = true;
-        dispatch({ t: 'peerJoined' });
+        dispatch({ t: 'peerJoined', attemptId: attempt });
       } else if (peerWasJoined) {
         onPeerLeft();
       }
     } else if (msg.t === 'error') {
-      dispatch({ t: 'roomError', code: codeFromError(msg.code) });
+      dispatch({ t: 'roomError', code: codeFromError(msg.code), attemptId: attempt });
     } else {
-      dispatch({ t: 'roomError', code: 'relay_unavailable' });
+      dispatch({ t: 'roomError', code: 'relay_unavailable', attemptId: attempt });
     }
     return;
   }
   const peerRole: RoomRole = fsm.role === 'host' ? 'guest' : 'host';
   const val = validateRoomClientMsg(peerRole, obj, DEFAULT_CONFIG);
   if (!val.ok) {
-    dispatch({ t: 'roomError', code: 'network' });
+    dispatch({ t: 'roomError', code: 'network', attemptId: attempt });
     return;
   }
   if (fsm.role === 'host') handleHostPeerFrame(val.value, c);
@@ -494,11 +608,13 @@ function onPeerLeft(): void {
       const fin = host.forceOutcome(0, 'disconnect');
       if (fin) room.send(fin);
     }
-    dispatch({ t: 'peerLeft' });
+    dispatch({ t: 'peerLeft', attemptId: fsm.attemptId });
     room.close(1000, 'peer_left');
+    syncPill();
   } else {
-    dispatch({ t: 'peerLeft' });
+    dispatch({ t: 'peerLeft', attemptId: fsm.attemptId });
     room.close(1000, 'peer_left');
+    syncPill();
   }
 }
 
@@ -608,17 +724,31 @@ function onGuestFinish(winner: OutcomeWinner, reason: OutcomeReason, tick: numbe
 // ---------- UI ----------
 function setPanel(name: string | null): void {
   if (activePanel === name) return;
+  const prev = activePanel;
+  if (name !== null && prev === null) {
+    const ae = document.activeElement;
+    if (ae instanceof HTMLElement && ae !== document.body && !overlayLayer.contains(ae)) lastFocusOutside = ae;
+  }
   activePanel = name;
   for (const [k, el] of Object.entries(panels)) el.hidden = k !== name;
-  const modal = name !== null && name !== 'countdown';
+  const modal = name !== null;
   overlayLayer.style.pointerEvents = name ? 'auto' : 'none';
   hud.inert = modal;
   canvas.inert = modal;
   if (modal) input.clear();
   if (name) {
     const el = panels[name]!;
-    const panel = el.querySelector<HTMLElement>('.qm-panel');
-    panel?.focus();
+    const heading = el.querySelector<HTMLElement>('h2');
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus();
+    } else {
+      el.querySelector<HTMLElement>('.qm-panel')?.focus();
+    }
+  } else {
+    const target = lastFocusOutside;
+    lastFocusOutside = null;
+    if (target && target.isConnected && !target.hidden) target.focus();
   }
 }
 
@@ -644,17 +774,17 @@ function renderUI(): void {
   }
   if (phase === 'idle' || phase === 'preflight') {
     if (fsm.error) {
-      errorTitle.textContent = fsm.error === 'queue_timeout' ? 'NO STRANGER AVAILABLE' : fsm.error === 'version_mismatch' ? 'UPDATE REQUIRED' : 'QUICK MATCH';
+      errorTitle.textContent = errorPanelTitle(fsm.error);
       errorText.textContent = ERROR_COPY[fsm.error] ?? ERROR_COPY.relay_unavailable;
-      errorRetry.textContent = fsm.error === 'queue_timeout' ? 'SEARCH AGAIN' : fsm.error === 'version_mismatch' ? 'RELOAD' : 'TRY AGAIN';
+      errorRetry.textContent = errorRetryLabel(fsm.error);
       setPanel('error');
-      announce(errorText.textContent);
+      announceOnce(`error|${fsm.attemptId}|${fsm.error}`, errorText.textContent);
     } else {
       relayStatus.textContent = !healthChecked ? 'Checking relay…' : health.healthy ? HEALTHY_LABEL : UNHEALTHY_LABEL;
       findBtn.disabled = searching;
       findBtn.textContent = searching ? 'CHECKING RELAY…' : health.healthy ? 'FIND RIVAL' : 'TRY AGAIN';
       setPanel('preflight');
-      announce('Broadside Quick Match preflight');
+      announceOnce('preflight|' + (healthChecked ? (health.healthy ? 'ok' : 'down') : 'check'), 'Broadside Quick Match preflight');
     }
     return;
   }
@@ -662,6 +792,7 @@ function renderUI(): void {
     relayStatus.textContent = 'Connecting to relay…';
     findBtn.disabled = true;
     setPanel('preflight');
+    announceOnce('connecting', 'Connecting to relay');
     return;
   }
   if (phase === 'queued') {
@@ -673,14 +804,19 @@ function renderUI(): void {
     ghostBtn.hidden = !showGhost;
     ghostNote.hidden = !showGhost;
     setPanel('queue');
-    announce(queueStatus.textContent);
+    if (relaxed && !relaxAnnounced) {
+      relaxAnnounced = true;
+      announceOnce('queue-relaxed', queueStatus.textContent);
+    } else if (!relaxed) {
+      announceOnce('queue-searching', queueStatus.textContent);
+    }
     return;
   }
   if (phase === 'matched' || phase === 'roomConnecting') {
     rivalLabel.textContent = rivalCopy();
     connectStatus.textContent = phase === 'matched' ? 'Preparing the match…' : 'Opening the relay room…';
     setPanel('matched');
-    announce('Matched. ' + rivalCopy());
+    announceOnce(`matched|${fsm.attemptId}`, 'Matched. ' + rivalCopy());
     return;
   }
   if (phase === 'countdown') {
@@ -690,19 +826,20 @@ function renderUI(): void {
     setPanel('countdown');
     if (!countdownAnnounced) {
       countdownAnnounced = true;
-      announce('Match starting');
+      announceOnce(`countdown|${fsm.attemptId}`, 'Match starting');
     }
     return;
   }
   if (phase === 'racing') {
     setPanel(null);
     pill.hidden = false;
-    pill.textContent = navigator.onLine === false ? 'Offline' : 'Live via relay';
-    pill.classList.toggle('qm-offline', navigator.onLine === false);
+    syncPill();
     return;
   }
   if (phase === 'sinking') {
     setPanel(null);
+    pill.hidden = false;
+    syncPill();
     return;
   }
   if (phase === 'result') {
@@ -721,23 +858,10 @@ function renderUI(): void {
     newRivalBtn.disabled = cdLeft > 0;
     newRivalBtn.textContent = cdLeft > 0 ? `FIND NEW RIVAL (${Math.ceil(cdLeft / 1000)}s)` : 'FIND NEW RIVAL';
     setPanel('result');
-    const resultKey = `${fsm.attemptId}|${resultTitle.textContent}|${resultDetail.textContent}`;
-    if (announceKey !== resultKey) announce(resultTitle.textContent + ' ' + resultDetail.textContent);
+    announceOnce(`result|${fsm.attemptId}`, resultTitle.textContent + ' ' + resultDetail.textContent);
     return;
   }
   setPanel(null);
-}
-
-function resultCopyLocal(outcome: PvpOutcome, localSlot: 0 | 1): { title: string; detail: string } {
-  if (outcome.winner === null) {
-    return {
-      title: 'DRAW',
-      detail: outcome.reason === 'sunk' ? 'BOTH SHIPS SUNK' : outcome.reason === 'timeout' ? 'TIME EXPIRED' : outcome.reason.toUpperCase(),
-    };
-  }
-  const win = outcome.winner === localSlot;
-  const detail = outcome.reason === 'sunk' ? (win ? 'RIVAL SHIP SUNK' : 'YOUR SHIP SANK') : outcome.reason === 'timeout' ? 'TIME EXPIRED' : outcome.reason.toUpperCase();
-  return { title: win ? 'VICTORY' : 'DEFEAT', detail };
 }
 
 function updateHudDynamic(): void {
@@ -749,18 +873,32 @@ function updateHudDynamic(): void {
   }
   if ((phase === 'queued') && activePanel === 'queue') {
     const elapsed = queueElapsedMs(now);
-    queueStatus.textContent = elapsed >= DEFAULT_CONFIG.relaxAfterMs ? 'Opening the search to all regions…' : 'Looking for a stranger in another region…';
+    const relaxed = elapsed >= DEFAULT_CONFIG.relaxAfterMs;
+    queueStatus.textContent = relaxed ? 'Opening the search to all regions…' : 'Looking for a stranger in another region…';
     queueTimer.textContent = fmtElapsed(elapsed);
     const showGhost = ghostOffered || elapsed >= DEFAULT_CONFIG.ghostOfferMs;
     ghostBtn.hidden = !showGhost;
     ghostNote.hidden = !showGhost;
+    if (relaxed && !relaxAnnounced) {
+      relaxAnnounced = true;
+      announceOnce('queue-relaxed', queueStatus.textContent);
+    }
+    if (showGhost && !ghostAnnounced) {
+      ghostAnnounced = true;
+      announceOnce('ghost-offer', 'Storm ghost available');
+    }
   }
   if (phase === 'result') {
     const cdDeadline = runtimeTimers.get('requeueCooldown')?.deadline;
     const cdLeft = cdDeadline ? Math.max(0, cdDeadline - now) : 0;
     newRivalBtn.disabled = cdLeft > 0;
     newRivalBtn.textContent = cdLeft > 0 ? `FIND NEW RIVAL (${Math.ceil(cdLeft / 1000)}s)` : 'FIND NEW RIVAL';
+    if (cdLeft <= 0 && !cooldownReadyAnnounced) {
+      cooldownReadyAnnounced = true;
+      announceOnce(`cooldown-ready|${fsm.attemptId}`, 'Ready to search again');
+    }
   }
+  if (phase === 'racing') syncPill();
   if (phase === 'preflight' && activePanel === 'preflight') {
     relayStatus.textContent = !healthChecked ? 'Checking relay…' : health.healthy ? HEALTHY_LABEL : UNHEALTHY_LABEL;
     findBtn.disabled = searching;
@@ -810,6 +948,10 @@ async function startSearchFlow(): Promise<void> {
   }
   if (fsm.phase === 'preflight') {
     ghostOffered = false;
+    relaxAnnounced = false;
+    ghostAnnounced = false;
+    awayConceded = false;
+    away = false;
     dispatch({ t: 'startSearch', healthOk: true });
   }
 }
@@ -818,12 +960,14 @@ function cancelOrLeave(): void {
   if (leaveConfirmOpen) {
     leaveConfirmOpen = false;
   }
+  const wasQueued = fsm.phase === 'queued';
   if (fsm.phase === 'racing' || fsm.phase === 'sinking') {
-    dispatch({ t: 'leave' });
+    dispatch({ t: 'leave', attemptId: fsm.attemptId });
   } else {
-    dispatch({ t: 'cancel' });
+    dispatch({ t: 'cancel', attemptId: fsm.attemptId });
   }
   renderUI();
+  if (wasQueued && fsm.phase === 'preflight') findBtn.focus();
 }
 
 function concedeNow(): void {
@@ -884,7 +1028,7 @@ async function onNewRival(): Promise<void> {
   }
   ghostOffered = false;
   resetMatchObjects();
-  dispatch({ t: 'requeue' });
+  dispatch({ t: 'requeue', attemptId: fsm.attemptId });
   renderUI();
 }
 
@@ -893,6 +1037,9 @@ function resetMatchObjects(): void {
   guest = null;
   creds = null;
   hostFinishSent = false;
+  away = false;
+  awayConceded = false;
+  cooldownReadyAnnounced = false;
   fxQueue = [];
   inputSeq = 0;
   fireSeq = 0;
@@ -909,21 +1056,32 @@ function stopGuestInput(): void {
 }
 
 // ---------- input wiring ----------
-findBtn.addEventListener('click', () => void startSearchFlow());
+findBtn.addEventListener('click', () => {
+  startAudio();
+  void startSearchFlow();
+});
 regionToggle.addEventListener('click', () => {
   regionHidden = !regionHidden;
   storeShowRegionPref(!regionHidden);
   setOwnRegionUI();
+  announceOnce('region-' + (regionHidden ? 'hidden' : 'shown'), regionHidden ? 'Region hidden on this screen; your rival still receives the approximate region' : 'Region shown on this screen');
 });
 cancelBtn.addEventListener('click', () => cancelOrLeave());
 matchedCancel.addEventListener('click', () => cancelOrLeave());
 ghostBtn.addEventListener('click', () => onQueueGhost());
-errorRetry.addEventListener('click', () => onErrorRetry());
-newRivalBtn.addEventListener('click', () => void onNewRival());
+errorRetry.addEventListener('click', () => {
+  startAudio();
+  onErrorRetry();
+});
+newRivalBtn.addEventListener('click', () => {
+  startAudio();
+  void onNewRival();
+});
 leaveBtn.addEventListener('click', () => openLeaveConfirm());
 stayBtn.addEventListener('click', () => {
   leaveConfirmOpen = false;
   renderUI();
+  leaveBtn.focus();
 });
 concedeBtn.addEventListener('click', () => concedeNow());
 function openLeaveConfirm(): void {
@@ -935,11 +1093,96 @@ function openLeaveConfirm(): void {
   renderUI();
 }
 
+function clearBlurTimer(): void {
+  if (blurTimer !== null) {
+    window.clearTimeout(blurTimer);
+    blurTimer = null;
+  }
+}
+
+function bestEffortBye(): void {
+  try {
+    if (room.isOpen) room.send({ v: 1, t: 'ctrl', c: 'bye' });
+    lobby.send({ v: 1, t: 'bye' });
+  } catch {
+    // best effort
+  }
+}
+
+function closeSockets(reason: string): void {
+  lobby.close(1000, reason);
+  room.close(1000, reason);
+  creds = null;
+  pendingPing = null;
+  syncPill();
+}
+
+function reconcileDeadlines(): void {
+  const now = performance.now();
+  for (const [id, t] of Array.from(runtimeTimers.entries())) {
+    if (now >= t.deadline) {
+      clearTimeout(t.handle);
+      runtimeTimers.delete(id);
+      dispatch({ t: 'timerFired', id, attemptId: fsm.attemptId, gen: t.gen });
+    }
+  }
+}
+
+function awayConcede(source: string): void {
+  if (awayConceded || fsm.phase !== 'racing') return;
+  awayConceded = true;
+  away = true;
+  clearBlurTimer();
+  input.clear();
+  releaseWakeLock();
+  showToast('You left the duel — conceding', 2400);
+  const attempt = fsm.attemptId;
+  if (fsm.role === 'guest') {
+    if (room.isOpen) room.send({ v: 1, t: 'ctrl', c: 'surrender' });
+    dispatch({ t: 'surrender', attemptId: fsm.attemptId });
+    if (room.isOpen) {
+      window.setTimeout(() => {
+        if (fsm.role === 'guest' && fsm.attemptId === attempt) {
+          room.close(1000, 'surrender');
+          creds = null;
+          pendingPing = null;
+          syncPill();
+        }
+      }, 80);
+    }
+  } else if (fsm.role === 'host') {
+    if (host && !hostFinishSent) {
+      const fin = host.forceOutcome(1, 'disconnect');
+      if (fin) {
+        if (room.isOpen && room.send(fin)) hostFinishSent = true;
+        dispatch({ t: 'finishReceived', winner: fin.winner, reason: fin.reason, tick: fin.tick, attemptId: fsm.attemptId });
+      } else {
+        dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
+      }
+    } else {
+      dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
+    }
+    if (room.isOpen) {
+      window.setTimeout(() => {
+        if (fsm.attemptId === attempt) {
+          room.close(1000, source);
+          creds = null;
+          pendingPing = null;
+          syncPill();
+        }
+      }, 60);
+    }
+  } else {
+    dispatch({ t: 'surrender', attemptId: fsm.attemptId });
+  }
+}
+
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (leaveConfirmOpen) {
       leaveConfirmOpen = false;
       renderUI();
+      leaveBtn.focus();
     } else if (fsm.phase === 'racing') {
       openLeaveConfirm();
     } else if (fsm.phase === 'queued' || fsm.phase === 'roomConnecting' || fsm.phase === 'countdown' || fsm.phase === 'matched') {
@@ -949,76 +1192,194 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Tab' && activePanel) {
     const el = panels[activePanel];
     if (!el) return;
-    const focusables = Array.from(el.querySelectorAll<HTMLElement>('button, a[href], [tabindex="0"]')).filter((n) => !n.hasAttribute('disabled') && !n.hidden);
-    if (focusables.length === 0) return;
+    const focusables = Array.from(el.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, [tabindex]')).filter(
+      (n) => n.tabIndex >= 0 && !n.hasAttribute('disabled') && !n.hidden && n.getClientRects().length > 0 && !n.closest('[hidden]'),
+    );
+    if (focusables.length === 0) {
+      e.preventDefault();
+      return;
+    }
     const first = focusables[0]!;
     const last = focusables[focusables.length - 1]!;
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
+    const active = document.activeElement as HTMLElement | null;
+    const activeInside = active !== null && el.contains(active);
+    const activeFocusable = active !== null && focusables.includes(active);
+    if (e.shiftKey) {
+      if (!activeInside || !activeFocusable || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!activeInside || !activeFocusable || active === last) {
       e.preventDefault();
       first.focus();
     }
   }
 });
 
-window.addEventListener('pagehide', () => {
-  if (fsm.phase === 'racing' || fsm.phase === 'countdown' || fsm.phase === 'sinking') {
-    if (fsm.role === 'guest' && room.isOpen) room.send({ v: 1, t: 'ctrl', c: 'bye' });
-    room.close(1000, 'pagehide');
+function armBlurGrace(): void {
+  if (blurTimer !== null) return;
+  const attempt = fsm.attemptId;
+  blurTimer = window.setTimeout(() => {
+    blurTimer = null;
+    if (windowFocused || document.hidden || fsm.attemptId !== attempt) return;
+    if (fsm.phase === 'racing') awayConcede('blur');
+    else if (fsm.phase === 'countdown') {
+      bestEffortBye();
+      closeSockets('blur');
+      dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
+    }
+  }, BLUR_AWAY_GRACE_MS);
+}
+
+window.addEventListener('blur', () => {
+  windowFocused = false;
+  if (document.hidden) return;
+  if (fsm.phase !== 'racing' && fsm.phase !== 'countdown') return;
+  showToast('Focus lost — return within 3 seconds or you concede', BLUR_AWAY_GRACE_MS);
+  armBlurGrace();
+});
+
+window.addEventListener('focus', () => {
+  windowFocused = true;
+  clearBlurTimer();
+  if (away && fsm.phase === 'racing') {
+    away = false;
+    announceOnce('resumed', 'Match resumed');
   }
-  lobby.close(1000, 'pagehide');
+  if (fsm.phase === 'racing') {
+    lastFrameMs = performance.now();
+    guestAcc = 0;
+    guestLastMs = performance.now();
+    hostAcc = 0;
+    hostLastMs = performance.now();
+    pendingPing = null;
+    lastPingSentAt = 0;
+    void acquireWakeLock();
+  }
+  reconcileDeadlines();
+  syncPill();
+});
+
+window.addEventListener('pagehide', () => {
+  clearBlurTimer();
+  releaseWakeLock();
+  if (fsm.phase === 'racing') {
+    if (fsm.role === 'guest' && room.isOpen) room.send({ v: 1, t: 'ctrl', c: 'surrender' });
+    else if (fsm.role === 'host' && host && !hostFinishSent) {
+      const fin = host.forceOutcome(1, 'disconnect');
+      if (fin) {
+        room.send(fin);
+        hostFinishSent = true;
+      }
+    }
+  }
+  bestEffortBye();
   room.close(1000, 'pagehide');
+  lobby.close(1000, 'pagehide');
   creds = null;
-  dispatch({ t: 'pagehide' });
+  pendingPing = null;
+  syncPill();
+  dispatch({ t: 'pagehide', attemptId: fsm.attemptId });
+  try {
+    audio.dispose();
+  } catch {
+    // ignore
+  }
+});
+
+window.addEventListener('pageshow', () => {
+  pendingPing = null;
+  lastPingSentAt = 0;
+  reconcileDeadlines();
+  if (fsm.phase === 'racing' && !room.isOpen) {
+    dispatch({ t: 'socketClosed', attemptId: fsm.attemptId });
+  }
+  lastFrameMs = performance.now();
+  guestAcc = 0;
+  guestLastMs = performance.now();
+  hostAcc = 0;
+  hostLastMs = performance.now();
+  void acquireWakeLock();
+  syncPill();
+  renderUI();
 });
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    clearBlurTimer();
     input.clear();
-    if (fsm.phase === 'racing') showToast('You are hidden — the match continues', 2200);
+    try {
+      audio.setHidden(true);
+      audio.suspend();
+    } catch {
+      // ignore
+    }
+    releaseWakeLock();
+    if (fsm.phase === 'racing') {
+      awayConcede('hidden');
+    } else if (fsm.phase === 'countdown' || fsm.phase === 'sinking') {
+      bestEffortBye();
+      closeSockets('hidden');
+      dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
+    }
   } else {
-    // Reconcile FSM deadlines after background throttling.
-    for (const [id, t] of Array.from(runtimeTimers.entries())) {
-      if (performance.now() >= t.deadline) {
-        clearTimeout(t.handle);
-        runtimeTimers.delete(id);
-        dispatch({ t: 'timerFired', id, attemptId: fsm.attemptId });
-      }
+    try {
+      audio.setHidden(false);
+      audio.sync();
+    } catch {
+      // ignore
     }
     lastFrameMs = performance.now();
     guestAcc = 0;
     guestLastMs = performance.now();
+    hostAcc = 0;
+    hostLastMs = performance.now();
+    pendingPing = null;
+    lastPingSentAt = 0;
+    reconcileDeadlines();
+    if (fsm.phase === 'racing') {
+      away = false;
+      if (windowFocused) clearBlurTimer();
+      else armBlurGrace();
+      void acquireWakeLock();
+    }
+    syncPill();
   }
 });
 
 window.addEventListener('offline', () => {
-  pill.textContent = 'Offline';
-  pill.classList.add('qm-offline');
-  if (fsm.phase === 'racing') {
-    if (fsm.role === 'guest') room.send({ v: 1, t: 'ctrl', c: 'bye' });
-    room.close(1000, 'offline');
-    lobby.close(1000, 'offline');
-    creds = null;
-    dispatch({ t: 'socketClosed' });
-  } else if (fsm.phase === 'queued' || fsm.phase === 'connecting' || fsm.phase === 'roomConnecting' || fsm.phase === 'countdown' || fsm.phase === 'matched') {
-    lobby.close(1000, 'offline');
-    room.close(1000, 'offline');
-    creds = null;
-    dispatch({ t: 'socketClosed' });
+  input.clear();
+  syncPill();
+  showToast('Offline — connection lost', 2400);
+  const active =
+    fsm.phase === 'racing' || fsm.phase === 'sinking' || fsm.phase === 'countdown' || fsm.phase === 'queued' ||
+    fsm.phase === 'connecting' || fsm.phase === 'roomConnecting' || fsm.phase === 'matched';
+  if (!active) return;
+  if (fsm.phase === 'racing' && fsm.role === 'host' && host && !hostFinishSent) {
+    const fin = host.forceOutcome(1, 'disconnect');
+    if (fin) {
+      room.send(fin);
+      hostFinishSent = true;
+    }
   }
+  bestEffortBye();
+  closeSockets('offline');
+  dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
 });
 
 window.addEventListener('online', () => {
-  pill.classList.remove('qm-offline');
-  if (fsm.phase === 'racing') pill.textContent = 'Live via relay';
+  pendingPing = null;
+  lastPingSentAt = 0;
+  reconcileDeadlines();
+  syncPill();
   showToast('');
+  announceOnce('online', 'Connection restored');
 });
 
 // ---------- loops ----------
 function hostTick(): void {
   if (!host || fsm.role !== 'host' || host.finishSent) return;
+  if (away || document.hidden) return;
   if (fsm.phase !== 'countdown' && fsm.phase !== 'racing') return;
   const racing = fsm.phase === 'racing' && host.state.tick >= COUNTDOWN_TICKS;
   const local: PvpInput = input.read(true);
@@ -1155,7 +1516,20 @@ function debugMetrics() {
   };
 }
 
-function debugSnapshot(): { net: ReturnType<typeof toNetDebug>; phase: string; tick: number; rttMs: number; hardSnaps: number } {
+function debugSnapshot(): {
+  net: ReturnType<typeof toNetDebug>;
+  phase: string;
+  tick: number;
+  rttMs: number;
+  hardSnaps: number;
+  audio: string;
+  quality: string | null;
+  reducedMotion: boolean;
+  visible: boolean;
+  away: boolean;
+  pill: string;
+  cooldownMs: number;
+} {
   const net = toNetDebug(fsm, debugMetrics());
   return {
     net,
@@ -1163,13 +1537,20 @@ function debugSnapshot(): { net: ReturnType<typeof toNetDebug>; phase: string; t
     tick: net.tick,
     rttMs: net.rttMs,
     hardSnaps: guest?.hardSnaps ?? 0,
+    audio: audio.state,
+    quality: view?.qualityTier ?? null,
+    reducedMotion: view?.reducedMotion ?? false,
+    visible: !document.hidden,
+    away,
+    pill: pill.textContent,
+    cooldownMs: Math.max(0, Math.round((runtimeTimers.get('requeueCooldown')?.deadline ?? 0) - performance.now())),
   };
 }
 
 let hostAcc = 0;
 let hostLastMs = 0;
 function hostClock(): void {
-  if (fsm.role !== 'host' || (fsm.phase !== 'countdown' && fsm.phase !== 'racing')) {
+  if (fsm.role !== 'host' || (fsm.phase !== 'countdown' && fsm.phase !== 'racing') || away || document.hidden) {
     hostAcc = 0;
     hostLastMs = performance.now();
     return;
@@ -1192,7 +1573,7 @@ function hostClock(): void {
 let guestAcc = 0;
 let guestLastMs = 0;
 function guestClock(): void {
-  if (fsm.role !== 'guest' || fsm.phase !== 'racing') {
+  if (fsm.role !== 'guest' || fsm.phase !== 'racing' || away || document.hidden) {
     guestAcc = 0;
     guestLastMs = performance.now();
     return;

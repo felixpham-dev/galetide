@@ -161,7 +161,7 @@
               (u.protocol === 'http:' || u.protocol === 'https:') &&
               !u.username &&
               !u.password &&
-              (path === '/duel' || path === '/run')
+              (path === '/duel' || path === '/run' || path === '/quick')
             ) {
               const target = path + u.search + u.hash;
               if (target.length <= 4500 && u.hash.replace(/^#/, '').length <= 4000) link.href = target;
