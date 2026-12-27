@@ -147,14 +147,13 @@ let pingId = 0;
 let pendingPing: { id: number; at: number } | null = null;
 let lastQueueMs = 0;
 let dropped = 0;
-let inputsSent = 0;
+let inputsSeen = 0;
 let hostFinishSent = false;
 let sinkDoneDispatched = false;
 let viewResetDone = false;
 let peerWasJoined = false;
 let fxQueue: { tick: number; ev: WireEvent }[] = [];
 let lastFrameMs = 0;
-let acc = 0;
 let outcomeT = 0;
 let lastPingSentAt = 0;
 let countdownAnnounced = false;
@@ -318,6 +317,7 @@ function applyEffects(effects: SessionEffect[]): void {
           },
           onClose: (code, _reason, intentional) => {
             if (intentional || fsm.attemptId !== attempt) return;
+            creds = null;
             if (fsm.phase === 'roomConnecting' || fsm.phase === 'countdown' || fsm.phase === 'racing') {
               dispatch({ t: 'roomError', code: mapCloseCode(code) });
             }
@@ -411,9 +411,9 @@ function handleLobbyFrame(raw: string, attempt: number): void {
     {
       try {
         view = new QuickView(canvas, seed);
-      } catch (err) {
+      } catch {
         bootError.hidden = false;
-        bootErrorText.textContent = `Quick Match needs a WebGL2-capable browser (${err instanceof Error ? err.message : 'init failed'}).`;
+        bootErrorText.textContent = 'Quick Match could not start in this browser.';
         window.dispatchEvent(new CustomEvent('galetide:quick-init-error'));
         dispatch({ t: 'cancel' });
         return;
@@ -506,7 +506,10 @@ function handleHostPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> exten
   if (!host) return;
   if (msg.t === 'in') {
     if (fsm.phase !== 'racing') return;
-    if (host.acceptInput(msg, host.state.tick + 1)) dispatch({ t: 'peerInputSeen' });
+    if (host.acceptInput(msg, host.state.tick + 1)) {
+      inputsSeen++;
+      dispatch({ t: 'peerInputSeen' });
+    }
     return;
   }
   if (msg.t === 'ctrl') {
@@ -522,7 +525,10 @@ function handleHostPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> exten
           hostFinishSent = true;
           outcomeT = 0;
           dispatch({ t: 'finishReceived', winner: fin.winner, reason: fin.reason, tick: fin.tick });
-          window.setTimeout(() => room.close(1000, 'finish'), 60);
+          window.setTimeout(() => {
+      room.close(1000, 'finish');
+      creds = null;
+    }, 60);
         }
       }
     } else if (msg.c === 'bye') {
@@ -608,6 +614,7 @@ function setPanel(name: string | null): void {
   overlayLayer.style.pointerEvents = name ? 'auto' : 'none';
   hud.inert = modal;
   canvas.inert = modal;
+  if (modal) input.clear();
   if (name) {
     const el = panels[name]!;
     const panel = el.querySelector<HTMLElement>('.qm-panel');
@@ -861,6 +868,8 @@ function onErrorRetry(): void {
 let requeueBusy = false;
 async function onNewRival(): Promise<void> {
   if (requeueBusy || fsm.phase !== 'result') return;
+  const cdDeadline = runtimeTimers.get('requeueCooldown')?.deadline;
+  if (cdDeadline !== undefined && performance.now() < cdDeadline) return;
   requeueBusy = true;
   const geo = await probeGeo();
   health = geo;
@@ -979,7 +988,8 @@ document.addEventListener('visibilitychange', () => {
       }
     }
     lastFrameMs = performance.now();
-    acc = 0;
+    guestAcc = 0;
+    guestLastMs = performance.now();
   }
 });
 
@@ -1047,7 +1057,7 @@ function guestLoopTick(): void {
   }
   guest.recordInput(msg);
   if (!room.send(msg)) dropped++;
-  inputsSent++;
+  inputsSeen++;
   if (fire) predictGuestFire(fire);
 }
 
@@ -1072,19 +1082,8 @@ function frame(nowMs: number): void {
   if (!Number.isFinite(deltaMs) || deltaMs < 0) deltaMs = 0;
   // presentation timer uses wall time so slow frames (software GL) still reach the result screen
   const presentDt = Math.min(0.25, deltaMs / 1000);
-  if (deltaMs > 250) {
-    acc = 0;
-    deltaMs = 0;
-  }
+  if (deltaMs > 250) deltaMs = 0;
   const dtSeconds = Math.min(0.05, deltaMs / 1000);
-  acc += deltaMs;
-  let ticks = 0;
-  while (acc >= 1000 / 60 && ticks < 4) {
-    if (fsm.role === 'guest') guestLoopTick();
-    acc -= 1000 / 60;
-    ticks++;
-  }
-  if (acc > 250) acc = 0;
 
   if (fsm.phase === 'sinking' || (fsm.phase === 'racing' && view && view.getFrame()?.outcome)) {
     outcomeT = Math.min(10, outcomeT + presentDt);
@@ -1151,7 +1150,7 @@ function debugMetrics() {
     rttMs: clampInt(lastRttMs),
     tick: clampInt(tick),
     snapAgeMs: clampInt(snapAge),
-    inputs: clampInt(inputsSent),
+    inputs: clampInt(inputsSeen),
     drops: clampInt(dropped),
   };
 }
@@ -1190,20 +1189,44 @@ function hostClock(): void {
   if (hostAcc > 250) hostAcc = 0;
 }
 
+let guestAcc = 0;
+let guestLastMs = 0;
+function guestClock(): void {
+  if (fsm.role !== 'guest' || fsm.phase !== 'racing') {
+    guestAcc = 0;
+    guestLastMs = performance.now();
+    return;
+  }
+  const now = performance.now();
+  let delta = now - guestLastMs;
+  guestLastMs = now;
+  if (!Number.isFinite(delta) || delta < 0) delta = 0;
+  // slow frames still send one fresh input batch instead of starving the host
+  if (delta > 100) delta = 100;
+  guestAcc += delta;
+  let ticks = 0;
+  while (guestAcc >= 1000 / 60 && ticks < 4) {
+    guestLoopTick();
+    guestAcc -= 1000 / 60;
+    ticks++;
+  }
+  if (guestAcc > 250) guestAcc = 0;
+}
+
 // ---------- boot ----------
 async function boot(): Promise<void> {
   try {
     dispatch({ t: 'enter' });
-  } catch (err) {
+  } catch {
     bootError.hidden = false;
-    bootErrorText.textContent = `Quick Match failed to start (${err instanceof Error ? err.message : 'init error'}).`;
+    bootErrorText.textContent = 'Quick Match could not start in this browser.';
     window.dispatchEvent(new CustomEvent('galetide:quick-init-error'));
     return;
   }
   if (debugMode) {
-    (window as unknown as { __quickDebug?: unknown }).__quickDebug = {
+    (window as unknown as { __quickDebug?: unknown }).__quickDebug = Object.freeze({
       snapshot: () => debugSnapshot(),
-    };
+    });
   }
   health = await probeGeo();
   healthChecked = true;
@@ -1214,7 +1237,9 @@ async function boot(): Promise<void> {
   }, 200);
   lastFrameMs = performance.now();
   hostLastMs = performance.now();
+  guestLastMs = performance.now();
   window.setInterval(hostClock, 25);
+  window.setInterval(guestClock, 25);
   requestAnimationFrame(frame);
 }
 

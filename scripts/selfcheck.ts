@@ -6443,6 +6443,16 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(/webgl2Available/.test(quickBootSrc) && /import\('\.\/quickMain\.ts'\)/.test(quickBootSrc) && /redirectToFallback\('webgl2'\)/.test(quickBootSrc), 'O4 quickBoot gate + lazy main + fallback');
     ok(/quick:\s*`\$\{root\}quick\.html`/.test(quickConfig) && /emptyOutDir:\s*false/.test(quickConfig), 'O4 separate quick Vite build config');
     ok(pkg.scripts?.build?.includes('vite build --config vite.quick.config.ts') === true && typeof pkg.scripts?.['check:quick-smoke'] === 'string', 'O4 build chain + quick-smoke script');
+    const dbgFn = quickMainSrc.slice(quickMainSrc.indexOf('function debugSnapshot('), quickMainSrc.indexOf('let hostAcc'));
+    ok(/debugMode/.test(quickMainSrc) && /params\.get\('debug'\) === '1'/.test(quickMainSrc) && /__quickDebug[^}]*snapshot: \(\) => debugSnapshot\(\)/.test(quickMainSrc), 'O4 debug hook only behind ?debug=1 and exposes snapshot only');
+    ok(dbgFn.length > 0 && !/creds|token|\bip\b|Authorization|location|url/i.test(dbgFn), 'O4 debugSnapshot references no creds/token/ip/url');
+    ok(/Object\.freeze\(\{[^}]*snapshot: \(\) => debugSnapshot\(\)/.test(quickMainSrc), 'O4 debug hook object is frozen');
+    ok(!/\bconsole\.(log|warn|error|info|debug)\s*\(/.test(quickMainSrc + quickTransportSrc + quickViewSrc + quickInputSrc + quickBootSrc), 'O4 quick sources have no console logging');
+    const lsKeys = Array.from((quickMainSrc + quickTransportSrc + quickViewSrc).matchAll(/localStorage\.(?:getItem|setItem|removeItem)\(\s*'([^']+)'/g)).map((m) => m[1]);
+    ok(lsKeys.length > 0 && lsKeys.every((k) => k === 'galetide.quick.showRegion.v1'), 'O4 localStorage only touches showRegion key');
+    ok(!/bootErrorText\.textContent\s*=\s*`[^`]*\$\{/.test(quickMainSrc), 'O4 boot error copy is static (no error interpolation)');
+    const dbgMet = quickMainSrc.slice(quickMainSrc.indexOf('function debugMetrics('), quickMainSrc.indexOf('function debugSnapshot('));
+    ok(['queueMs', 'rttMs', 'tick', 'snapAgeMs', 'inputs', 'drops'].every((k) => dbgMet.includes(k + ':')) && !/creds|token|\bip\b|Authorization/i.test(dbgMet), 'O4 debugMetrics returns whitelisted numeric fields only');
     ok(!!pkg.dependencies && Object.keys(pkg.dependencies).length === 1 && pkg.dependencies.three === '0.187.0', 'O4 no new dependencies');
     const viteCfg = readFileSync(new URL('vite.config.ts', root), 'utf8');
     ok(!/quick/i.test(viteCfg), 'O4 solo vite.config.ts unchanged (no quick entry)');

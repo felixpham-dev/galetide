@@ -15,6 +15,7 @@ const results: { status: string; checks: { name: string; ok: boolean; detail?: s
 };
 let checks = 0;
 const debugCdps: Cdp[] = [];
+const browserErrors: string[] = [];
 
 function check(name: string, cond: boolean, detail?: string): void {
   checks++;
@@ -40,17 +41,24 @@ class Cdp {
   private ws: WebSocket;
   private id = 0;
   private pending = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>();
+  private listeners: ((method: string, params: Record<string, unknown>) => void)[] = [];
   private constructor(ws: WebSocket) {
     this.ws = ws;
     ws.onmessage = (ev) => {
-      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: { message?: string } };
-      if (msg.id === undefined) return;
+      const msg = JSON.parse(String(ev.data)) as { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message?: string } };
+      if (msg.id === undefined) {
+        if (msg.method) for (const cb of this.listeners) cb(msg.method, msg.params || {});
+        return;
+      }
       const p = this.pending.get(msg.id);
       if (!p) return;
       this.pending.delete(msg.id);
       if (msg.error) p.fail(new Error(msg.error.message || 'cdp error'));
       else p.ok(msg.result);
     };
+  }
+  onEvent(cb: (method: string, params: Record<string, unknown>) => void): void {
+    this.listeners.push(cb);
   }
   static connect(url: string): Promise<Cdp> {
     return new Promise((ok, fail) => {
@@ -84,7 +92,7 @@ class Cdp {
   }
 }
 
-async function startChrome(port: number, userDir: string, width: number, height: number, mobile: boolean): Promise<{ chrome: ChildProcess; cdp: Cdp }> {
+async function startChrome(port: number, userDir: string, width: number, height: number, mobile: boolean, extraArgs: string[] = []): Promise<{ chrome: ChildProcess; cdp: Cdp }> {
   mkdirSync(userDir, { recursive: true });
   const chrome = spawn(
     'google-chrome',
@@ -102,6 +110,7 @@ async function startChrome(port: number, userDir: string, width: number, height:
       '--disable-background-timer-throttling',
       '--disable-renderer-backgrounding',
       '--disable-backgrounding-occluded-windows',
+      ...extraArgs,
       'about:blank',
     ],
     { stdio: 'ignore' },
@@ -119,6 +128,23 @@ async function startChrome(port: number, userDir: string, width: number, height:
   const cdp = await Cdp.connect(target.webSocketDebuggerUrl);
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
+  cdp.send('Log.enable').catch(() => {});
+  cdp.onEvent((method, params) => {
+    if (method === 'Runtime.exceptionThrown') {
+      const d = params.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
+      browserErrors.push('exception: ' + (d?.exception?.description || d?.text || 'unknown'));
+    } else if (method === 'Runtime.consoleAPICalled') {
+      if (params.type === 'error') {
+        const args = (params.args as { value?: unknown; description?: string }[] | undefined) || [];
+        browserErrors.push('console.error: ' + args.map((a) => a.value ?? a.description ?? '').join(' '));
+      }
+    } else if (method === 'Log.entryAdded') {
+      const e = params.entry as { level?: string; text?: string; url?: string } | undefined;
+      if (e?.level === 'error' && !/favicon/i.test(e.text || '') && !/favicon/i.test(e.url || '')) {
+        browserErrors.push('log: ' + (e.text || '') + ' @ ' + (e.url || ''));
+      }
+    }
+  });
   await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
   return { chrome, cdp };
 }
@@ -151,11 +177,18 @@ async function main(): Promise<void> {
   const staticPort = await freePort();
   const hostCdpPort = await freePort();
   const guestCdpPort = await freePort();
+  const mockDownPort = await freePort();
+  const downStaticPort = await freePort();
+  const fallbackCdpPort = await freePort();
   const staticOrigin = `http://127.0.0.1:${staticPort}`;
+  const downStaticOrigin = `http://127.0.0.1:${downStaticPort}`;
   let wrangler: ChildProcess | null = null;
   let hostChrome: ChildProcess | null = null;
   let guestChrome: ChildProcess | null = null;
+  let fallbackChrome: ChildProcess | null = null;
   let server: ReturnType<typeof createServer> | null = null;
+  let downServer: ReturnType<typeof createServer> | null = null;
+  let mockServer: ReturnType<typeof createServer> | null = null;
   const opens: Cdp[] = [];
   try {
     // 1. Build a test bundle pointing at the local Worker (test-only VITE_NET_BASE).
@@ -167,6 +200,14 @@ async function main(): Promise<void> {
       p.on('error', fail);
     });
     check('build: quick test dist emitted', existsSync(join(outDir, 'quick.html')));
+    // unavailable-lane bundle pointed at a mock relay that reports mode stop
+    const outDirDown = join(tmp, 'dist-down');
+    const downEnv = { ...process.env, VITE_NET_BASE: `http://127.0.0.1:${mockDownPort}` };
+    await new Promise<void>((ok, fail) => {
+      const p = spawn('npx', ['--no-install', 'vite', 'build', '--config', 'vite.quick.config.ts', '--outDir', outDirDown], { cwd: ROOT, env: downEnv, stdio: 'ignore' });
+      p.on('exit', (code) => (code === 0 ? ok() : fail(new Error('quick down test build failed: ' + code))));
+      p.on('error', fail);
+    });
 
     // 2. Local Worker (Durable Objects via Miniflare).
     wrangler = spawn(
@@ -205,26 +246,46 @@ async function main(): Promise<void> {
     }
     check('worker: local wrangler dev on + /api/geo mode on', workerUp);
 
-    // 3. Static server for built quick entry.
+    // 3. Static servers for built quick entries + mock unavailable relay (mode stop).
     const mime: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
-    server = createServer((req, res) => {
-      try {
-        const url = new URL(req.url || '/', staticOrigin);
-        let p = url.pathname === '/quick' ? 'quick.html' : url.pathname.replace(/^\/+/, '');
-        const file = join(outDir, p);
-        if (!file.startsWith(outDir) || !existsSync(file) || !statSync(file).isFile()) {
-          res.writeHead(404, { 'content-type': 'text/plain' });
-          res.end('not found');
-          return;
+    const makeStatic = (dir: string, origin: string): ReturnType<typeof createServer> =>
+      createServer((req, res) => {
+        try {
+          const url = new URL(req.url || '/', origin);
+          if (url.pathname === '/mobile') {
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+            res.end('<!doctype html><title>mobile fallback</title>');
+            return;
+          }
+          const p = url.pathname === '/quick' ? 'quick.html' : url.pathname.replace(/^\/+/, '');
+          const file = join(dir, p);
+          if (!file.startsWith(dir) || !existsSync(file) || !statSync(file).isFile()) {
+            res.writeHead(404, { 'content-type': 'text/plain' });
+            res.end('not found');
+            return;
+          }
+          res.writeHead(200, { 'content-type': mime[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+          res.end(readFileSync(file));
+        } catch {
+          res.writeHead(500);
+          res.end();
         }
-        res.writeHead(200, { 'content-type': mime[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
-        res.end(readFileSync(file));
-      } catch {
-        res.writeHead(500);
-        res.end();
-      }
-    });
+      });
+    server = makeStatic(outDir, staticOrigin);
     await new Promise<void>((ok) => server!.listen(staticPort, '127.0.0.1', () => ok()));
+    downServer = makeStatic(outDirDown, downStaticOrigin);
+    await new Promise<void>((ok) => downServer!.listen(downStaticPort, '127.0.0.1', () => ok()));
+    mockServer = createServer((req, res) => {
+      const headers = { 'access-control-allow-origin': downStaticOrigin, 'cache-control': 'no-store' };
+      if ((req.url || '').startsWith('/api/geo')) {
+        res.writeHead(200, { ...headers, 'content-type': 'application/json' });
+        res.end(JSON.stringify({ v: 1, country: 'VN', mode: 'stop' }));
+        return;
+      }
+      res.writeHead(503, { ...headers, 'content-type': 'text/plain' });
+      res.end('quick_unavailable');
+    });
+    await new Promise<void>((ok) => mockServer!.listen(mockDownPort, '127.0.0.1', () => ok()));
 
     // 4. Two isolated Chrome processes (host desktop, guest mobile).
     const host = await startChrome(hostCdpPort, join(tmp, 'chrome-host'), 1280, 720, false);
@@ -233,12 +294,9 @@ async function main(): Promise<void> {
     guestChrome = guest.chrome;
     opens.push(host.cdp, guest.cdp);
     debugCdps.push(host.cdp, guest.cdp);
-    const pageErrors: string[] = [];
     for (const cdp of [host.cdp, guest.cdp]) {
-      cdp.send('Log.enable').catch(() => {});
       await cdp.send('Page.navigate', { url: `${staticOrigin}/quick?debug=1` });
     }
-    void pageErrors;
 
     // preflight both
     for (const cdp of [host.cdp, guest.cdp]) {
@@ -262,6 +320,17 @@ async function main(): Promise<void> {
     })()`);
     check('mobile: preflight no horizontal overflow (390x844)', guestGeo.sw <= guestGeo.cw, JSON.stringify(guestGeo));
     check('mobile: primary target >= 44px', guestGeo.findH >= 44 && guestGeo.findW >= 44, JSON.stringify(guestGeo));
+    for (const [vw, vh] of [[568, 320], [844, 390]] as const) {
+      await guest.cdp.send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: true });
+      await sleep(250);
+      const g = await guest.cdp.eval<{ sw: number; cw: number; findH: number; findW: number }>(`(() => {
+        const b = document.getElementById('qmFind').getBoundingClientRect();
+        return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, findH: b.height, findW: b.width };
+      })()`);
+      check(`mobile: preflight no overflow + target >= 44 (${vw}x${vh})`, g.sw <= g.cw && g.findH >= 44 && g.findW >= 44, JSON.stringify(g));
+    }
+    await guest.cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await sleep(250);
 
     // 5. Both queue. Local Miniflare reports same region -> pairing after 15 s relax poll.
     await host.cdp.eval(`document.getElementById('qmFind').click()`);
@@ -283,17 +352,25 @@ async function main(): Promise<void> {
     await host.cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', bubbles: true }))`);
     await guest.cdp.eval(`document.querySelector('[data-qc="thr"]').dispatchEvent(new PointerEvent('pointerdown', { pointerId: 11, bubbles: true }))`);
     await sleep(600);
+    const hostInputs = await host.cdp.eval<number>(`window.__quickDebug.snapshot().net.inputs`);
+    const guestInputs = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().net.inputs`);
+    check('input: guest sends touch input', guestInputs > 0, String(guestInputs));
+    check('input: guest input accepted by host', hostInputs > 0, String(hostInputs));
     await host.cdp.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW', bubbles: true }))`);
     await guest.cdp.eval(`window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 11, bubbles: true }))`);
     const liveHud = await host.cdp.eval<string>(`document.getElementById('qmPill').textContent`);
     check('racing: host pill Live via relay', liveHud === 'Live via relay', liveHud);
 
     // mobile racing geometry
-    const guestRace = await guest.cdp.eval<{ sw: number; cw: number; btn: number }>(`(() => {
+    const guestRace = await guest.cdp.eval<{ sw: number; cw: number; btn: number; loopback: boolean }>(`(() => {
       const b = document.querySelector('[data-qc="fire"]').getBoundingClientRect();
-      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, btn: Math.min(b.width, b.height) };
+      const loopback = performance.getEntriesByType('resource').every((e) => {
+        try { return new URL(e.name).hostname === '127.0.0.1'; } catch { return false; }
+      });
+      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, btn: Math.min(b.width, b.height), loopback };
     })()`);
     check('mobile: racing no overflow + touch target >= 44', guestRace.sw <= guestRace.cw && guestRace.btn >= 44, JSON.stringify(guestRace));
+    check('mobile: all subresources loopback only', guestRace.loopback === true, JSON.stringify(guestRace));
 
     // screenshots
     try {
@@ -331,6 +408,70 @@ async function main(): Promise<void> {
     await waitFor(host.cdp, `!document.getElementById('qmPreflight').hidden`, 5000, 'host preflight after cancel');
     check('cancel: returns to preflight', true);
 
+    // 8. Second match: requeue both, guest closes mid-race -> host wins by disconnect.
+    await host.cdp.eval(`document.getElementById('qmFind').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmQueue').hidden`, 8000, 'host queued again');
+    await guest.cdp.send('Emulation.setDeviceMetricsOverride', { width: 844, height: 390, deviceScaleFactor: 1, mobile: true });
+    await sleep(250);
+    await waitFor(guest.cdp, `document.getElementById('qmNewRival').disabled === false`, 12000, 'guest cooldown');
+    await guest.cdp.eval(`document.getElementById('qmNewRival').click()`);
+    await waitFor(guest.cdp, `!document.getElementById('qmQueue').hidden`, 8000, 'guest queued again');
+    const qGeo = await guest.cdp.eval<{ sw: number; cw: number; cancelH: number }>(`(() => {
+      const b = document.getElementById('qmCancel').getBoundingClientRect();
+      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, cancelH: b.height };
+    })()`);
+    check('mobile: queue no overflow + target >= 44 (844x390)', qGeo.sw <= qGeo.cw && qGeo.cancelH >= 44, JSON.stringify(qGeo));
+    await waitFor(host.cdp, racingExpr, 30000, 'host racing match 2');
+    await waitFor(guest.cdp, racingExpr, 12000, 'guest racing match 2');
+    await guest.cdp.send('Emulation.setDeviceMetricsOverride', { width: 568, height: 320, deviceScaleFactor: 1, mobile: true });
+    await sleep(300);
+    const r2Geo = await guest.cdp.eval<{ sw: number; cw: number; btn: number }>(`(() => {
+      const b = document.querySelector('[data-qc="fire"]').getBoundingClientRect();
+      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, btn: Math.min(b.width, b.height) };
+    })()`);
+    check('mobile: racing no overflow + touch target >= 44 (568x320)', r2Geo.sw <= r2Geo.cw && r2Geo.btn >= 44, JSON.stringify(r2Geo));
+    await guest.cdp.send('Page.navigate', { url: 'about:blank' });
+    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden`, 15000, 'host result disconnect');
+    const hostRes2 = await host.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
+    check('result: host wins when guest closes mid-race', hostRes2 === 'VICTORY|DISCONNECT', hostRes2);
+
+    // 9. Backend unavailable lane (mock relay mode stop): unavailable copy, TRY AGAIN, solo link, no stuck overlay.
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick` });
+    await waitFor(host.cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'down preflight');
+    await waitFor(host.cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay unavailable — try again'`, 12000, 'down relay unavailable');
+    const downUi = await host.cdp.eval<{ findText: string; findDisabled: boolean; solo: boolean; noDebug: boolean }>(`(() => {
+      const f = document.getElementById('qmFind');
+      const solo = Array.from(document.querySelectorAll('#qmPreflight a')).find((a) => a.textContent === 'SAIL SOLO');
+      const r = solo ? solo.getBoundingClientRect() : null;
+      return { findText: f.textContent, findDisabled: f.disabled, solo: !!solo && solo.getAttribute('href') === '/duel' && !!r && r.width > 0 && r.height > 0, noDebug: typeof window.__quickDebug === 'undefined' };
+    })()`);
+    check('unavailable: copy + TRY AGAIN enabled + SAIL SOLO link', downUi.findText === 'TRY AGAIN' && downUi.findDisabled === false && downUi.solo === true, JSON.stringify(downUi));
+    check('security: debug hook absent without ?debug=1', downUi.noDebug === true, JSON.stringify(downUi));
+    await host.cdp.eval(`document.getElementById('qmFind').click()`);
+    await sleep(1200);
+    const errUi = await host.cdp.eval<{ errorShown: boolean; queueHidden: boolean; retry: string; solo: boolean }>(`(() => {
+      const solo = Array.from(document.querySelectorAll('#qmError a')).find((a) => a.textContent === 'SAIL SOLO');
+      const r = solo ? solo.getBoundingClientRect() : null;
+      return {
+        errorShown: !document.getElementById('qmError').hidden,
+        queueHidden: document.getElementById('qmQueue').hidden,
+        retry: document.getElementById('qmErrorRetry').textContent,
+        solo: !!solo && solo.getAttribute('href') === '/duel' && !!r && r.width > 0,
+      };
+    })()`);
+    check('unavailable: TRY AGAIN shows retry error panel + solo links', errUi.errorShown && errUi.queueHidden && errUi.retry === 'TRY AGAIN' && errUi.solo === true, JSON.stringify(errUi));
+
+    // 10. No-WebGL2 boot fallback redirects to /mobile?reason=webgl2.
+    const fb = await startChrome(fallbackCdpPort, join(tmp, 'chrome-fallback'), 1280, 720, false, ['--disable-3d-apis', '--disable-webgl', '--disable-webgl2']);
+    fallbackChrome = fb.chrome;
+    opens.push(fb.cdp);
+    await fb.cdp.send('Page.navigate', { url: `${staticOrigin}/quick` });
+    await waitFor(fb.cdp, `location.pathname === '/mobile' && location.search.includes('reason=webgl2')`, 12000, 'webgl fallback to /mobile');
+    const fbUrl = await fb.cdp.eval<string>(`location.pathname + location.search`);
+    check('fallback: no WebGL2 redirects to /mobile?reason=webgl2', fbUrl === '/mobile?reason=webgl2', fbUrl);
+
+    check('console: no uncaught exceptions or console errors', browserErrors.length === 0, browserErrors.slice(0, 3).join(' | '));
+
     results.status = 'pass';
   } catch (err) {
     results.status = 'fail';
@@ -340,12 +481,15 @@ async function main(): Promise<void> {
     try {
       hostChrome?.kill('SIGKILL');
       guestChrome?.kill('SIGKILL');
+      fallbackChrome?.kill('SIGKILL');
       wrangler?.kill('SIGKILL');
     } catch {
       // ignore
     }
     try {
       server?.close();
+      downServer?.close();
+      mockServer?.close();
     } catch {
       // ignore
     }

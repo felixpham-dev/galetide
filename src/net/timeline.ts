@@ -53,7 +53,7 @@ export function computeClock(buf: SnapBuffer, nowMs: number, outcome: SnapOutcom
   let target = Math.min(base + EXTRAP_CAP_TICKS, estimatedNowTick, base + e - INTERP_DELAY_TICKS);
   if (outcome) target = Math.min(target, outcome.tick);
   if (target < oldest.tick && e < INTERP_DELAY_TICKS) target = oldest.tick;
-  const clamped = Math.max(oldest.tick, target);
+  const clamped = outcome ? Math.min(outcome.tick, Math.max(oldest.tick, target)) : Math.max(oldest.tick, target);
   const extrapTicks = Math.max(0, clamped - base);
   const mode: ClockTarget['mode'] = clamped > base ? 'extrapolate' : clamped === base ? 'hold' : 'interpolate';
   return { renderTick: clamped, estimatedNowTick, mode, extrapTicks, latestTick: base };
@@ -220,5 +220,7 @@ export function sampleTimeline(buf: SnapBuffer, tick: number): TimelineSample {
   const s0 = sampleShipPair(buf, tick, 0);
   const s1 = sampleShipPair(buf, tick, 1);
   const shells = sampleShells(buf, tick);
-  return { tick, ships: [s0.ship, s1.ship], shells, mode: s0.mode, extrapTicks: 0 };
+  const latestTick = buf.snaps[buf.snaps.length - 1]!.tick;
+  const extrapTicks = Math.max(0, Math.min(EXTRAP_CAP_TICKS, tick - latestTick));
+  return { tick, ships: [s0.ship, s1.ship], shells, mode: s0.mode, extrapTicks };
 }

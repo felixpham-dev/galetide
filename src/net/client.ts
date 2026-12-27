@@ -358,7 +358,10 @@ export class HostSession {
       out.snap = encodeSnapshot(this.state, this.tracker, this.cfg);
     }
     if (this.state.outcome !== null) {
+      // force a final snapshot before finish so the guest sees the authoritative outcome state
+      this.ticksSinceSnap = 0;
       this.drainEvents(this.state.tick, out.events);
+      out.snap = encodeSnapshot(this.state, this.tracker, this.cfg);
       const wire = pvpOutcomeWire(this.state.outcome)!;
       out.finish = { v: 1, t: 'ctrl', c: 'finish', winner: wire.winner, reason: wire.reason, tick: wire.tick };
       this.finishSent = true;
@@ -481,6 +484,7 @@ export class GuestSession {
   history: InputRecord[] = [];
   lastEvSeq = 0;
   predicted: { x: number; z: number; yaw: number; speed: number; throttle: number; rudder: number } | null = null;
+  predictedTick: number | null = null;
   offset: PredictionOffset = { x: 0, z: 0, yaw: 0, ttlMs: 0 };
   reefs: PvpState['reefs'];
   outcome: SnapOutcome | null = null;
@@ -514,30 +518,35 @@ export class GuestSession {
     const self = snap.ships[1];
     if (!this.predictSelf || self.dead) {
       this.predicted = { x: self.x, z: self.z, yaw: self.yaw, speed: self.speed, throttle: self.throttle, rudder: self.rudder };
+      this.predictedTick = snap.tick;
       this.offset = { x: 0, z: 0, yaw: 0, ttlMs: 0 };
       this.lastReconcile = { x: self.x, z: self.z, yaw: self.yaw, speed: self.speed, error: 0, action: 'none', replayed: 0 };
       return { accepted: true, reconcile: this.lastReconcile };
     }
     const pendingCount = this.history.filter((h) => h.seq > snap.ackIn).length;
     const ticksAhead = Math.min(6, pendingCount * 4);
+    const predTick = snap.tick + ticksAhead;
     const pred = replayPrediction(self, this.history, snap.ackIn, ticksAhead);
     const before = this.predicted;
-    const err = before ? poseError(before.x, before.z, before.yaw, pred.x, pred.z, pred.yaw) : 0;
+    let prevAdv: { x: number; z: number; yaw: number } | null = null;
+    if (before && this.predictedTick !== null) {
+      const delta = Math.max(0, Math.min(6, predTick - this.predictedTick));
+      const adv = replayPrediction(before, this.history, snap.ackIn, delta);
+      prevAdv = { x: adv.x, z: adv.z, yaw: adv.yaw };
+    }
+    const err = prevAdv ? poseError(prevAdv.x, prevAdv.z, prevAdv.yaw, pred.x, pred.z, pred.yaw) : 0;
     let action: ReconcileResult['action'] = 'none';
     if (err > PREDICT_SNAP) {
       action = 'snap';
       this.hardSnaps++;
       this.offset = { x: 0, z: 0, yaw: 0, ttlMs: 0 };
-    } else if (err > PREDICT_SMALL) {
+    } else if (err > PREDICT_SMALL && prevAdv) {
       action = 'blend';
-      // render-only offset: visual position stays near previous pose and decays over 100 ms.
-      const keep = before!;
-      const keepClock = computeClock(this.buf, recvMs, this.outcome);
-      const ahead = Math.max(1, Math.min(6, keepClock.estimatedNowTick - snap.tick));
-      const replayed = replayPrediction(self, this.history, snap.ackIn, ahead);
-      this.offset = { x: keep.x - replayed.x, z: keep.z - replayed.z, yaw: angleDiff(replayed.yaw, keep.yaw), ttlMs: PREDICT_BLEND_MS };
+      // render-only offset: keep the previous predicted pose at the same horizon, decay over 100 ms.
+      this.offset = { x: prevAdv.x - pred.x, z: prevAdv.z - pred.z, yaw: angleDiff(pred.yaw, prevAdv.yaw), ttlMs: PREDICT_BLEND_MS };
     }
     this.predicted = { x: pred.x, z: pred.z, yaw: pred.yaw, speed: pred.speed, throttle: self.throttle, rudder: self.rudder };
+    this.predictedTick = predTick;
     this.lastReconcile = { x: pred.x, z: pred.z, yaw: pred.yaw, speed: pred.speed, error: err, action, replayed: pred.replayed };
     void prev;
     return { accepted: true, reconcile: this.lastReconcile };
@@ -561,21 +570,17 @@ export class GuestSession {
     const clock = computeClock(this.buf, nowMs, this.outcome);
     const sampled = sampleTimeline(this.buf, clock.renderTick);
     let predictedSelf: GuestSample['predictedSelf'] = null;
-    if (this.predictSelf && this.predicted) {
+    if (this.predictSelf && this.predicted && !this.outcome && !latest.ships[1].dead) {
       // advance predicted self by local elapsed since last snapshot (bounded like timeline)
       const elapsed = Math.max(0, nowMs - this.buf.latestRecvMs);
       const est = clock.latestTick + Math.min(elapsed / (1000 / 60), 6);
-      const base = this.lastReconcile;
-      if (base) {
-        const ship = { ...this.predicted };
-        const ticks = Math.max(0, Math.min(6, Math.floor(est - clock.latestTick)));
-        if (ticks > 0) {
-          const last = this.history[this.history.length - 1];
-          if (last) for (let i = 0; i < ticks; i++) predictOneTick(ship, last, 1 / 60);
-        }
-        predictedSelf = ship;
-        void base;
+      const ship = { ...this.predicted };
+      const ticks = Math.max(0, Math.min(6, Math.floor(est - clock.latestTick)));
+      if (ticks > 0) {
+        const last = this.history[this.history.length - 1];
+        if (last) for (let i = 0; i < ticks; i++) predictOneTick(ship, last, 1 / 60);
       }
+      predictedSelf = ship;
     }
     // decay render-only blend offset
     if (this.offset.ttlMs > 0) {
