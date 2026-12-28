@@ -1659,6 +1659,14 @@ body[data-mode='run']:has(.duel-mode-tag:not([hidden]), .challenge-banner:not([h
   gap: 10px;
 }
 
+#duel-pause .actions a.secondary,#duel-result .actions a.secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  text-decoration: none;
+}
+
 #duel-result .actions .primary {
   flex: 1 0 100%;
 }

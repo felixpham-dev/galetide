@@ -2,11 +2,11 @@
 
 Sail a tall ship in a storm and out-gun your rival. Solo modes are a static Three.js site, no external assets, no accounts, free on Cloudflare Pages. The unlisted Broadside Quick Match (`/quick`) adds a 1v1 relay on Cloudflare Workers + Durable Objects, also within the $0 free tier.
 
-**Live:** https://galetide.pages.dev (root redirects to `/duel`)
+**Live:** https://galetide.pages.dev (root opens the Main Menu)
 
-## Play — Broadside Duel (default `/` → `/duel`)
+## Play — Main Menu, Broadside Duel & Storm Run
 
-The root URL opens Broadside Duel; Storm Run lives at `/run`. Phones and tablets load the game directly — `/duel` and `/run` are touch-first on coarse/touch devices (rotate to landscape to play), while desktop keeps keyboard + mouse. If WebGL2 or game boot fails, the page falls back to `/mobile` with a reason and a safe retry link back to the original `/duel`/`/run`/`/quick` URL. The site is also a PWA-lite installable app (manifest + self-generated icons, no service worker).
+The root URL opens the Main Menu: **Broadside Duel** (`/duel`), a locked **Quick Match** Coming Soon card, and **Storm Run** (`/run`) under **More ways to play**. The gear button opens Settings (sound volume/mute, quality, motion, shake, controls reference and privacy); settings are stored in the same `galetide.duel.*` keys solo uses and apply to `/duel` and `/run`; `/quick` currently reads the quality/motion preferences read-only. Phones and tablets load the game directly — `/duel` and `/run` are touch-first on coarse/touch devices (rotate to landscape to play), while desktop keeps keyboard + mouse. If WebGL2 or game boot fails, the page falls back to `/mobile` with a reason and a safe retry link back to the original `/duel`/`/run`/`/quick` URL. The site is also a PWA-lite installable app (manifest + self-generated icons, no service worker).
 
 ### Touch controls (phones / tablets)
 
@@ -60,7 +60,7 @@ Losing ends the run. **R** retries the current fight while sailing/counting down
 
 ### Broadside Quick Match (`/quick`, unlisted)
 
-`/quick` is a 1v1 unranked duel against a random stranger. It is unlisted for now: no link from `/duel`, `/run`, `/`, the manifest or 404 page until rollout. Match state lives only in memory on Cloudflare Durable Objects and in your browser; there are no accounts, chat, match history, analytics, ads or payments.
+`/quick` is a 1v1 unranked duel against a random stranger. It is unlisted for now: no link from `/duel`, `/run`, `/`, the menu, the manifest or 404 page until rollout. Match state lives only in memory on Cloudflare Durable Objects and in your browser; there are no accounts, chat, match history, analytics, ads or payments.
 
 - **Controls** — Desktop: W/S or Up/Down throttle, A/D or Left/Right rudder, F or Space tap fire, G or double-click double shot, Esc or Leave = concede. Touch: hold L / FWD / R, tap FIRE, tap DBL for a double shot, LEAVE = concede. **No pause online; leaving, hiding the tab or locking the screen concedes the duel** (a brief window blur warns first). Keep the screen on during a duel.
 - **Region** — your approximate region comes from the Cloudflare edge connection, is held in memory only (never stored or logged), and is used to prefer cross-region pairing. Your rival still receives your approximate region when matched; the preflight toggle only hides it on your screen. A true hide-from-rival option needs a protocol change before public release.
@@ -86,7 +86,7 @@ npm run check:smoke   # headless Chrome CDP lane suite (run "npm run build" firs
 npm run check:net     # pure net core + Worker hardening/logging tests
 npm run check:worker  # Worker/DO TypeScript check
 npm run check:quick-smoke  # local Wrangler + Chrome/CDP quick match + kill/mock lanes
-npm run build         # tsc --noEmit && vite builds → dist/ (index + duel/run/mobile + 404.html + manifest/icons + quick + buildHeaders → dist/_headers)
+npm run build         # tsc --noEmit && vite builds → dist/ (menu index + duel/run/mobile + 404.html + manifest/icons + quick + buildHeaders → dist/_headers)
 ```
 
 Quick Match local relay (optional; no Cloudflare account needed):
@@ -114,7 +114,7 @@ This deploys the static Pages site only. The Quick Match Worker (`workers/net`) 
 - Fixed 60 Hz sim: `src/sim/duel.ts` (Broadside Duel: kinematic sailing, broadside arc/lead/shells, damage/sink, AI FSM) and `src/sim/ladder.ts` (Storm Run stages/refits)
 - Procedural tall ships (`src/render/ship.ts`, `textures.ts`), pooled instanced-billboard FX (`src/render/fx.ts`), gameplay-neutral bloom (`src/render/postfx.ts`), sky/storm, ocean foam/SSS, storm wall, rain/lightning, WebAudio synth (no asset files)
 - `?low=1` forces the low-quality path (no bloom, reduced particles); `?desktop=1` is a legacy debug/snapshot flag; `?debug=1` exposes `window.__galetideDebug` snapshot/perf/fx/fxEvent hooks
-- PWA-lite: `public/manifest.webmanifest` (`start_url: /duel`, `display: standalone`) and self-generated PNG icons in `public/icons/` (192 / 512 / 512 maskable / apple-touch 180); no service worker, no external assets
+- PWA-lite: `public/manifest.webmanifest` (`start_url: /`, `display: standalone`) and self-generated PNG icons in `public/icons/` (192 / 512 / 512 maskable / apple-touch 180); no service worker, no external assets
 
 ## License
 

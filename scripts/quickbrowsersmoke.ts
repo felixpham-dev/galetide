@@ -613,16 +613,42 @@ async function main(): Promise<void> {
       return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, findH: b.height, findW: b.width };
     })()`);
     check('mobile: preflight no horizontal overflow (390x844)', guestGeo.sw <= guestGeo.cw, JSON.stringify(guestGeo));
+    const preMenu = await guest.cdp.eval<{ sw: number; cw: number; href: string | null; text: string; rectOk: boolean; hit: boolean; focusable: boolean }>(`(() => {
+      const a = Array.from(document.querySelectorAll('#qmPreflight a')).find((x) => x.textContent === 'MAIN MENU');
+      const r = a ? a.getBoundingClientRect() : null;
+      const el = r ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+      if (a instanceof HTMLElement) a.focus({ preventScroll: true });
+      const focusable = !!a && a.tabIndex >= 0 && document.activeElement === a;
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, href: a ? a.getAttribute('href') : null, text: a ? a.textContent : '', rectOk: !!r && r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= window.innerWidth, hit: !!a && (el === a || (el ? el.contains(a) : false)), focusable };
+    })()`);
+    check('quick nav: preflight MAIN MENU anchor visible/target >= 44/no overflow', preMenu.href === '/' && preMenu.text === 'MAIN MENU' && preMenu.rectOk && preMenu.hit && preMenu.sw <= preMenu.cw, JSON.stringify(preMenu));
+    check('quick nav: preflight MAIN MENU anchor focusable', preMenu.focusable === true, JSON.stringify(preMenu));
     check('mobile: primary target >= 44px', guestGeo.findH >= 44 && guestGeo.findW >= 44, JSON.stringify(guestGeo));
     for (const [vw, vh] of [[568, 320], [844, 390], [640, 280]] as const) {
       await guest.cdp.send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: true });
       await waitFor(guest.cdp, `window.innerWidth === ${vw} && (() => { const b = document.getElementById('qmFind').getBoundingClientRect(); return b.width > 0 && b.height > 0 && b.left >= 0 && b.right <= window.innerWidth && b.top >= 0 && b.bottom <= window.innerHeight; })()`, 4000, `viewport ${vw}x${vh}`);
-      const g = await guest.cdp.eval<{ sw: number; cw: number; findH: number; findW: number; hit: boolean; rectIn: boolean }>(`(() => {
+      const g = await guest.cdp.eval<{ sw: number; cw: number; findH: number; findW: number; hit: boolean; rectIn: boolean; mH: number; mW: number; mHit: boolean; mRectIn: boolean }>(`(() => {
         const b = document.getElementById('qmFind').getBoundingClientRect();
         const el = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
-        return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, findH: b.height, findW: b.width, hit: el === document.getElementById('qmFind') || (el ? el.contains(document.getElementById('qmFind')) : false), rectIn: b.left >= 0 && b.top >= 0 && b.right <= window.innerWidth && b.bottom <= window.innerHeight };
+        const ma = Array.from(document.querySelectorAll('#qmPreflight a')).find((a) => a.textContent === 'MAIN MENU');
+        const mr = ma ? ma.getBoundingClientRect() : null;
+        const mel = mr ? document.elementFromPoint(mr.left + mr.width / 2, mr.top + mr.height / 2) : null;
+        return {
+          sw: document.documentElement.scrollWidth,
+          cw: document.documentElement.clientWidth,
+          findH: b.height,
+          findW: b.width,
+          hit: el === document.getElementById('qmFind') || (el ? el.contains(document.getElementById('qmFind')) : false),
+          rectIn: b.left >= 0 && b.top >= 0 && b.right <= window.innerWidth && b.bottom <= window.innerHeight,
+          mH: mr ? mr.height : 0,
+          mW: mr ? mr.width : 0,
+          mHit: !!ma && !!mel && (mel === ma || mel.contains(ma)),
+          mRectIn: !!mr && mr.left >= 0 && mr.top >= 0 && mr.right <= window.innerWidth && mr.bottom <= window.innerHeight,
+        };
       })()`);
       check(`mobile: preflight no overflow + target >= 44 + visible inside viewport (${vw}x${vh})`, g.sw <= g.cw && g.findH >= 44 && g.findW >= 44 && g.hit && g.rectIn, JSON.stringify(g));
+      check(`mobile: preflight MAIN MENU target >= 44 + hit + inside viewport (${vw}x${vh})`, g.mH >= 44 && g.mW >= 44 && g.mHit && g.mRectIn, JSON.stringify(g));
     }
     await guest.cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await waitFor(guest.cdp, `window.innerWidth === 390`, 4000, 'viewport restored 390');
@@ -744,6 +770,26 @@ async function main(): Promise<void> {
     const rv = await host.cdp.eval<string>(`document.getElementById('qmResultRival').textContent`);
     check('result: rival region label', rv.startsWith('Rival · approx. ') || rv.includes('Unknown region'), rv);
     const seedTxt = await host.cdp.eval<string>(`document.getElementById('qmResultSeed').textContent`);
+    const resultMenu = await host.cdp.eval<{ href: string | null; text: string; visible: boolean; hit: boolean; inView: boolean; sw: number; cw: number; focusable: boolean }>(`(() => {
+      const a = Array.from(document.querySelectorAll('#qmResult a')).find((x) => x.textContent === 'MAIN MENU');
+      const r = a ? a.getBoundingClientRect() : null;
+      const el = r ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+      if (a instanceof HTMLElement) a.focus({ preventScroll: true });
+      const focusable = !!a && a.tabIndex >= 0 && document.activeElement === a;
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      return {
+        href: a ? a.getAttribute('href') : null,
+        text: a ? a.textContent : '',
+        visible: !!r && r.width >= 44 && r.height >= 44,
+        hit: !!a && !!el && (el === a || el.contains(a)),
+        inView: !!r && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight,
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+        focusable,
+      };
+    })()`);
+    check('quick nav: result MAIN MENU anchor visible/target >= 44 + hit + in viewport', resultMenu.href === '/' && resultMenu.text === 'MAIN MENU' && resultMenu.visible && resultMenu.hit && resultMenu.inView && resultMenu.sw <= resultMenu.cw, JSON.stringify(resultMenu));
+    check('quick nav: result MAIN MENU anchor focusable', resultMenu.focusable === true, JSON.stringify(resultMenu));
     check('result: seed shown', /^Seed \d+$/.test(seedTxt), seedTxt);
 
     // 7. Requeue cooldown 5 s -> FIND NEW RIVAL enabled -> queue -> CANCEL -> preflight.
@@ -813,6 +859,27 @@ async function main(): Promise<void> {
       };
     })()`);
     check('unavailable: TRY AGAIN shows retry error panel + solo links', errUi.errorShown && errUi.queueHidden && errUi.retry === 'TRY AGAIN' && errUi.solo === true, JSON.stringify(errUi));
+    const errMenu = await host.cdp.eval<{ href: string | null; text: string; leaveClear: boolean; visible: boolean; hit: boolean; inView: boolean; sw: number; cw: number; focusable: boolean }>(`(() => {
+      const a = Array.from(document.querySelectorAll('#qmError a')).find((x) => x.textContent === 'MAIN MENU');
+      const r = a ? a.getBoundingClientRect() : null;
+      const el = r ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+      if (a instanceof HTMLElement) a.focus({ preventScroll: true });
+      const focusable = !!a && a.tabIndex >= 0 && document.activeElement === a;
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      return {
+        href: a ? a.getAttribute('href') : null,
+        text: a ? a.textContent : '',
+        leaveClear: !document.getElementById('qmLeaveConfirm').textContent.includes('MAIN MENU'),
+        visible: !!r && r.width >= 44 && r.height >= 44,
+        hit: !!a && !!el && (el === a || el.contains(a)),
+        inView: !!r && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight,
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+        focusable,
+      };
+    })()`);
+    check('quick nav: error MAIN MENU anchor visible/target >= 44 + hit + in viewport + no link in leave confirm', errMenu.href === '/' && errMenu.text === 'MAIN MENU' && errMenu.leaveClear && errMenu.visible && errMenu.hit && errMenu.inView && errMenu.sw <= errMenu.cw, JSON.stringify(errMenu));
+    check('quick nav: error MAIN MENU anchor focusable', errMenu.focusable === true, JSON.stringify(errMenu));
 
     // 9b. Kill-switch + lifecycle lanes against the controllable mock relay.
     mockMode = 'on';

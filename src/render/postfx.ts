@@ -9,6 +9,7 @@ import { CopyShader } from 'three/addons/shaders/CopyShader.js';
 import { VFX_CUE_CAPS, type VfxCues } from './vfxCues.ts';
 import { SOFT_FX_LAYER } from './softDepth.ts';
 import type { FxSystem } from './fx.ts';
+import { floatColorBuffersSupported } from '../sim/postfxSupport.ts';
 
 const baseBloomStrength = 0.42;
 const bloomSpikeGain = 0.55;
@@ -144,10 +145,7 @@ class SoftScenePass extends Pass {
 
 /** HDR composer targets need float or half-float color-buffer support. */
 export function postfxSupported(renderer: THREE.WebGLRenderer): boolean {
-  return (
-    renderer.extensions.has('EXT_color_buffer_float') ||
-    renderer.extensions.has('EXT_color_buffer_half_float')
-  );
+  return floatColorBuffersSupported((name) => renderer.extensions.has(name));
 }
 
 export interface SoftInfo {

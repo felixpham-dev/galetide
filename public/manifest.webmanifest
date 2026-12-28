@@ -1,8 +1,8 @@
 {
-  "name": "GALETIDE — Broadside Duel",
+  "name": "GALETIDE",
   "short_name": "GALETIDE",
   "description": "Storm-ocean tall-ship duels and the three-fight Storm Run.",
-  "start_url": "/duel",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "background_color": "#0a1219",

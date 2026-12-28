@@ -5052,9 +5052,9 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   }
   ok(
     !!manifest &&
-      manifest.name === 'GALETIDE — Broadside Duel' &&
+      manifest.name === 'GALETIDE' &&
       manifest.short_name === 'GALETIDE' &&
-      manifest.start_url === '/duel' &&
+      manifest.start_url === '/' &&
       manifest.scope === '/' &&
       manifest.display === 'standalone' &&
       manifest.background_color === '#0a1219' &&
@@ -5126,10 +5126,13 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     'M5 boot/init failure wiring maps webgl2/load/init and suppresses double redirect',
   );
   ok(
-    indexHtml.includes('http-equiv="refresh" content="0; url=/duel"') &&
-      indexHtml.includes("location.replace('/duel' + location.search + location.hash)") &&
-      indexHtml.includes('href="/duel"'),
-    'M5 index redirect preserves query and hash',
+    !indexHtml.includes('http-equiv="refresh"') &&
+      !/location\.replace\(/.test(indexHtml) &&
+      /<link\b(?=[^>]*\brel=["']canonical["'])(?=[^>]*\bhref=["']\/["'])[^>]*>/i.test(indexHtml) &&
+      indexHtml.includes('id="menu-duel-link"') &&
+      indexHtml.includes('href="/duel"') &&
+      indexHtml.includes('href="/run"'),
+    'M5 index is the landing menu (no redirect; /duel and /run links)',
   );
   ok(
     pages.every(
@@ -6577,6 +6580,329 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(!/console\./.test(readFileSync(new URL(entry.name, workerDir), 'utf8')), `O5 worker: ${entry.name} no console`);
   }
   ok(/console\.log/.test(read('workers/net/src/obs.ts')), 'O5 worker: obs.ts owns console.log');
+}
+
+
+// --- MN0 landing menu, unified settings & MAIN MENU links ---
+{
+  const read = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+  const indexHtml = read('index.html');
+  const menuMain = read('src/menuMain.ts');
+  const menuCss = read('src/menu.css');
+  const duelHtml = read('duel.html');
+  const runHtml = read('run.html');
+  const quickHtml = read('quick.html');
+  const notFoundHtml = read('public/404.html');
+  const manifestText = read('public/manifest.webmanifest');
+  const postfx = read('src/render/postfx.ts');
+  const postfxSupport = read('src/sim/postfxSupport.ts');
+  const stylesCss = read('src/styles.css');
+  const readme = read('README.md');
+
+  ok(!indexHtml.includes('http-equiv="refresh"') && !/location\.replace\(/.test(indexHtml), 'MN0 menu: index has no redirect');
+  ok(/<link\b(?=[^>]*\brel=["']canonical["'])(?=[^>]*\bhref=["']\/["'])[^>]*>/i.test(indexHtml) && /<title>[^<]*GALETIDE[^<]*<\/title>/.test(indexHtml), 'MN0 menu: canonical / and title');
+  {
+    const scriptTags = [...indexHtml.matchAll(/<script\b([^>]*)>/gi)];
+    ok(
+      scriptTags.length === 1 &&
+        /\btype="module"/.test(scriptTags[0]?.[1] ?? '') &&
+        /\bsrc="\/src\/menuMain\.ts"/.test(scriptTags[0]?.[1] ?? ''),
+      'MN0 menu: single external module script',
+    );
+  }
+  ok(!/<style\b/i.test(indexHtml) && !/\sstyle=/.test(indexHtml) && !/\son[a-z]+\s*=/.test(indexHtml), 'MN0 menu: no inline style or handlers');
+  ok(indexHtml.includes('id="menu-duel-link"') && indexHtml.includes('href="/duel"') && indexHtml.includes('BROADSIDE DUEL') && indexHtml.includes('PLAY DUEL'), 'MN0 menu: Duel card link');
+  {
+    const start = indexHtml.indexOf('id="menu-quick-card"');
+    const end = indexHtml.indexOf('</div>', start);
+    const card = start >= 0 && end > start ? indexHtml.slice(start, end + 6) : '';
+    ok(
+      card.includes('aria-disabled="true"') &&
+        card.includes('QUICK MATCH') &&
+        card.includes('COMING SOON') &&
+        !/<a\b|<button\b|href=/i.test(card),
+      'MN0 menu: Quick Match card is locked non-interactive Coming Soon',
+    );
+  }
+  {
+    const start = indexHtml.indexOf('<details id="menu-more"');
+    const end = indexHtml.indexOf('</details>', start);
+    const more = start >= 0 && end > start ? indexHtml.slice(start, end + 10) : '';
+    ok(
+      start >= 0 &&
+        !/<details id="menu-more"[^>]*\bopen\b/.test(indexHtml) &&
+        /<details id="menu-more"[^>]*>\s*<summary>More ways to play<\/summary>/.test(indexHtml) &&
+        more.includes('id="menu-run-link"') &&
+        more.includes('href="/run"') &&
+        more.includes('STORM RUN') &&
+        more.includes('START STORM RUN'),
+      'MN0 menu: More ways native details closed by default with Storm Run link',
+    );
+  }
+  ok(
+    indexHtml.includes('id="menu-settings-btn"') &&
+      indexHtml.includes('aria-label="Settings"') &&
+      indexHtml.includes('aria-haspopup="dialog"') &&
+      indexHtml.includes('aria-controls="menu-settings"'),
+    'MN0 menu: gear Settings button wired',
+  );
+  ok(
+    indexHtml.includes('No accounts · No ads · No tracking') &&
+      indexHtml.includes('id="menu-privacy-btn"') &&
+      indexHtml.includes('>Privacy</button>'),
+    'MN0 menu: footer trust line + Privacy opener',
+  );
+  ok(
+    indexHtml.includes('<dialog id="menu-settings"') &&
+      indexHtml.includes('aria-labelledby="menu-settings-title"') &&
+      indexHtml.includes('aria-modal="true"') &&
+      indexHtml.includes('id="menu-settings-title"') &&
+      indexHtml.includes('id="menu-settings-close"') &&
+      indexHtml.includes('id="menu-settings-done"'),
+    'MN0 settings: native dialog + close/done controls',
+  );
+  {
+    const sound = indexHtml.indexOf('id="menu-sound-title"');
+    const display = indexHtml.indexOf('id="menu-display-title"');
+    const controls = indexHtml.indexOf('id="menu-controls-title"');
+    const privacy = indexHtml.indexOf('id="menu-privacy-title"');
+    ok(sound > 0 && sound < display && display < controls && controls < privacy, 'MN0 settings: section order Sound→Display→Controls→Privacy');
+  }
+  ok(
+    /<input\s+id="menu-sound-range"[^>]*type="range"[^>]*min="0"[^>]*max="100"[^>]*step="5"[^>]*value="55"/.test(indexHtml) &&
+      indexHtml.includes('id="menu-sound-value"') &&
+      indexHtml.includes('id="menu-sound-mute"') &&
+      indexHtml.includes('aria-label="Sound volume"') &&
+      indexHtml.includes('aria-label="Mute sound"'),
+    'MN0 settings: sound volume slider + mute control defaults',
+  );
+  for (const [group, label, ids, labels] of [
+    ['quality', 'Quality', ['auto', 'high', 'medium', 'low'], ['AUTO', 'HIGH', 'MED', 'LOW']],
+    ['motion', 'Motion', ['auto', 'reduce', 'full'], ['AUTO', 'REDUCE', 'FULL']],
+    ['shake', 'Shake', ['off', 'low', 'full'], ['OFF', 'LOW', 'FULL']],
+  ] as const) {
+    ok(
+      indexHtml.includes(`aria-labelledby="menu-${group}-label"`) &&
+        indexHtml.includes(`id="menu-${group}-label">${label.toUpperCase()}</span>`) &&
+        ids.every((id, i) => indexHtml.includes(`id="menu-${group}-${id}"`) && indexHtml.includes(`>${labels[i]}</button>`)),
+      `MN0 settings: ${label} segmented options`,
+    );
+  }
+  ok(
+    indexHtml.includes('data-scheme="keyboard"') &&
+      indexHtml.includes('data-scheme="touch"') &&
+      indexHtml.includes('W/S or ↑/↓') &&
+      indexHtml.includes('STEER') &&
+      /Quick Match controls will be listed here when it opens/.test(indexHtml),
+    'MN0 settings: Controls reference keyboard/touch + Quick note',
+  );
+  ok(
+    /No accounts, no ads, no analytics\./.test(indexHtml) &&
+      indexHtml.includes('relayed by Cloudflare') &&
+      indexHtml.includes('approximate country/region'),
+    'MN0 settings: Privacy copy',
+  );
+  for (const [name, src] of [
+    ['index.html', indexHtml],
+    ['src/menuMain.ts', menuMain],
+    ['src/menu.css', menuCss],
+    ['duel.html', duelHtml],
+    ['run.html', runHtml],
+    ['public/404.html', notFoundHtml],
+    ['public/manifest.webmanifest', manifestText],
+  ] as const) {
+    ok(!/\/quick\b/.test(src), `MN0 unlisted: ${name} does not expose /quick`);
+  }
+  ok(!/\]\(\/quick\b|(?:href|src)\s*=\s*["']\/quick\b/.test(readme), 'MN0 unlisted: README has no clickable /quick link');
+  for (const [name, src] of [
+    ['index.html', indexHtml],
+    ['src/menuMain.ts', menuMain],
+    ['src/menu.css', menuCss],
+  ] as const) {
+    ok(
+      !/(?:src|href)\s*=\s*["']https?:\/\//i.test(src) &&
+        !/url\(\s*["']?https?:\/\//i.test(src) &&
+        !/(?:src|href)\s*=\s*["']\/\//i.test(src) &&
+        !/url\(\s*["']?\/\//i.test(src) &&
+        !/@import\s+(?:url\()?["']?\/\//i.test(src) &&
+        !/https?:\/\/[^\s'"`]+/.test(name === 'index.html' ? src.replace(/href="data:[^"]*"/g, '') : src),
+      `MN0 assets: ${name} has no external URLs`,
+    );
+  }
+  ok(
+    /import ['"]\.\/menu\.css['"]/.test(menuMain) &&
+      menuMain.includes("from './sim/duelSettings.ts'") &&
+      menuMain.includes("from './sim/postfxSupport.ts'") &&
+      !/deviceGate/.test(menuMain) &&
+      !/from ['"](?:three|\.\/(?:audio|duelMain|quickMain|quick\/|render\/|scene|net\/|styles))/.test(menuMain) &&
+      !/\b(?:THREE|GameView|WebGLRenderer)\b/.test(menuMain),
+    'MN0 bundle: menu imports only lightweight shared modules + CSS',
+  );
+  {
+    const lum = (hex: string): number => {
+      const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    };
+    const ratio = (a: string, b: string): number => {
+      const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    ok(
+      ratio('#e8f2f8', '#0a1219') >= 7 &&
+        ratio('#9db4c4', '#0a1219') >= 4.5 &&
+        ratio('#c8d8e2', '#081016') >= 4.5 &&
+        ratio('#041018', '#4fc9dc') >= 4.5 &&
+        ratio('#b7c9d5', '#0e202c') >= 4.5 &&
+        ratio('#6fe3f2', '#0a1219') >= 4.5,
+      'MN0 contrast: palette pairs meet WCAG AA (luminance ratio)',
+    );
+  }
+  ok(
+    /aria-label[\s\S]{0,80}Unmute sound|Unmute sound/.test(menuMain) &&
+      menuMain.includes('showModal()') &&
+      menuMain.includes('menu-dialog-open') &&
+      menuMain.includes('highPostfxSupported()') &&
+      menuMain.includes("matchMedia('(pointer: coarse)')") &&
+      menuMain.includes('touch-input') &&
+      menuMain.includes('effectiveReduceMotion') &&
+      menuMain.includes('aria-valuetext') &&
+      menuMain.includes('prefers-reduced-motion: reduce'),
+    'MN0 menuMain: dialog/touch/motion/capability wiring',
+  );
+  ok(
+    !/console\./.test(menuMain) &&
+      !/innerHTML/.test(menuMain) &&
+      !/\bfetch\s*\(/.test(menuMain) &&
+      !/WebSocket|AudioContext/.test(menuMain) &&
+      !/localStorage\.(?:clear|removeItem)/.test(menuMain),
+    'MN0 menuMain: no console/innerHTML/network/audio/clear',
+  );
+  ok(
+    /parseQualityPref/.test(menuMain) &&
+      /encodeQualityPref/.test(menuMain) &&
+      /clampQualityPref/.test(menuMain) &&
+      /parseMotionPref/.test(menuMain) &&
+      /encodeMotionPref/.test(menuMain) &&
+      /parseShakePref/.test(menuMain) &&
+      /encodeShakePref/.test(menuMain) &&
+      /parseSoundVolume/.test(menuMain) &&
+      /encodeSoundVolume/.test(menuMain) &&
+      /parseMuted/.test(menuMain) &&
+      /encodeMuted/.test(menuMain) &&
+      /DUEL_QUALITY_KEY/.test(menuMain) &&
+      /DUEL_MOTION_KEY/.test(menuMain) &&
+      /DUEL_SHAKE_KEY/.test(menuMain) &&
+      /DUEL_SOUND_KEY/.test(menuMain) &&
+      /DUEL_MUTE_KEY/.test(menuMain) &&
+      !/DUEL_CASUAL_KEY|DUEL_ONBOARDED_KEY|galetide\.duel\./.test(menuMain),
+    'MN0 settings: menu uses existing duelSettings encoders/keys only',
+  );
+  ok(
+    menuCss.includes('prefers-reduced-motion: reduce') &&
+      menuCss.includes("[data-motion='reduce']") &&
+      menuCss.includes('env(safe-area-inset-top)') &&
+      menuCss.includes('env(safe-area-inset-bottom)') &&
+      menuCss.includes('env(safe-area-inset-left)') &&
+      menuCss.includes('env(safe-area-inset-right)') &&
+      menuCss.includes(':focus-visible') &&
+      !/outline:\s*none/.test(menuCss) &&
+      menuCss.includes('@media (max-width: 720px)') &&
+      menuCss.includes('::backdrop') &&
+      !/@import\b/.test(menuCss),
+    'MN0 menuCSS: responsive/safe-area/focus/reduced-motion/backdrop',
+  );
+  ok(
+    postfxSupport.includes('export function floatColorBuffersSupported') &&
+      postfxSupport.includes("'EXT_color_buffer_float'") &&
+      postfxSupport.includes("'EXT_color_buffer_half_float'"),
+    'MN0 capability: pure float color buffer predicate exists',
+  );
+  ok(
+    postfxSupport.includes('export function highPostfxSupported') &&
+      /highPostfxSupported[\s\S]{0,500}floatColorBuffersSupported/.test(postfxSupport) &&
+      /WEBGL_lose_context/.test(postfxSupport) &&
+      /postfxSupported[\s\S]{0,200}floatColorBuffersSupported/.test(postfx),
+    'MN0 capability: shared predicate + raw WebGL2 probe releases context (no Three)',
+  );
+  {
+    let predicate: ((has: (name: string) => boolean) => boolean) | null = null;
+    try {
+      const mod = (await import('../src/sim/postfxSupport.ts')) as {
+        floatColorBuffersSupported?: (has: (name: string) => boolean) => boolean;
+      };
+      predicate = mod.floatColorBuffersSupported ?? null;
+    } catch {
+      predicate = null;
+    }
+    ok(
+      typeof predicate === 'function' &&
+        predicate(() => false) === false &&
+        predicate((name) => name === 'EXT_color_buffer_float') === true &&
+        predicate((name) => name === 'EXT_color_buffer_half_float') === true &&
+        predicate((name) => name === 'EXT_color_buffer_float' || name === 'EXT_color_buffer_half_float') === true,
+      'MN0 capability: floatColorBuffersSupported truth table',
+    );
+  }
+  for (const [name, html] of [
+    ['duel.html', duelHtml],
+    ['run.html', runHtml],
+  ] as const) {
+    const pauseStart = html.indexOf('id="duel-pause"');
+    const pauseActionsEnd = html.indexOf('id="pause-settings"', pauseStart);
+    const pauseActions = pauseStart >= 0 && pauseActionsEnd > pauseStart ? html.slice(pauseStart, pauseActionsEnd) : '';
+    ok(
+      /<a id="duel-pause-menu-link" class="secondary" href="\/">MAIN MENU<\/a>/.test(pauseActions) &&
+        pauseActions.indexOf('id="resume-btn"') >= 0 &&
+        pauseActions.indexOf('id="resume-btn"') < pauseActions.indexOf('duel-pause-menu-link'),
+      `MN0 nav: ${name} Pause MAIN MENU anchor after resume`,
+    );
+    const resultStart = html.indexOf('id="duel-result"');
+    const resultEnd = html.indexOf('id="rotate-overlay"', resultStart);
+    const result = resultStart >= 0 && resultEnd > resultStart ? html.slice(resultStart, resultEnd) : '';
+    ok(
+      /<a id="result-menu-link" class="secondary" href="\/">MAIN MENU<\/a>/.test(result) &&
+        result.indexOf('id="postcard-btn"') >= 0 &&
+        result.indexOf('id="postcard-btn"') < result.indexOf('result-menu-link') &&
+        result.indexOf('result-menu-link') < result.indexOf('id="run-offer"') &&
+        result.includes('<a id="duel-run-link" href="/run">'),
+      `MN0 nav: ${name} Result MAIN MENU anchor after postcard, run link intact`,
+    );
+  }
+  ok(
+    /#duel-pause \.actions a\.secondary,#duel-result \.actions a\.secondary\s*\{[^}]*display: inline-flex;[^}]*min-height: 44px;[^}]*text-decoration: none;/.test(stylesCss),
+    'MN0 nav: solo anchor .secondary display + 44px target rule',
+  );
+  {
+    const panel = (id: string): string => {
+      const start = quickHtml.indexOf(`id="${id}"`);
+      const end = quickHtml.indexOf('</section>', start);
+      return start >= 0 && end > start ? quickHtml.slice(start, end) : '';
+    };
+    for (const id of ['qmPreflight', 'qmResult', 'qmError']) {
+      const body = panel(id);
+      ok(
+        /<a class="qm-btn" href="\/">MAIN MENU<\/a>/.test(body) &&
+          body.includes('SAIL SOLO') &&
+          body.lastIndexOf('MAIN MENU') > body.lastIndexOf('SAIL SOLO'),
+        `MN0 nav: quick ${id} MAIN MENU anchor after SAIL SOLO`,
+      );
+    }
+    ok(!panel('qmLeaveConfirm').includes('MAIN MENU'), 'MN0 nav: quick leave confirm has no MAIN MENU link');
+  }
+  ok(
+    /<a\b[^>]*href="\/"[^>]*>Main Menu<\/a>/.test(notFoundHtml) &&
+      notFoundHtml.includes('href="/duel"') &&
+      notFoundHtml.includes('href="/run"') &&
+      !notFoundHtml.includes('/quick'),
+    'MN0 404: Main Menu + Duel + Storm Run links, no /quick',
+  );
+  ok(
+    /Main Menu/.test(readme) &&
+      /start_url: \//.test(readme) &&
+      /no link from[^\n]*menu/i.test(readme) &&
+      !/root redirects to `\/duel`/.test(readme),
+    'MN0 README: menu entry, start_url and unlisted policy documented',
+  );
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

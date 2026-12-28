@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DEFAULT_DIST = join(REPO_ROOT, 'dist');
@@ -30,7 +31,7 @@ type ProfileName =
   | 'tablet'
   | 'tablet-landscape'
   | 'desktop';
-type LaneKind = 'game' | 'notice' | 'fallback';
+type LaneKind = 'game' | 'notice' | 'fallback' | 'menu';
 type M1Scenario =
   | 'layout'
   | 'duel-touch'
@@ -70,6 +71,12 @@ type M1Scenario =
   | 'm5-onboarding-help'
   | 'm5-run-touch-help'
   | 'm5-pwa-mobile'
+  | 'menu-desktop'
+  | 'menu-mobile'
+  | 'menu-storage-fail'
+  | 'menu-canhigh-false'
+  | 'menu-low-override'
+  | 'menu-malformed'
   | 'm6-casual-layout'
   | 'm6-a11y'
   | 'm6-coach-stages'
@@ -325,6 +332,16 @@ const NO_WEBGL2_SCRIPT = `(() => {
     };
   } catch {}
 })()`;
+const MENU_WRITE_SPY_SCRIPT = `(() => {
+  try {
+    const orig = Storage.prototype.setItem;
+    window.__menuBootWrites = [];
+    Storage.prototype.setItem = function (k, v) {
+      window.__menuBootWrites.push([String(k), String(v)]);
+      return orig.call(this, k, v);
+    };
+  } catch {}
+})();`;
 const MUTATION_OBSERVER_FAIL_SCRIPT = `(() => {
   try {
     window.MutationObserver = function () {
@@ -708,13 +725,74 @@ const LANES: LaneSpec[] = [
     scenario: 'm5-mobile-entry',
   },
   {
-    name: 'm5-root-entry',
-    kind: 'game',
-    profile: 'phone-ios',
-    path: `/?debug=1&seed=${SEED}`,
-    expectPath: '/duel',
-    screenshot: 'm5-root-entry-844x390.png',
-    scenario: 'm5-mobile-entry',
+    name: 'm5-menu-desktop',
+    kind: 'menu',
+    profile: 'desktop',
+    path: '/',
+    expectPath: '/',
+    screenshot: 'm5-menu-desktop-1280x720.png',
+    preScript: MENU_WRITE_SPY_SCRIPT,
+    scenario: 'menu-desktop',
+  },
+  {
+    name: 'm5-menu-mobile',
+    kind: 'menu',
+    profile: 'phone',
+    path: '/',
+    expectPath: '/',
+    screenshot: 'm5-menu-mobile-390x844.png',
+    preScript: MENU_WRITE_SPY_SCRIPT,
+    scenario: 'menu-mobile',
+  },
+  {
+    name: 'm5-menu-storage-fail',
+    kind: 'menu',
+    profile: 'desktop',
+    path: '/',
+    expectPath: '/',
+    screenshot: 'm5-menu-storage-fail-1280x720.png',
+    preScript: `(() => {
+      const fail = () => { throw new Error('storage blocked'); };
+      try { Storage.prototype.getItem = fail; Storage.prototype.setItem = fail; Storage.prototype.removeItem = fail; } catch {}
+    })()`,
+    scenario: 'menu-storage-fail',
+  },
+  {
+    name: 'm5-menu-canhigh-false',
+    kind: 'menu',
+    profile: 'desktop',
+    path: '/',
+    expectPath: '/',
+    screenshot: 'm5-menu-canhigh-false-1280x720.png',
+    preScript: `try { localStorage.setItem('galetide.duel.quality.v1', 'high'); } catch {}\n${MENU_WRITE_SPY_SCRIPT}\n${NO_HDR_SCRIPT}`,
+    scenario: 'menu-canhigh-false',
+  },
+  {
+    name: 'm5-menu-low-override',
+    kind: 'menu',
+    profile: 'desktop',
+    path: '/?low=1',
+    expectPath: '/',
+    screenshot: 'm5-menu-low-override-1280x720.png',
+    preScript: `try { localStorage.setItem('galetide.duel.quality.v1', 'medium'); } catch {}\n${MENU_WRITE_SPY_SCRIPT}`,
+    scenario: 'menu-low-override',
+  },
+  {
+    name: 'm5-menu-malformed',
+    kind: 'menu',
+    profile: 'desktop',
+    path: '/',
+    expectPath: '/',
+    screenshot: 'm5-menu-malformed-1280x720.png',
+    preScript: `try {
+      localStorage.setItem('galetide.duel.quality.v1', 'bogus');
+      localStorage.setItem('galetide.duel.motion.v1', 'reduce');
+      localStorage.setItem('galetide.duel.shake.v1', '50');
+      localStorage.setItem('galetide.duel.sound.v1', '999');
+      localStorage.setItem('galetide.duel.mute.v1', '1');
+    } catch {}
+${MENU_WRITE_SPY_SCRIPT}`,
+    scenario: 'menu-malformed',
   },
   {
     name: 'm5-tablet-entry',
@@ -981,6 +1059,7 @@ interface ServerRequest {
 
 interface StaticServer {
   origin: string;
+  distDir: string;
   beginLane: () => ServerRequest[];
   close: () => Promise<void>;
 }
@@ -1375,6 +1454,7 @@ async function startStaticServer(distDir: string): Promise<StaticServer> {
   }
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    distDir,
     beginLane: () => {
       current = [];
       return current;
@@ -2268,6 +2348,17 @@ async function keyboardDownUp(
   vk: number,
   holdMs = 40,
 ): Promise<void> {
+  if (code === 'Enter') {
+    await cdp.send(
+      'Input.dispatchKeyEvent',
+      { type: 'keyDown', code, key, text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk },
+      sessionId,
+      5000,
+    );
+    await delay(holdMs);
+    await dispatchKey(cdp, sessionId, 'keyUp', code, key, vk);
+    return;
+  }
   await dispatchKey(cdp, sessionId, 'keyDown', code, key, vk);
   await delay(holdMs);
   await dispatchKey(cdp, sessionId, 'keyUp', code, key, vk);
@@ -3126,6 +3217,814 @@ interface ScenarioResult {
   screenshotHeight?: number;
 }
 
+// --- MN0 landing menu scenario helpers --------------------------------------
+
+interface MenuSettingsState {
+  open: boolean;
+  modal: boolean;
+  activeId: string;
+  activeInDialog: boolean;
+  lock: boolean;
+  quality: { auto: boolean; high: boolean; medium: boolean; low: boolean };
+  qualityDisabled: { auto: boolean; high: boolean; medium: boolean; low: boolean };
+  motion: { auto: boolean; reduce: boolean; full: boolean };
+  shake: { off: boolean; low: boolean; full: boolean };
+  volume: string;
+  valueText: string;
+  valueAttr: string;
+  muteText: string;
+  muteLabel: string;
+  mutePressed: boolean;
+  hasCasual: boolean;
+  sectionOrder: string[];
+  storage: Record<string, string | null> | null;
+  writes: Array<[string, string]>;
+}
+
+interface MenuDialogGeom {
+  open: boolean;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+  vw: number;
+  vh: number;
+  sw: number;
+  cw: number;
+  radiusTop: number;
+  bodyScrollHeight: number;
+  bodyClientHeight: number;
+  doneVisible: boolean;
+  doneHit: boolean;
+  lock: boolean;
+}
+
+interface MenuLayoutInfo {
+  sw: number;
+  cw: number;
+  vw: number;
+  vh: number;
+  gear: { w: number; h: number; left: number; top: number; right: number; bottom: number };
+  duel: { top: number; left: number; width: number; height: number; bottom: number };
+  quick: { top: number; left: number; width: number; height: number; bottom: number };
+  summary: { w: number; h: number };
+  privacy: { w: number; h: number };
+  minW: number;
+  minH: number;
+  smallTargets: string[];
+}
+
+const MENU_SETTINGS_EXPR = `(() => {
+  const d = document.getElementById('menu-settings');
+  const pressed = (id) => {
+    const el = document.getElementById(id);
+    return !!el && el.getAttribute('aria-pressed') === 'true';
+  };
+  const disabled = (id) => {
+    const el = document.getElementById(id);
+    return el instanceof HTMLButtonElement ? el.disabled : true;
+  };
+  const a = document.activeElement;
+  let storage = {};
+  try {
+    for (const k of ['quality', 'motion', 'shake', 'sound', 'mute', 'casual', 'onboarded']) {
+      storage['galetide.duel.' + k + '.v1'] = localStorage.getItem('galetide.duel.' + k + '.v1');
+    }
+  } catch {
+    storage = null;
+  }
+  const range = document.getElementById('menu-sound-range');
+  const mute = document.getElementById('menu-sound-mute');
+  const value = document.getElementById('menu-sound-value');
+  return {
+    open: !!d && d.open === true,
+    modal: !!d && d.matches(':modal'),
+    activeId: a && a.id ? a.id : '',
+    activeInDialog: !!d && !!a && d.contains(a),
+    lock: document.documentElement.classList.contains('menu-dialog-open'),
+    quality: { auto: pressed('menu-quality-auto'), high: pressed('menu-quality-high'), medium: pressed('menu-quality-medium'), low: pressed('menu-quality-low') },
+    qualityDisabled: { auto: disabled('menu-quality-auto'), high: disabled('menu-quality-high'), medium: disabled('menu-quality-medium'), low: disabled('menu-quality-low') },
+    motion: { auto: pressed('menu-motion-auto'), reduce: pressed('menu-motion-reduce'), full: pressed('menu-motion-full') },
+    shake: { off: pressed('menu-shake-off'), low: pressed('menu-shake-low'), full: pressed('menu-shake-full') },
+    volume: range instanceof HTMLInputElement ? range.value : '',
+    valueText: value ? value.textContent || '' : '',
+    valueAttr: range ? range.getAttribute('aria-valuetext') || '' : '',
+    muteText: mute ? mute.textContent || '' : '',
+    muteLabel: mute ? mute.getAttribute('aria-label') || '' : '',
+    mutePressed: pressed('menu-sound-mute'),
+    hasCasual: !!d && Array.from(d.querySelectorAll('button')).some((b) => /casual/i.test(b.textContent || '')),
+    sectionOrder: d ? Array.from(d.querySelectorAll('.menu-section h3')).map((e) => e.id) : [],
+    storage,
+    writes: Array.isArray(window.__menuWrites) ? window.__menuWrites : [],
+  };
+})()`;
+
+async function menuWaitReady(cdp: CdpClient, sessionId: string): Promise<boolean> {
+  for (let i = 0; i < 80; i++) {
+    const ready = await tryEvaluate<boolean>(
+      cdp,
+      sessionId,
+      "document.readyState === 'complete' && !!document.getElementById('menu-settings-btn')",
+    );
+    if (ready) return true;
+    await delay(100);
+  }
+  return false;
+}
+
+async function menuReload(cdp: CdpClient, sessionId: string): Promise<boolean> {
+  await evaluate(cdp, sessionId, 'window.__menuReloadMarker = 1');
+  await cdp.send('Page.reload', { ignoreCache: true }, sessionId, 10000);
+  for (let i = 0; i < 80; i++) {
+    const ready = await tryEvaluate<boolean>(
+      cdp,
+      sessionId,
+      "typeof window.__menuReloadMarker === 'undefined' && document.readyState === 'complete' && !!document.getElementById('menu-settings-btn')",
+    );
+    if (ready) return true;
+    await delay(100);
+  }
+  return false;
+}
+
+async function menuReadSettings(cdp: CdpClient, sessionId: string): Promise<MenuSettingsState | null> {
+  return tryEvaluate<MenuSettingsState>(cdp, sessionId, MENU_SETTINGS_EXPR);
+}
+
+async function menuPressEscape(cdp: CdpClient, sessionId: string): Promise<void> {
+  await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+  await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+  await delay(80);
+}
+
+async function menuDialogGeom(cdp: CdpClient, sessionId: string): Promise<MenuDialogGeom | null> {
+  return tryEvaluate<MenuDialogGeom>(
+    cdp,
+    sessionId,
+    `(() => {
+      const d = document.getElementById('menu-settings');
+      if (!d) return null;
+      const body = d.querySelector('.menu-settings-body');
+      if (body) body.scrollTop = body.scrollHeight;
+      const r = d.getBoundingClientRect();
+      const done = document.getElementById('menu-settings-done');
+      const dr = done ? done.getBoundingClientRect() : null;
+      const hit = dr ? document.elementFromPoint(dr.left + dr.width / 2, dr.top + dr.height / 2) : null;
+      const cs = getComputedStyle(d);
+      return {
+        open: d.open === true,
+        left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height,
+        vw: window.innerWidth, vh: window.innerHeight,
+        sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth,
+        radiusTop: parseFloat(cs.borderTopLeftRadius) || 0,
+        bodyScrollHeight: body ? body.scrollHeight : 0,
+        bodyClientHeight: body ? body.clientHeight : 0,
+        doneVisible: !!dr && dr.width > 0 && dr.height >= 44 && dr.top >= -1 && dr.bottom <= window.innerHeight + 1,
+        doneHit: !!done && !!hit && (hit === done || done.contains(hit)),
+        lock: document.documentElement.classList.contains('menu-dialog-open'),
+      };
+    })()`,
+  );
+}
+
+async function menuLayoutInfo(cdp: CdpClient, sessionId: string): Promise<MenuLayoutInfo | null> {
+  return tryEvaluate<MenuLayoutInfo>(
+    cdp,
+    sessionId,
+    `(() => {
+      const rect = (sel) => {
+        const e = document.querySelector(sel);
+        if (!e) return null;
+        const r = e.getBoundingClientRect();
+        return { top: r.top, left: r.left, width: r.width, height: r.height, w: r.width, h: r.height, bottom: r.bottom, right: r.right };
+      };
+      const targets = [...document.querySelectorAll('button, a[href], summary, input[type=range]')]
+        .filter((e) => {
+          if (e.closest('dialog') || e.closest('[hidden]')) return false;
+          const r = e.getBoundingClientRect();
+          const cs = getComputedStyle(e);
+          return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+        })
+        .map((e) => {
+          const r = e.getBoundingClientRect();
+          return { id: e.id || e.tagName, w: r.width, h: r.height };
+        });
+      const small = targets.filter((t) => t.w < 44 || t.h < 44);
+      return {
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        gear: rect('#menu-settings-btn'),
+        duel: rect('#menu-duel-link'),
+        quick: rect('#menu-quick-card'),
+        summary: rect('#menu-more summary'),
+        privacy: rect('#menu-privacy-btn'),
+        minW: targets.length ? Math.min(...targets.map((t) => t.w)) : 0,
+        minH: targets.length ? Math.min(...targets.map((t) => t.h)) : 0,
+        smallTargets: small.map((t) => t.id + ':' + Math.round(t.w) + 'x' + Math.round(t.h)),
+      };
+    })()`,
+  );
+}
+
+async function runMenuDesktopScenario(
+  cdp: CdpClient,
+  sessionId: string,
+  check: (name: string, ok: boolean, detail?: string) => void,
+): Promise<void> {
+  check('menu: page ready', await menuWaitReady(cdp, sessionId));
+  const bootWrites = await tryEvaluate<Array<[string, string]>>(cdp, sessionId, "Array.isArray(window.__menuBootWrites) ? window.__menuBootWrites : null");
+  check('menu: no storage writes during boot', Array.isArray(bootWrites) && bootWrites.length === 0, JSON.stringify(bootWrites));
+  const info = await tryEvaluate<{
+    path: string; title: string; canonical: string | null; refresh: boolean; h1: string;
+    duelHref: string | null; quickTag: string; quickDisabled: string | null; quickInteractive: boolean;
+    detailsOpen: boolean; runHref: string | null; runVisible: boolean; gearLabel: string | null;
+    gearHaspopup: string | null; gearControls: string | null; manifestHref: string | null;
+    appleHref: string | null; theme: string | null; viewportFit: boolean; favicon: boolean; footer: string;
+  }>(
+    cdp,
+    sessionId,
+    `(() => {
+      const q = (sel) => document.querySelector(sel);
+      const duel = q('#menu-duel-link');
+      const quick = q('#menu-quick-card');
+      const run = q('#menu-run-link');
+      const gear = q('#menu-settings-btn');
+      const details = q('#menu-more');
+      const rr = run ? run.getBoundingClientRect() : null;
+      return {
+        path: location.pathname,
+        title: document.title,
+        canonical: q('link[rel="canonical"]') ? q('link[rel="canonical"]').getAttribute('href') : null,
+        refresh: !!q('meta[http-equiv="refresh"]'),
+        h1: q('h1') ? q('h1').textContent : '',
+        duelHref: duel ? duel.getAttribute('href') : null,
+        quickTag: quick ? quick.tagName : '',
+        quickDisabled: quick ? quick.getAttribute('aria-disabled') : null,
+        quickInteractive: !!quick && !!quick.querySelector('a,button,[tabindex]'),
+        detailsOpen: !!details && details.open === true,
+        runHref: run ? run.getAttribute('href') : null,
+        runVisible: !!rr && rr.width > 0 && rr.height > 0,
+        gearLabel: gear ? gear.getAttribute('aria-label') : null,
+        gearHaspopup: gear ? gear.getAttribute('aria-haspopup') : null,
+        gearControls: gear ? gear.getAttribute('aria-controls') : null,
+        manifestHref: q('link[rel="manifest"]') ? q('link[rel="manifest"]').getAttribute('href') : null,
+        appleHref: q('link[rel="apple-touch-icon"]') ? q('link[rel="apple-touch-icon"]').getAttribute('href') : null,
+        theme: q('meta[name="theme-color"]') ? q('meta[name="theme-color"]').getAttribute('content') : null,
+        viewportFit: !!q('meta[name="viewport"]') && (q('meta[name="viewport"]').getAttribute('content') || '').includes('viewport-fit=cover'),
+        favicon: !!q('link[rel="icon"]'),
+        footer: q('.menu-footer') ? q('.menu-footer').textContent : '',
+      };
+    })()`,
+  );
+  check('menu: stays on / with menu title/h1/canonical', !!info && info.path === '/' && info.title === 'GALETIDE — Main Menu' && info.h1 === 'Choose your seas.' && info.canonical === '/' && !info.refresh, JSON.stringify(info));
+  check('menu: PWA head preserved (manifest/apple/theme/favicon)', !!info && info.manifestHref === '/manifest.webmanifest' && info.appleHref === '/icons/apple-touch-icon-180.png' && info.theme === '#0a1219' && info.viewportFit && info.favicon, JSON.stringify(info));
+  check('menu: Duel card link /duel', !!info && info.duelHref === '/duel');
+  check('menu: Quick Match locked non-interactive Coming Soon', !!info && info.quickTag === 'DIV' && info.quickDisabled === 'true' && !info.quickInteractive, JSON.stringify(info));
+  check('menu: More ways closed by default; Storm Run hidden', !!info && info.detailsOpen === false && info.runHref === '/run' && info.runVisible === false, JSON.stringify(info));
+  check('menu: gear attrs + footer trust copy', !!info && info.gearLabel === 'Settings' && info.gearHaspopup === 'dialog' && info.gearControls === 'menu-settings' && info.footer.includes('No accounts · No ads · No tracking') && info.footer.includes('Privacy'), JSON.stringify(info));
+  const noQuick = await tryEvaluate<boolean>(cdp, sessionId, "!document.documentElement.outerHTML.includes('/quick')");
+  check('menu: built HTML exposes no /quick token', noQuick === true);
+
+  // OS reduced motion preference toggles dataset and disables transitions.
+  await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] }, sessionId, 5000);
+  let osReduce: { matches: boolean; motion: string; dur: string; anim: string } | null = null;
+  for (let i = 0; i < 20; i++) {
+    await delay(50);
+    osReduce = await tryEvaluate<{ matches: boolean; motion: string; dur: string; anim: string }>(
+      cdp,
+      sessionId,
+      "(() => { const c = getComputedStyle(document.getElementById('menu-duel-link')); return { matches: window.matchMedia('(prefers-reduced-motion: reduce)').matches, motion: document.documentElement.dataset.motion || '', dur: c.transitionDuration, anim: c.animationName }; })()",
+    );
+    if (osReduce && osReduce.motion === 'reduce') break;
+  }
+  check('menu motion: OS prefers-reduced-motion disables transitions/animations', !!osReduce && osReduce.matches && osReduce.motion === 'reduce' && /^0s(?:, 0s)*$/.test(osReduce.dur) && osReduce.anim === 'none', JSON.stringify(osReduce));
+  await cdp.send('Emulation.setEmulatedMedia', { features: [] }, sessionId, 5000);
+  await delay(80);
+  const osClear = await tryEvaluate<{ matches: boolean; motion: string }>(
+    cdp,
+    sessionId,
+    "({ matches: window.matchMedia('(prefers-reduced-motion: reduce)').matches, motion: document.documentElement.dataset.motion || '' })",
+  );
+  check('menu motion: clearing OS reduce restores auto motion', !!osClear && !osClear.matches && osClear.motion !== 'reduce', JSON.stringify(osClear));
+
+  // Locked card clicks/keys do nothing.
+  await clickElement(cdp, sessionId, '#menu-quick-card');
+  await delay(40);
+  const locked = await tryEvaluate<{ path: string; open: boolean }>(cdp, sessionId, "({ path: location.pathname, open: !!(document.getElementById('menu-settings') && document.getElementById('menu-settings').open) })");
+  check('menu: clicking locked Quick card does nothing', !!locked && locked.path === '/' && locked.open === false, JSON.stringify(locked));
+  await evaluate(cdp, sessionId, "document.body.focus()");
+  await keyboardDownUp(cdp, sessionId, 'Enter', 'Enter', 13);
+  await keyboardDownUp(cdp, sessionId, 'Space', ' ', 32);
+  await delay(50);
+  const lockedKeys = await tryEvaluate<{ path: string; open: boolean; details: boolean; tabIndex: number }>(
+    cdp,
+    sessionId,
+    "(() => { const q = document.getElementById('menu-quick-card'); return { path: location.pathname, open: !!(document.getElementById('menu-settings') && document.getElementById('menu-settings').open), details: !!(document.getElementById('menu-more') && document.getElementById('menu-more').open), tabIndex: q ? q.tabIndex : 1 }; })()",
+  );
+  check('menu: locked Quick card not focusable and Enter/Space do nothing', !!lockedKeys && lockedKeys.path === '/' && !lockedKeys.open && !lockedKeys.details && lockedKeys.tabIndex < 0, JSON.stringify(lockedKeys));
+
+  // Native details toggles.
+  await clickElement(cdp, sessionId, '#menu-more summary');
+  await delay(60);
+  const moreOpen = await tryEvaluate<{ open: boolean; visible: boolean }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-more'); const a=document.getElementById('menu-run-link'); const r=a?a.getBoundingClientRect():null; return { open: d.open === true, visible: !!r && r.width>0 && r.height>0 }; })()");
+  check('menu: More ways opens via click and reveals /run', !!moreOpen && moreOpen.open === true && moreOpen.visible === true, JSON.stringify(moreOpen));
+  await clickElement(cdp, sessionId, '#menu-more summary');
+  await delay(60);
+  const moreClosed = await tryEvaluate<boolean>(cdp, sessionId, "document.getElementById('menu-more').open === false");
+  check('menu: More ways closes again', moreClosed === true);
+  await evaluate(cdp, sessionId, "document.querySelector('#menu-more summary').focus()");
+  await keyboardDownUp(cdp, sessionId, 'Enter', 'Enter', 13);
+  await delay(60);
+  const moreKeyOpen = await tryEvaluate<{ open: boolean; focused: boolean }>(cdp, sessionId, "(() => { const s = document.querySelector('#menu-more summary'); const d = document.getElementById('menu-more'); return { open: d.open === true, focused: document.activeElement === s }; })()");
+  await keyboardDownUp(cdp, sessionId, 'Space', ' ', 32);
+  await delay(60);
+  const moreKeyClosed = await tryEvaluate<{ open: boolean; focused: boolean }>(cdp, sessionId, "(() => { const s = document.querySelector('#menu-more summary'); const d = document.getElementById('menu-more'); return { open: d.open === true, focused: document.activeElement === s }; })()");
+  check('menu: More ways Enter/Space keyboard toggle keeps focus', !!moreKeyOpen && moreKeyOpen.open && moreKeyOpen.focused && !!moreKeyClosed && !moreKeyClosed.open && moreKeyClosed.focused, JSON.stringify({ open: moreKeyOpen, closed: moreKeyClosed }));
+
+  // Gear opens native modal dialog; focus enters and stays trapped.
+  await clickElement(cdp, sessionId, '#menu-settings-btn');
+  await delay(100);
+  const opened = await menuReadSettings(cdp, sessionId);
+  check(
+    'menu dialog: opens modal, focus inside, scroll locked',
+    !!opened && opened.open && opened.modal && opened.activeInDialog && opened.activeId === 'menu-settings-close' && opened.lock,
+    JSON.stringify(opened),
+  );
+  const trap: Array<{ id: string; inDialog: boolean }> = [];
+  for (let i = 0; i < 14; i++) {
+    await pressTab(cdp, sessionId);
+    const st = await tryEvaluate<{ id: string; inDialog: boolean }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-settings'); const a=document.activeElement; return { id: a && a.id ? a.id : '', inDialog: !!d && !!a && d.contains(a) }; })()");
+    if (st) trap.push(st);
+  }
+  for (let i = 0; i < 4; i++) {
+    await pressTab(cdp, sessionId, true);
+    const st = await tryEvaluate<{ id: string; inDialog: boolean }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-settings'); const a=document.activeElement; return { id: a && a.id ? a.id : '', inDialog: !!d && !!a && d.contains(a) }; })()");
+    if (st) trap.push(st);
+  }
+  check('menu dialog: Tab/Shift+Tab trapped inside', trap.length === 18 && trap.every((t) => t.inDialog) && new Set(trap.map((t) => t.id)).size >= 3, JSON.stringify(trap));
+  await evaluate(cdp, sessionId, "document.activeElement instanceof HTMLElement && document.activeElement.blur()");
+  await pressTab(cdp, sessionId);
+  const recovered = await tryEvaluate<{ id: string; inDialog: boolean }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-settings'); const a=document.activeElement; return { id: a && a.id ? a.id : '', inDialog: !!d && !!a && d.contains(a) }; })()");
+  check('menu dialog: Tab from blurred/outside focus wraps back inside', !!recovered && recovered.inDialog && recovered.id === 'menu-settings-close', JSON.stringify(recovered));
+
+  const initial = await menuReadSettings(cdp, sessionId);
+  check(
+    'menu settings: defaults + section order + no Casual',
+    !!initial &&
+      initial.quality.auto && !initial.quality.high && !initial.quality.medium && !initial.quality.low &&
+      initial.motion.auto && !initial.motion.reduce && !initial.motion.full &&
+      initial.shake.full && !initial.shake.off && !initial.shake.low &&
+      initial.volume === '55' && initial.valueText === '55' && initial.valueAttr === '55' && initial.muteText === 'MUTE' && !initial.mutePressed &&
+      !initial.hasCasual &&
+      initial.sectionOrder.join(',') === 'menu-sound-title,menu-display-title,menu-controls-title,menu-privacy-title',
+    JSON.stringify(initial),
+  );
+
+  // Spy writes: only changed key is written; clicking selected value is a no-op.
+  await evaluate(
+    cdp,
+    sessionId,
+    `(() => {
+      window.__menuWrites = [];
+      if (!window.__menuOrigSetItem) window.__menuOrigSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) { window.__menuWrites.push([String(k), String(v)]); return window.__menuOrigSetItem.call(this, k, v); };
+    })()`,
+  );
+  await clickElement(cdp, sessionId, '#menu-motion-reduce');
+  await delay(50);
+  let st = await menuReadSettings(cdp, sessionId);
+  check('menu settings: motion writes encoded key only', !!st && st.motion.reduce && !st.motion.auto && st.writes.length === 1 && st.writes[0]?.[0] === 'galetide.duel.motion.v1' && st.writes[0]?.[1] === '1', JSON.stringify(st?.writes));
+  await clickElement(cdp, sessionId, '#menu-motion-reduce');
+  await delay(50);
+  st = await menuReadSettings(cdp, sessionId);
+  check('menu settings: clicking selected value does not rewrite', !!st && st.writes.length === 1, JSON.stringify(st?.writes));
+
+  await clickElement(cdp, sessionId, '#menu-shake-low');
+  await delay(50);
+  st = await menuReadSettings(cdp, sessionId);
+  check('menu settings: shake low writes 50', !!st && st.shake.low && st.writes.length === 2 && st.writes[1]?.[0] === 'galetide.duel.shake.v1' && st.writes[1]?.[1] === '50', JSON.stringify(st?.writes));
+
+  await clickElement(cdp, sessionId, '#menu-quality-medium');
+  await delay(50);
+  st = await menuReadSettings(cdp, sessionId);
+  check('menu settings: quality medium writes medium', !!st && st.quality.medium && st.writes.length === 3 && st.writes[2]?.[0] === 'galetide.duel.quality.v1' && st.writes[2]?.[1] === 'medium', JSON.stringify(st?.writes));
+
+  await evaluate(cdp, sessionId, "(() => { const r = document.getElementById('menu-sound-range'); r.value = '80'; r.dispatchEvent(new Event('input', { bubbles: true })); })()");
+  await delay(50);
+  st = await menuReadSettings(cdp, sessionId);
+  check('menu settings: volume 80 writes sound key + value', !!st && st.volume === '80' && st.valueText === '80' && st.writes.length === 4 && st.writes[3]?.[0] === 'galetide.duel.sound.v1' && st.writes[3]?.[1] === '80', JSON.stringify({ writes: st?.writes, value: st?.valueText }));
+
+  await clickElement(cdp, sessionId, '#menu-sound-mute');
+  await delay(50);
+  st = await menuReadSettings(cdp, sessionId);
+  check('menu settings: mute writes 1 + UNMUTE/MUTED state + range valuetext', !!st && st.mutePressed && st.muteText === 'UNMUTE' && st.muteLabel === 'Unmute sound' && st.valueText === 'MUTED' && st.valueAttr.includes('Muted') && st.valueAttr.includes('80') && st.writes.length === 5 && st.writes[4]?.[0] === 'galetide.duel.mute.v1' && st.writes[4]?.[1] === '1', JSON.stringify({ writes: st?.writes, value: st?.valueText, attr: st?.valueAttr, text: st?.muteText, label: st?.muteLabel }));
+
+  await evaluate(cdp, sessionId, "(() => { const r = document.getElementById('menu-sound-range'); r.value = '85'; r.dispatchEvent(new Event('input', { bubbles: true })); })()");
+  await delay(50);
+  st = await menuReadSettings(cdp, sessionId);
+  check('menu settings: slider while muted stores volume, keeps MUTED label', !!st && st.volume === '85' && st.valueText === 'MUTED' && st.valueAttr.includes('Muted') && st.valueAttr.includes('85') && st.mutePressed && st.writes.length === 6 && st.writes[5]?.[1] === '85', JSON.stringify({ writes: st?.writes, value: st?.valueText, attr: st?.valueAttr }));
+
+  await clickElement(cdp, sessionId, '#menu-sound-mute');
+  await delay(50);
+  st = await menuReadSettings(cdp, sessionId);
+  check(
+    'menu settings: unmute writes 0 + restores volume label',
+    !!st &&
+      !st.mutePressed && st.muteText === 'MUTE' && st.muteLabel === 'Mute sound' && st.valueText === '85' && st.valueAttr === '85' && st.writes.length === 7 && st.writes[6]?.[1] === '0' &&
+      st.storage?.['galetide.duel.quality.v1'] === 'medium' &&
+      st.storage?.['galetide.duel.motion.v1'] === '1' &&
+      st.storage?.['galetide.duel.shake.v1'] === '50' &&
+      st.storage?.['galetide.duel.sound.v1'] === '85' &&
+      st.storage?.['galetide.duel.mute.v1'] === '0' &&
+      st.storage?.['galetide.duel.casual.v1'] === null &&
+      st.storage?.['galetide.duel.onboarded.v1'] === null,
+    JSON.stringify({ writes: st?.writes, storage: st?.storage }),
+  );
+
+  // Close via Done returns focus to gear.
+  await clickElement(cdp, sessionId, '#menu-settings-done');
+  await delay(80);
+  const closed = await tryEvaluate<{ open: boolean; active: string; lock: boolean; focusables: number }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-settings'); return { open: d.open === true, active: document.activeElement ? document.activeElement.id : '', lock: document.documentElement.classList.contains('menu-dialog-open'), focusables: document.querySelectorAll('a[href],button:not([disabled]),summary,input:not([disabled])').length }; })()");
+  check('menu dialog: Done closes, unlocks scroll, returns focus to gear', !!closed && !closed.open && closed.active === 'menu-settings-btn' && !closed.lock, JSON.stringify(closed));
+
+  // Reload restores persisted settings and More ways stays closed.
+  check('menu: reload ready', await menuReload(cdp, sessionId));
+  const moreAfterReload = await tryEvaluate<boolean>(cdp, sessionId, "document.getElementById('menu-more').open === false");
+  check('menu: More ways remains closed after reload', moreAfterReload === true);
+  await clickElement(cdp, sessionId, '#menu-settings-btn');
+  await delay(80);
+  const afterReload = await menuReadSettings(cdp, sessionId);
+  check(
+    'menu settings: reload restores saved values',
+    !!afterReload &&
+      afterReload.open &&
+      afterReload.quality.medium && !afterReload.quality.auto &&
+      afterReload.motion.reduce && !afterReload.motion.auto &&
+      afterReload.shake.low && !afterReload.shake.full &&
+      afterReload.volume === '85' && afterReload.valueText === '85' && afterReload.muteText === 'MUTE' && !afterReload.mutePressed,
+    JSON.stringify(afterReload),
+  );
+  const storedReduce = await tryEvaluate<{ motion: string; dur: string; anim: string; matches: boolean }>(
+    cdp,
+    sessionId,
+    "(() => { const c = getComputedStyle(document.getElementById('menu-duel-link')); return { motion: document.documentElement.dataset.motion || '', dur: c.transitionDuration, anim: c.animationName, matches: window.matchMedia('(prefers-reduced-motion: reduce)').matches }; })()",
+  );
+  check('menu motion: stored REDUCE disables transitions/animations', !!storedReduce && storedReduce.motion === 'reduce' && /^0s(?:, 0s)*$/.test(storedReduce.dur) && storedReduce.anim === 'none' && !storedReduce.matches, JSON.stringify(storedReduce));
+  await menuPressEscape(cdp, sessionId);
+  const afterEsc = await tryEvaluate<{ open: boolean; active: string; lock: boolean }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-settings'); return { open: d.open === true, active: document.activeElement ? document.activeElement.id : '', lock: document.documentElement.classList.contains('menu-dialog-open') }; })()");
+  check('menu dialog: Escape closes and returns focus to gear', !!afterEsc && !afterEsc.open && afterEsc.active === 'menu-settings-btn' && !afterEsc.lock, JSON.stringify(afterEsc));
+
+  // Footer Privacy opens dialog focused on Privacy heading; Escape returns to opener.
+  await clickElement(cdp, sessionId, '#menu-privacy-btn');
+  await delay(80);
+  const privacyOpen = await menuReadSettings(cdp, sessionId);
+  check('menu dialog: Privacy opener focuses privacy section', !!privacyOpen && privacyOpen.open && privacyOpen.activeId === 'menu-privacy-title' && privacyOpen.activeInDialog, JSON.stringify({ open: privacyOpen?.open, active: privacyOpen?.activeId }));
+  await menuPressEscape(cdp, sessionId);
+  const privacyClosed = await tryEvaluate<{ active: string; open: boolean }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-settings'); return { active: document.activeElement ? document.activeElement.id : '', open: d.open === true }; })()");
+  check('menu dialog: Escape from Privacy returns focus to footer button', !!privacyClosed && !privacyClosed.open && privacyClosed.active === 'menu-privacy-btn', JSON.stringify(privacyClosed));
+
+  // Backdrop click closes; click inside panel does not.
+  await clickElement(cdp, sessionId, '#menu-settings-btn');
+  await delay(80);
+  await clickElement(cdp, sessionId, '#menu-sound-title');
+  await delay(50);
+  const inside = await tryEvaluate<boolean>(cdp, sessionId, "document.getElementById('menu-settings').open === true");
+  check('menu dialog: click inside panel keeps it open', inside === true);
+  const dragFrom = await elementPoint(cdp, sessionId, '#menu-sound-title');
+  if (dragFrom) {
+    await dispatchMouseMove(cdp, sessionId, dragFrom);
+    await dispatchMouse(cdp, sessionId, 'mousePressed', dragFrom);
+    await dispatchMouseMove(cdp, sessionId, { x: 4, y: 4 });
+    await dispatchMouse(cdp, sessionId, 'mouseReleased', { x: 4, y: 4 });
+    await delay(60);
+  }
+  const afterDrag = await tryEvaluate<boolean>(cdp, sessionId, "document.getElementById('menu-settings').open === true");
+  check('menu dialog: drag from inside ending on backdrop does not close', !!dragFrom && afterDrag === true);
+  await dispatchMouseMove(cdp, sessionId, { x: 4, y: 4 });
+  await dispatchMouse(cdp, sessionId, 'mousePressed', { x: 4, y: 4 });
+  await delay(30);
+  await dispatchMouse(cdp, sessionId, 'mouseReleased', { x: 4, y: 4 });
+  await delay(80);
+  const backdrop = await tryEvaluate<{ open: boolean; active: string }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-settings'); return { open: d.open === true, active: document.activeElement ? document.activeElement.id : '' }; })()");
+  check('menu dialog: backdrop click closes and restores focus', !!backdrop && !backdrop.open && backdrop.active === 'menu-settings-btn', JSON.stringify(backdrop));
+
+  // Viewport matrix: menu layout, targets, dialog sheet/modal + scrollable Done.
+  const viewports: Array<[number, number]> = [[1280, 800], [844, 390], [568, 320], [640, 280], [390, 844]];
+  for (const [vw, vh] of viewports) {
+    const landscape = vw >= vh;
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width: vw, height: vh, deviceScaleFactor: 1, mobile: false, screenWidth: vw, screenHeight: vh, screenOrientation: { type: landscape ? 'landscapePrimary' : 'portraitPrimary', angle: landscape ? 90 : 0 } },
+      sessionId,
+      5000,
+    );
+    await delay(120);
+    const layout = await menuLayoutInfo(cdp, sessionId);
+    const twoCol = vw > 720;
+    const layoutOk =
+      !!layout &&
+      layout.sw <= layout.cw + 1 &&
+      layout.vw === vw &&
+      layout.vh === vh &&
+      layout.minW >= 44 &&
+      layout.minH >= 44 &&
+      layout.gear.w >= 44 &&
+      layout.gear.h >= 44 &&
+      layout.summary.h >= 44 &&
+      layout.privacy.h >= 44 &&
+      layout.privacy.w >= 44 &&
+      (twoCol
+        ? Math.abs(layout.duel.top - layout.quick.top) < 2
+        : layout.quick.top >= layout.duel.bottom - 1 && Math.abs(layout.quick.left - layout.duel.left) < 2);
+    check(`menu viewport ${vw}x${vh}: no overflow, targets >= 44, ${twoCol ? '2 cols' : '1 col'}`, layoutOk, JSON.stringify(layout));
+
+    await evaluate(cdp, sessionId, "document.getElementById('menu-settings-btn').click()");
+    await delay(100);
+    const geom = await menuDialogGeom(cdp, sessionId);
+    const fits =
+      !!geom &&
+      geom.open &&
+      geom.sw <= geom.cw + 1 &&
+      geom.left >= -1 &&
+      geom.right <= geom.vw + 1 &&
+      geom.top >= -1 &&
+      geom.bottom <= geom.vh + 1 &&
+      geom.doneVisible &&
+      geom.doneHit;
+    const sheetOk = twoCol ? geom !== null && geom.width <= 560 + 1 : geom !== null && geom.radiusTop >= 8 && Math.abs(geom.bottom - geom.vh) <= 2 && Math.abs(geom.width - geom.vw) <= 2;
+    check(`menu dialog ${vw}x${vh}: fits viewport, Done reachable, ${twoCol ? 'modal' : 'bottom sheet'}`, fits && sheetOk, JSON.stringify(geom));
+    await evaluate(cdp, sessionId, "document.getElementById('menu-settings').close()");
+    await delay(60);
+  }
+  await cdp.send(
+    'Emulation.setDeviceMetricsOverride',
+    { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false, screenWidth: 1280, screenHeight: 720, screenOrientation: { type: 'landscapePrimary', angle: 90 } },
+    sessionId,
+    5000,
+  );
+  await delay(100);
+
+  // Persist mute ON through the menu UI so solo Pause round-trips all five settings.
+  await clickElement(cdp, sessionId, '#menu-settings-btn');
+  await delay(80);
+  await clickElement(cdp, sessionId, '#menu-sound-mute');
+  await delay(60);
+  const mutedForSolo = await menuReadSettings(cdp, sessionId);
+  check('menu settings: mute ON before solo roundtrip', !!mutedForSolo && mutedForSolo.mutePressed && mutedForSolo.muteText === 'UNMUTE' && mutedForSolo.muteLabel === 'Unmute sound' && mutedForSolo.storage?.['galetide.duel.mute.v1'] === '1', JSON.stringify({ mute: mutedForSolo?.muteText, label: mutedForSolo?.muteLabel, stored: mutedForSolo?.storage?.['galetide.duel.mute.v1'] }));
+  await clickElement(cdp, sessionId, '#menu-settings-done');
+  await delay(60);
+
+  // Solo Pause MAIN MENU link + menu settings roundtrip: real game pause -> values match -> click returns to menu.
+  await evaluate(cdp, sessionId, `location.href = '/duel?debug=1&desktop=1&seed=${SEED}'`);
+  let racing = false;
+  for (let i = 0; i < 120; i++) {
+    racing = (await tryEvaluate<boolean>(cdp, sessionId, "location.pathname === '/duel' && !!window.__galetideDebug && window.__galetideDebug.snapshot().phase === 'racing'")) ?? false;
+    if (racing) break;
+    await delay(150);
+  }
+  check('solo MAIN MENU: /duel reaches racing', racing);
+  if (racing) {
+    await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+    await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+    await delay(120);
+    const soloPrefs = await tryEvaluate<{
+      qualityMedium: boolean; qualityHigh: boolean; motionReduce: boolean; shakeLow: boolean;
+      sound: string; valueText: string; mutePressed: boolean; muteText: string;
+      storage: Record<string, string | null>;
+    }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const pressed = (id) => { const e = document.getElementById(id); return !!e && e.getAttribute('aria-pressed') === 'true'; };
+        const range = document.getElementById('sound-range');
+        const val = document.getElementById('sound-val');
+        const mute = document.getElementById('sound-mute-btn');
+        let storage = {};
+        try {
+          for (const k of ['quality', 'motion', 'shake', 'sound', 'mute']) storage['galetide.duel.' + k + '.v1'] = localStorage.getItem('galetide.duel.' + k + '.v1');
+        } catch {}
+        return {
+          qualityMedium: pressed('quality-medium'), qualityHigh: pressed('quality-high'), motionReduce: pressed('motion-reduce'), shakeLow: pressed('shake-low'),
+          sound: range ? range.value : '', valueText: val ? val.textContent || '' : '', mutePressed: pressed('sound-mute-btn'), muteText: mute ? mute.textContent || '' : '', storage,
+        };
+      })()`,
+    );
+    check(
+      'solo Pause: menu settings roundtrip (quality/motion/shake/sound/mute)',
+      !!soloPrefs &&
+        soloPrefs.qualityMedium && !soloPrefs.qualityHigh &&
+        soloPrefs.motionReduce && soloPrefs.shakeLow &&
+        soloPrefs.sound === '85' && soloPrefs.valueText === 'MUTED' &&
+        soloPrefs.mutePressed && soloPrefs.muteText === 'UNMUTE' &&
+        soloPrefs.storage?.['galetide.duel.quality.v1'] === 'medium' &&
+        soloPrefs.storage?.['galetide.duel.motion.v1'] === '1' &&
+        soloPrefs.storage?.['galetide.duel.shake.v1'] === '50' &&
+        soloPrefs.storage?.['galetide.duel.sound.v1'] === '85' &&
+        soloPrefs.storage?.['galetide.duel.mute.v1'] === '1',
+      JSON.stringify(soloPrefs),
+    );
+    const pauseLink = await tryEvaluate<{ visible: boolean; href: string | null; text: string; h: number; resultDom: boolean }>(
+      cdp,
+      sessionId,
+      `(() => {
+        const panel = document.getElementById('duel-pause');
+        const a = panel ? panel.querySelector('a[href="/"]') : null;
+        const r = a ? a.getBoundingClientRect() : null;
+        const rr = document.querySelector('#duel-result a[href="/"]');
+        return { visible: !!a && !!r && r.width >= 44 && r.height >= 44 && panel.hidden === false, href: a ? a.getAttribute('href') : null, text: a ? a.textContent || '' : '', h: r ? r.height : 0, resultDom: !!rr && (rr.textContent || '') === 'MAIN MENU' && parseFloat(getComputedStyle(rr).minHeight || '0') >= 44 };
+      })()`,
+    );
+    check('solo MAIN MENU: Pause link visible >= 44 + Result DOM present', !!pauseLink && pauseLink.visible && pauseLink.href === '/' && pauseLink.text === 'MAIN MENU' && pauseLink.resultDom, JSON.stringify(pauseLink));
+    // Panel content settles a frame or two after opening; wait for the link rect to hold still before clicking.
+    let prevRect = '';
+    let stable = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = (await tryEvaluate<string>(cdp, sessionId, "(() => { const b=document.getElementById('duel-pause-menu-link').getBoundingClientRect(); return b.left+','+b.top+','+b.width+','+b.height; })()")) ?? '';
+      if (r && r === prevRect) stable++;
+      else stable = 0;
+      prevRect = r;
+      if (stable >= 3) break;
+      await delay(50);
+    }
+    const clicked = await clickElement(cdp, sessionId, '#duel-pause-menu-link');
+    let back = false;
+    for (let i = 0; i < 80; i++) {
+      back = (await tryEvaluate<boolean>(cdp, sessionId, "location.pathname === '/' && !!document.getElementById('menu-settings-btn')")) ?? false;
+      if (back) break;
+      await delay(100);
+    }
+    const finalSoloPath = await tryEvaluate<string>(cdp, sessionId, 'location.pathname + location.search + "|" + document.title');
+    check('solo MAIN MENU: clicking Pause link returns to / menu', clicked && back, JSON.stringify({ clicked, back, finalSoloPath }));
+  }
+}
+
+async function runMenuMobileScenario(
+  cdp: CdpClient,
+  sessionId: string,
+  check: (name: string, ok: boolean, detail?: string) => void,
+): Promise<void> {
+  check('menu mobile: page ready', await menuWaitReady(cdp, sessionId));
+  const mobileBootWrites = await tryEvaluate<Array<[string, string]>>(cdp, sessionId, "Array.isArray(window.__menuBootWrites) ? window.__menuBootWrites : null");
+  check('menu mobile: no storage writes during boot', Array.isArray(mobileBootWrites) && mobileBootWrites.length === 0, JSON.stringify(mobileBootWrites));
+  const touch = await tryEvaluate<{ coarse: boolean; maxTouch: number; touchClass: boolean; kbBorder: string; touchBorder: string; kbBg: string; touchBg: string; sw: number; cw: number; sameRow: boolean }>(
+    cdp,
+    sessionId,
+    `(() => {
+      const kb = document.querySelector('.menu-control-block[data-scheme="keyboard"]');
+      const tt = document.querySelector('.menu-control-block[data-scheme="touch"]');
+      const duel = document.getElementById('menu-duel-link').getBoundingClientRect();
+      const quick = document.getElementById('menu-quick-card').getBoundingClientRect();
+      const kcs = kb ? getComputedStyle(kb) : null;
+      const tcs = tt ? getComputedStyle(tt) : null;
+      return {
+        coarse: window.matchMedia('(pointer: coarse)').matches,
+        maxTouch: navigator.maxTouchPoints || 0,
+        touchClass: document.body.classList.contains('touch-input'),
+        kbBorder: kcs ? kcs.borderColor : '',
+        touchBorder: tcs ? tcs.borderColor : '',
+        kbBg: kcs ? kcs.backgroundColor : '',
+        touchBg: tcs ? tcs.backgroundColor : '',
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+        sameRow: Math.abs(duel.top - quick.top) < 2,
+      };
+    })()`,
+  );
+  check(
+    'menu mobile: coarse pointer + touch-input class + Controls touch highlighted',
+    !!touch && touch.coarse && touch.maxTouch > 0 && touch.touchClass && touch.sw <= touch.cw && !touch.sameRow && (touch.touchBorder !== touch.kbBorder || touch.touchBg !== touch.kbBg),
+    JSON.stringify(touch),
+  );
+
+  const gear = await elementPoint(cdp, sessionId, '#menu-settings-btn');
+  if (gear) await touchTap(cdp, sessionId, gear);
+  await delay(120);
+  const opened = await menuReadSettings(cdp, sessionId);
+  check('menu mobile: touch tap gear opens dialog, focus inside', !!opened && opened.open && opened.modal && opened.activeInDialog && opened.lock, JSON.stringify({ open: opened?.open, active: opened?.activeId }));
+  const geom = await menuDialogGeom(cdp, sessionId);
+  check(
+    'menu mobile: bottom sheet anchored bottom, full width, Done reachable',
+    !!geom && geom.open && geom.sw <= geom.cw + 1 && geom.radiusTop >= 8 && Math.abs(geom.bottom - geom.vh) <= 2 && Math.abs(geom.width - geom.vw) <= 2 && geom.doneVisible && geom.doneHit,
+    JSON.stringify(geom),
+  );
+  // Tap backdrop at top-left closes sheet.
+  await touchTap(cdp, sessionId, { x: 5, y: 5 });
+  await delay(120);
+  const closed = await tryEvaluate<{ open: boolean; active: string }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-settings'); return { open: d.open === true, active: document.activeElement ? document.activeElement.id : '' }; })()");
+  check('menu mobile: backdrop touch closes sheet and returns focus to gear', !!closed && !closed.open && closed.active === 'menu-settings-btn', JSON.stringify(closed));
+
+  // Touch tap More ways summary toggles; run link target >= 44.
+  const summaryPoint = await elementPoint(cdp, sessionId, '#menu-more summary');
+  if (summaryPoint) await touchTap(cdp, sessionId, summaryPoint);
+  await delay(80);
+  const moreOpen = await tryEvaluate<{ open: boolean; h: number; w: number; sw: number; cw: number }>(cdp, sessionId, "(() => { const d=document.getElementById('menu-more'); const a=document.getElementById('menu-run-link'); const r=a?a.getBoundingClientRect():null; return { open: d.open === true, h: r?r.height:0, w: r?r.width:0, sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }; })()");
+  check('menu mobile: tap More ways opens and /run target >= 44 no overflow', !!moreOpen && moreOpen.open && moreOpen.h >= 44 && moreOpen.w >= 44 && moreOpen.sw <= moreOpen.cw, JSON.stringify(moreOpen));
+  if (summaryPoint) await touchTap(cdp, sessionId, summaryPoint);
+  await delay(80);
+  const moreClosed = await tryEvaluate<boolean>(cdp, sessionId, "document.getElementById('menu-more').open === false");
+  check('menu mobile: second tap closes More ways', moreClosed === true);
+}
+
+async function runMenuSpecialScenario(
+  cdp: CdpClient,
+  sessionId: string,
+  scenario: M1Scenario,
+  check: (name: string, ok: boolean, detail?: string) => void,
+): Promise<void> {
+  check(`${scenario}: page ready`, await menuWaitReady(cdp, sessionId));
+  const bootWrites = await tryEvaluate<Array<[string, string]>>(cdp, sessionId, "Array.isArray(window.__menuBootWrites) ? window.__menuBootWrites : null");
+  if (scenario !== 'menu-storage-fail') check(`${scenario}: no storage writes during boot`, Array.isArray(bootWrites) && bootWrites.length === 0, JSON.stringify(bootWrites));
+  if (scenario !== 'menu-storage-fail') await evaluate(cdp, sessionId, 'window.__menuWrites = window.__menuBootWrites');
+  await evaluate(cdp, sessionId, "document.getElementById('menu-settings-btn').click()");
+  await delay(100);
+  if (scenario === 'menu-storage-fail') {
+    const initial = await menuReadSettings(cdp, sessionId);
+    check('menu storage fail: defaults render without crash', !!initial && initial.open && initial.storage === null && initial.quality.auto && initial.motion.auto && initial.shake.full && initial.volume === '55' && initial.muteText === 'MUTE', JSON.stringify(initial));
+    await clickElement(cdp, sessionId, '#menu-motion-reduce');
+    await delay(50);
+    await evaluate(cdp, sessionId, "(() => { const r = document.getElementById('menu-sound-range'); r.value = '70'; r.dispatchEvent(new Event('input', { bubbles: true })); })()");
+    await delay(50);
+    await clickElement(cdp, sessionId, '#menu-sound-mute');
+    await delay(80);
+    const changed = await menuReadSettings(cdp, sessionId);
+    check('menu storage fail: settings still update in memory', !!changed && changed.motion.reduce && changed.volume === '70' && changed.valueText === 'MUTED' && changed.mutePressed, JSON.stringify({ motion: changed?.motion, volume: changed?.volume, value: changed?.valueText }));
+    await clickElement(cdp, sessionId, '#menu-settings-done');
+    await delay(60);
+    const closed = await tryEvaluate<boolean>(cdp, sessionId, "document.getElementById('menu-settings').open === false");
+    check('menu storage fail: dialog still closes', closed === true);
+    return;
+  }
+  if (scenario === 'menu-canhigh-false') {
+    const initial = await menuReadSettings(cdp, sessionId);
+    check(
+      'menu canHigh false: HIGH disabled, stored high displays MED without boot rewrite',
+      !!initial && initial.qualityDisabled.high && !initial.qualityDisabled.medium && initial.quality.medium && !initial.quality.high && initial.storage?.['galetide.duel.quality.v1'] === 'high' && initial.writes.length === 0,
+      JSON.stringify({ q: initial?.quality, d: initial?.qualityDisabled, stored: initial?.storage, writes: initial?.writes }),
+    );
+    await clickElement(cdp, sessionId, '#menu-quality-medium');
+    await delay(60);
+    const chosen = await menuReadSettings(cdp, sessionId);
+    check('menu canHigh false: choosing displayed MED persists explicit medium', !!chosen && chosen.quality.medium && chosen.storage?.['galetide.duel.quality.v1'] === 'medium' && chosen.writes.length === 1 && chosen.writes[0]?.[0] === 'galetide.duel.quality.v1' && chosen.writes[0]?.[1] === 'medium', JSON.stringify({ q: chosen?.quality, stored: chosen?.storage?.['galetide.duel.quality.v1'], writes: chosen?.writes }));
+    await clickElement(cdp, sessionId, '#menu-quality-medium');
+    await delay(60);
+    const same = await menuReadSettings(cdp, sessionId);
+    check('menu canHigh false: clicking persisted MED again does not rewrite', !!same && same.quality.medium && same.storage?.['galetide.duel.quality.v1'] === 'medium' && same.writes.length === 1, JSON.stringify({ q: same?.quality, stored: same?.storage?.['galetide.duel.quality.v1'], writes: same?.writes }));
+    await clickElement(cdp, sessionId, '#menu-quality-low');
+    await delay(60);
+    const changed = await menuReadSettings(cdp, sessionId);
+    check('menu canHigh false: choosing LOW writes low', !!changed && changed.quality.low && changed.storage?.['galetide.duel.quality.v1'] === 'low' && changed.writes.length === 2, JSON.stringify({ q: changed?.quality, stored: changed?.storage?.['galetide.duel.quality.v1'], writes: changed?.writes }));
+    await clickElement(cdp, sessionId, '#menu-settings-done');
+    await delay(60);
+    return;
+  }
+  if (scenario === 'menu-low-override') {
+    const initial = await menuReadSettings(cdp, sessionId);
+    check(
+      'menu ?low=1: LOW shown, all quality disabled, storage untouched',
+      !!initial &&
+        initial.quality.low &&
+        initial.qualityDisabled.auto && initial.qualityDisabled.high && initial.qualityDisabled.medium && initial.qualityDisabled.low &&
+        initial.storage?.['galetide.duel.quality.v1'] === 'medium',
+      JSON.stringify({ q: initial?.quality, d: initial?.qualityDisabled, stored: initial?.storage }),
+    );
+    const lowStyles = await tryEvaluate<{ low: string; auto: string }>(cdp, sessionId, "(() => { const s = (id) => { const c = getComputedStyle(document.getElementById(id)); return c.backgroundColor + '|' + c.backgroundImage; }; return { low: s('menu-quality-low'), auto: s('menu-quality-auto') }; })()");
+    check('menu ?low=1: selected disabled LOW is visually distinct', !!lowStyles && lowStyles.low !== lowStyles.auto, JSON.stringify(lowStyles));
+    await evaluate(cdp, sessionId, "document.getElementById('menu-quality-auto').click()");
+    await delay(60);
+    const after = await menuReadSettings(cdp, sessionId);
+    check('menu ?low=1: quality click is no-op, no write', !!after && after.quality.low && after.storage?.['galetide.duel.quality.v1'] === 'medium' && after.writes.length === 0, JSON.stringify({ q: after?.quality, writes: after?.writes, stored: after?.storage }));
+    await clickElement(cdp, sessionId, '#menu-settings-done');
+    await delay(60);
+    return;
+  }
+  if (scenario === 'menu-malformed') {
+    const initial = await menuReadSettings(cdp, sessionId);
+    check(
+      'menu malformed/legacy: safe parsing + no rewrite',
+      !!initial &&
+        initial.quality.auto &&
+        initial.motion.reduce &&
+        initial.shake.low &&
+        initial.volume === '100' &&
+        initial.valueText === 'MUTED' &&
+        initial.mutePressed &&
+        initial.muteText === 'UNMUTE' &&
+        initial.storage?.['galetide.duel.quality.v1'] === 'bogus' &&
+        initial.storage?.['galetide.duel.motion.v1'] === 'reduce' &&
+        initial.storage?.['galetide.duel.shake.v1'] === '50' &&
+        initial.storage?.['galetide.duel.sound.v1'] === '999' &&
+        initial.storage?.['galetide.duel.mute.v1'] === '1',
+      JSON.stringify({ q: initial?.quality, m: initial?.motion, s: initial?.shake, v: initial?.volume, val: initial?.valueText, mute: initial?.muteText, stored: initial?.storage }),
+    );
+    await clickElement(cdp, sessionId, '#menu-settings-done');
+    await delay(60);
+  }
+}
+
 async function runScenario(
   cdp: CdpClient,
   sessionId: string,
@@ -3134,6 +4033,18 @@ async function runScenario(
 ): Promise<ScenarioResult> {
   const scenario = spec.scenario;
   if (!scenario) return {};
+  if (scenario === 'menu-desktop') {
+    await runMenuDesktopScenario(cdp, sessionId, check);
+    return {};
+  }
+  if (scenario === 'menu-mobile') {
+    await runMenuMobileScenario(cdp, sessionId, check);
+    return {};
+  }
+  if (scenario === 'menu-storage-fail' || scenario === 'menu-canhigh-false' || scenario === 'menu-low-override' || scenario === 'menu-malformed') {
+    await runMenuSpecialScenario(cdp, sessionId, scenario, check);
+    return {};
+  }
 
   if (scenario === 'layout') {
     const state = await readFullState(cdp, sessionId);
@@ -8669,7 +9580,7 @@ async function runScenario(
         typeof manifestJson.name === 'string' &&
         manifestJson.name.includes('GALETIDE') &&
         manifestJson.short_name === 'GALETIDE' &&
-        manifestJson.start_url === '/duel' &&
+        manifestJson.start_url === '/' &&
         manifestJson.scope === '/' &&
         manifestJson.display === 'standalone' &&
         manifestJson.background_color === '#0a1219' &&
@@ -9270,6 +10181,66 @@ async function runLane(
           }
         }
       }
+    } else if (spec.kind === 'menu') {
+      const deadline = Date.now() + 15000;
+      let pageState: PageState | null = null;
+      while (Date.now() < deadline) {
+        const state = await tryEvaluate<PageState>(cdp, sessionId, PAGE_STATE_EXPR);
+        if (state) {
+          pageState = state;
+          if (state.path === spec.expectPath && state.ready === 'complete') break;
+        }
+        await delay(100);
+      }
+      await delay(150);
+      const finalPageState = (await tryEvaluate<PageState>(cdp, sessionId, PAGE_STATE_EXPR)) ?? pageState;
+      if (!finalPageState) {
+        check('page state readable', false, 'Runtime.evaluate returned no state');
+      } else {
+        finalState = { path: finalPageState.path, search: finalPageState.search, ready: finalPageState.ready };
+        check('final path is expected', finalPageState.path === spec.expectPath, `${finalPageState.path}${finalPageState.search}`);
+        check('menu title present', finalPageState.title === 'GALETIDE — Main Menu', finalPageState.title);
+        check('menu h1 present', finalPageState.h1 === 'Choose your seas.', finalPageState.h1 ?? 'missing');
+        check('menu has no game canvas/debug', !finalPageState.hasScene && !finalPageState.hasDebug);
+        check(
+          'menu has one external script and no inline scripts',
+          finalPageState.externalScripts === 1 && finalPageState.inlineScripts === 0,
+          JSON.stringify({ ext: finalPageState.externalScripts, inline: finalPageState.inlineScripts }),
+        );
+      }
+      const requests = collector.requestList(server.origin);
+      const assets = requests.filter((r) => r.path.startsWith('/assets/'));
+      check(
+        'menu loads only local menu assets (no game/quick/api/ws)',
+        requests.every(
+          (r) =>
+            /^\/(?:|favicon\.ico|assets\/[^/]+|manifest\.webmanifest|icons\/[^/]+)$/.test(pathOnly(r.path)) &&
+            !/duelMain|quickMain|three|quick/i.test(pathOnly(r.path)),
+        ),
+        detailOrUndefined(requests.map((r) => r.path)),
+      );
+      check('menu requests no game assets', requests.every((r) => !isGameAsset(r.path) && !/quick/i.test(pathOnly(r.path))));
+      let totalGzip = 0;
+      let assetText = '';
+      for (const relPath of new Set(assets.map((r) => pathOnly(r.path)))) {
+        try {
+          const buf = await readFile(join(server.distDir, relPath.slice(1)));
+          totalGzip += gzipSync(buf).length;
+          if (/\.(?:js|css)$/.test(relPath)) assetText += buf.toString('utf8') + '\n';
+        } catch {
+          // missing asset already surfaces as a failed/404 request
+        }
+      }
+      check(
+        'menu asset gzip budget <= 20 kB',
+        assets.length > 0 && totalGzip > 0 && totalGzip <= 20 * 1024,
+        `gzip=${totalGzip} assets=${assets.length}`,
+      );
+      check(
+        'menu assets contain no Three/game/quick code',
+        assetText.length > 0 && !/WebGLRenderer|GameView|THREE\.|duelMain|quickMain|\/quick\b/.test(assetText),
+        `bytes=${assetText.length}`,
+      );
     } else {
       const deadline = Date.now() + 30000;
       let gameState: GameState | null = null;
