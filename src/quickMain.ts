@@ -30,10 +30,11 @@ import {
   type WireEvent,
 } from './net/client.ts';
 import { makePvp, type PvpFire, type PvpInput } from './sim/pvp.ts';
-import { QuickView } from './quick/view.ts';
+import { QuickView, readQuickAudioPrefs } from './quick/view.ts';
 import { LocalInput } from './quick/input.ts';
 import { LobbySocket, RoomSocket, probeGeo, type GeoInfo } from './quick/transport.ts';
 import { GameAudio } from './audio.ts';
+import { DUEL_MUTE_KEY, DUEL_SOUND_KEY } from './sim/duelSettings.ts';
 import { ERROR_COPY, PEER_IDLE_TEXT, errorPanelTitle, errorRetryLabel, resultCopyLocal } from './quick/copy.ts';
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -49,6 +50,14 @@ const BLUR_AWAY_GRACE_MS = 3000;
 // ---------- DOM ----------
 const canvas = byId<HTMLCanvasElement>('quickCanvas');
 const hud = byId<HTMLElement>('quickHud');
+const touchEl = byId<HTMLElement>('qmTouch');
+const hintEl = byId<HTMLElement>('qmHint');
+const helpKb = document.querySelector<HTMLElement>('.qm-help-kb');
+const helpTouch = document.querySelector<HTMLElement>('.qm-help-touch');
+const rotateNote = byId<HTMLElement>('qmRotateNote');
+const preflightTitle = byId<HTMLElement>('qmPreflightTitle');
+const rotateText = byId<HTMLElement>('qmRotateText');
+const startLinks = Array.from(document.querySelectorAll<HTMLElement>('[data-qm-start]'));
 const pill = byId<HTMLElement>('qmPill');
 const timerEl = byId<HTMLElement>('qmTimer');
 const leaveBtn = byId<HTMLButtonElement>('qmLeave');
@@ -66,6 +75,7 @@ const panels: Record<string, HTMLElement> = {
   countdown: byId('qmCountdown'),
   result: byId('qmResult'),
   error: byId('qmError'),
+  rotate: byId('qmRotate'),
   leave: byId('qmLeaveConfirm'),
 };
 const regionLine = byId<HTMLElement>('qmRegionLine');
@@ -121,16 +131,88 @@ let away = false;
 let awayConceded = false;
 let windowFocused = true;
 let blurTimer: number | null = null;
+let awayReason: 'blur' | 'portrait' | null = null;
+let touchCapable = false;
+let rotateActive = false;
 let pillText = '';
 let cooldownReadyAnnounced = false;
 let relaxAnnounced = false;
 let ghostAnnounced = false;
 
+const coarseQuery = window.matchMedia('(pointer: coarse)');
+const portraitQuery = window.matchMedia('(orientation: portrait)');
 const lobby = new LobbySocket();
 const room = new RoomSocket();
 const input = new LocalInput();
 input.bindButtons(document);
 const audio = new GameAudio();
+
+function applyQuickAudioPrefs(): void {
+  try {
+    const prefs = readQuickAudioPrefs();
+    audio.setVolume(prefs.volume / 100);
+    audio.setMuted(prefs.muted);
+  } catch {
+    // audio prefs are best-effort and must never block boot
+  }
+}
+applyQuickAudioPrefs();
+
+function computeTouchCapable(): boolean {
+  const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  return coarse || (navigator.maxTouchPoints ?? 0) > 0;
+}
+
+function isTouchPortrait(): boolean {
+  return touchCapable && (portraitQuery.matches || window.innerHeight > window.innerWidth);
+}
+
+function syncDeviceUi(): void {
+  const next = computeTouchCapable();
+  if (next !== touchCapable) {
+    touchCapable = next;
+    input.clear();
+  }
+  document.body.classList.toggle('touch-input', touchCapable);
+  touchEl.hidden = !touchCapable;
+  hintEl.hidden = touchCapable;
+  if (helpKb) helpKb.hidden = touchCapable;
+  if (helpTouch) helpTouch.hidden = !touchCapable;
+}
+
+function setStartLinksBlocked(blocked: boolean): void {
+  for (const a of startLinks) {
+    if (blocked) {
+      a.setAttribute('aria-disabled', 'true');
+      a.setAttribute('tabindex', '-1');
+    } else {
+      a.removeAttribute('aria-disabled');
+      a.removeAttribute('tabindex');
+    }
+  }
+}
+
+function applyPreflightGate(blocked: boolean): void {
+  rotateNote.hidden = !blocked;
+  setStartLinksBlocked(blocked);
+  if (blocked) {
+    const ae = document.activeElement as HTMLElement | null;
+    const inPreflight = ae !== null && panels.preflight.contains(ae);
+    if (!inPreflight || ae === findBtn || startLinks.includes(ae)) {
+      preflightTitle.tabIndex = -1;
+      preflightTitle.focus();
+    }
+  }
+}
+
+for (const a of startLinks) {
+  a.addEventListener('click', (e) => {
+    if (isTouchPortrait()) e.preventDefault();
+  }, { capture: true });
+  a.addEventListener('keydown', (e) => {
+    if (isTouchPortrait() && (e.key === 'Enter' || e.code === 'Enter')) e.preventDefault();
+  }, { capture: true });
+}
 
 interface WakeLockLike {
   released?: boolean;
@@ -140,9 +222,11 @@ interface WakeLockLike {
 
 let wakeLock: WakeLockLike | null = null;
 let wakeLockPending = false;
+let wakeLockEpoch = 0;
 
 function startAudio(): void {
   try {
+    applyQuickAudioPrefs();
     audio.start();
     audio.sync();
   } catch {
@@ -154,12 +238,15 @@ async function acquireWakeLock(): Promise<void> {
   if (wakeLock || wakeLockPending || document.hidden) return;
   if (fsm.phase !== 'countdown' && fsm.phase !== 'racing') return;
   wakeLockPending = true;
+  const epoch = wakeLockEpoch;
+  let retry = false;
   try {
     const nav = navigator as Navigator & { wakeLock?: { request: (t: string) => Promise<WakeLockLike> } };
     const wl = await nav.wakeLock?.request('screen');
     if (!wl || wl.released === true) return;
-    if (document.hidden || (fsm.phase !== 'countdown' && fsm.phase !== 'racing')) {
+    if (epoch !== wakeLockEpoch || document.hidden || (fsm.phase !== 'countdown' && fsm.phase !== 'racing')) {
       try { await wl.release?.(); } catch { /* ignore */ }
+      if (epoch !== wakeLockEpoch && !document.hidden && (fsm.phase === 'countdown' || fsm.phase === 'racing')) retry = true;
       return;
     }
     wakeLock = wl;
@@ -171,13 +258,17 @@ async function acquireWakeLock(): Promise<void> {
       // ignore
     }
   } catch {
-    // unsupported/denied: copy still warns the player to keep the screen on
+    // unsupported/denied: copy still warns the player to keep the screen on.
+    // A rejected in-flight request after a release/epoch change still retries if the session is active.
+    if (epoch !== wakeLockEpoch && !document.hidden && (fsm.phase === 'countdown' || fsm.phase === 'racing')) retry = true;
   } finally {
     wakeLockPending = false;
+    if (retry) void acquireWakeLock();
   }
 }
 
 function releaseWakeLock(): void {
+  wakeLockEpoch++;
   const wl = wakeLock;
   wakeLock = null;
   if (!wl) return;
@@ -332,12 +423,27 @@ function dispatch(ev: SessionEvent): void {
   fsm = res.state;
   if (fsm.phase !== before) {
     resetAnnounce();
+    if (fsm.phase !== 'countdown' && fsm.phase !== 'racing') {
+      rotateActive = false;
+      if (awayReason === 'portrait') clearBlurTimer();
+    }
     if (fsm.phase === 'countdown') onCountdownEnter();
     if (fsm.phase === 'countdown' || fsm.phase === 'racing') void acquireWakeLock();
     if (fsm.phase === 'racing') {
       awayConceded = false;
       away = false;
-      clearBlurTimer();
+      if (isTouchPortrait()) {
+        if (awayReason !== 'portrait') clearBlurTimer();
+        rotateActive = true;
+        input.clear();
+        armAwayGrace('portrait');
+      } else if (awayReason === 'portrait' || windowFocused) {
+        clearBlurTimer();
+      }
+    } else if (fsm.phase === 'countdown' && isTouchPortrait()) {
+      rotateActive = true;
+      input.clear();
+      armAwayGrace('portrait');
     }
     if (fsm.phase === 'sinking') {
       sinkDoneDispatched = false;
@@ -765,23 +871,33 @@ function renderUI(): void {
   setOwnRegionUI();
   const now = performance.now();
   const phase = fsm.phase;
+  const portrait = isTouchPortrait();
   const showHud = phase === 'countdown' || phase === 'racing' || phase === 'sinking' || phase === 'result';
   hud.hidden = !showHud;
 
+  if (rotateActive && (phase === 'countdown' || phase === 'racing')) {
+    rotateText.textContent = phase === 'countdown'
+      ? 'Rotate your device to landscape to continue. The match will be cancelled in 3 seconds if it stays upright.'
+      : 'Rotate your device to landscape to continue. You will concede in 3 seconds if it stays upright.';
+    setPanel('rotate');
+    return;
+  }
   if (leaveConfirmOpen) {
     setPanel('leave');
     return;
   }
   if (phase === 'idle' || phase === 'preflight') {
     if (fsm.error) {
+      applyPreflightGate(false);
       errorTitle.textContent = errorPanelTitle(fsm.error);
       errorText.textContent = ERROR_COPY[fsm.error] ?? ERROR_COPY.relay_unavailable;
       errorRetry.textContent = errorRetryLabel(fsm.error);
       setPanel('error');
       announceOnce(`error|${fsm.attemptId}|${fsm.error}`, errorText.textContent);
     } else {
+      applyPreflightGate(portrait);
       relayStatus.textContent = !healthChecked ? 'Checking relay…' : health.healthy ? HEALTHY_LABEL : UNHEALTHY_LABEL;
-      findBtn.disabled = searching;
+      findBtn.disabled = searching || portrait;
       findBtn.textContent = searching ? 'CHECKING RELAY…' : health.healthy ? 'FIND RIVAL' : 'TRY AGAIN';
       setPanel('preflight');
       announceOnce('preflight|' + (healthChecked ? (health.healthy ? 'ok' : 'down') : 'check'), 'Broadside Quick Match preflight');
@@ -789,6 +905,7 @@ function renderUI(): void {
     return;
   }
   if (phase === 'connecting') {
+    applyPreflightGate(portrait);
     relayStatus.textContent = 'Connecting to relay…';
     findBtn.disabled = true;
     setPanel('preflight');
@@ -901,7 +1018,7 @@ function updateHudDynamic(): void {
   if (phase === 'racing') syncPill();
   if (phase === 'preflight' && activePanel === 'preflight') {
     relayStatus.textContent = !healthChecked ? 'Checking relay…' : health.healthy ? HEALTHY_LABEL : UNHEALTHY_LABEL;
-    findBtn.disabled = searching;
+    findBtn.disabled = searching || isTouchPortrait();
     findBtn.textContent = searching ? 'CHECKING RELAY…' : health.healthy ? 'FIND RIVAL' : 'TRY AGAIN';
   }
   const frame = view?.getFrame() ?? null;
@@ -933,6 +1050,10 @@ function fmtReload(v: number): string {
 // ---------- actions ----------
 async function startSearchFlow(): Promise<void> {
   if (searching) return;
+  if (isTouchPortrait()) {
+    if (fsm.phase === 'preflight') renderUI();
+    return;
+  }
   searching = true;
   renderUI();
   const geo = await probeGeo();
@@ -940,6 +1061,10 @@ async function startSearchFlow(): Promise<void> {
   healthChecked = true;
   ownRegion = geo.country;
   searching = false;
+  if (isTouchPortrait()) {
+    if (fsm.phase === 'preflight') renderUI();
+    return;
+  }
   if (!geo.healthy) {
     if (fsm.phase === 'preflight') dispatch({ t: 'preflightFail', code: 'relay_unavailable' });
     else dispatch({ t: 'lobbyError', code: 'relay_unavailable' });
@@ -960,14 +1085,23 @@ function cancelOrLeave(): void {
   if (leaveConfirmOpen) {
     leaveConfirmOpen = false;
   }
-  const wasQueued = fsm.phase === 'queued';
+  rotateActive = false;
+  if (awayReason === 'portrait') clearBlurTimer();
+  const fromPanel = fsm.phase !== 'preflight' && fsm.phase !== 'idle';
   if (fsm.phase === 'racing' || fsm.phase === 'sinking') {
     dispatch({ t: 'leave', attemptId: fsm.attemptId });
   } else {
     dispatch({ t: 'cancel', attemptId: fsm.attemptId });
   }
   renderUI();
-  if (wasQueued && fsm.phase === 'preflight') findBtn.focus();
+  if (fromPanel && fsm.phase === 'preflight') {
+    if (findBtn.disabled) {
+      preflightTitle.tabIndex = -1;
+      preflightTitle.focus();
+    } else {
+      findBtn.focus();
+    }
+  }
 }
 
 function concedeNow(): void {
@@ -1004,6 +1138,11 @@ function onErrorRetry(): void {
     location.reload();
     return;
   }
+  if (isTouchPortrait()) {
+    dispatch({ t: 'preflightOk' });
+    renderUI();
+    return;
+  }
   dispatch({ t: 'preflightOk' });
   renderUI();
   void startSearchFlow();
@@ -1014,13 +1153,26 @@ async function onNewRival(): Promise<void> {
   if (requeueBusy || fsm.phase !== 'result') return;
   const cdDeadline = runtimeTimers.get('requeueCooldown')?.deadline;
   if (cdDeadline !== undefined && performance.now() < cdDeadline) return;
+  if (isTouchPortrait()) {
+    resetMatchObjects();
+    dispatch({ t: 'leave' });
+    renderUI();
+    return;
+  }
   requeueBusy = true;
   const geo = await probeGeo();
   health = geo;
   healthChecked = true;
   ownRegion = geo.country;
   requeueBusy = false;
+  if (isTouchPortrait()) {
+    resetMatchObjects();
+    dispatch({ t: 'leave' });
+    renderUI();
+    return;
+  }
   if (!geo.healthy) {
+    resetMatchObjects();
     dispatch({ t: 'leave' });
     dispatch({ t: 'preflightFail', code: 'relay_unavailable' });
     renderUI();
@@ -1057,6 +1209,7 @@ function stopGuestInput(): void {
 
 // ---------- input wiring ----------
 findBtn.addEventListener('click', () => {
+  if (isTouchPortrait()) return;
   startAudio();
   void startSearchFlow();
 });
@@ -1098,6 +1251,7 @@ function clearBlurTimer(): void {
     window.clearTimeout(blurTimer);
     blurTimer = null;
   }
+  awayReason = null;
 }
 
 function bestEffortBye(): void {
@@ -1132,10 +1286,12 @@ function awayConcede(source: string): void {
   if (awayConceded || fsm.phase !== 'racing') return;
   awayConceded = true;
   away = true;
+  leaveConfirmOpen = false;
+  rotateActive = false;
   clearBlurTimer();
   input.clear();
   releaseWakeLock();
-  showToast('You left the duel — conceding', 2400);
+  showToast(source === 'portrait' ? 'Rotated upright — conceding' : 'You left the duel — conceding', 2400);
   const attempt = fsm.attemptId;
   if (fsm.role === 'guest') {
     if (room.isOpen) room.send({ v: 1, t: 'ctrl', c: 'surrender' });
@@ -1179,6 +1335,7 @@ function awayConcede(source: string): void {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (rotateActive) return;
     if (leaveConfirmOpen) {
       leaveConfirmOpen = false;
       renderUI();
@@ -1192,7 +1349,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Tab' && activePanel) {
     const el = panels[activePanel];
     if (!el) return;
-    const focusables = Array.from(el.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, [tabindex]')).filter(
+    const focusables = Array.from(el.querySelectorAll<HTMLElement>('button, a[href], summary, input, select, textarea, [tabindex]')).filter(
       (n) => n.tabIndex >= 0 && !n.hasAttribute('disabled') && !n.hidden && n.getClientRects().length > 0 && !n.closest('[hidden]'),
     );
     if (focusables.length === 0) {
@@ -1216,12 +1373,33 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-function armBlurGrace(): void {
-  if (blurTimer !== null) return;
+function armAwayGrace(reason: 'blur' | 'portrait'): void {
+  // shortcut: countdown (1500ms) < 3s grace, so portrait rotation started in countdown usually expires
+  // after the match already entered racing (concede) instead of pre-race abort; upgrade if pacing changes.
+  if (blurTimer !== null) {
+    // Portrait takes over an existing blur grace with a fresh full window and the right source;
+    // blur never shortens a portrait grace.
+    if (reason !== 'portrait' || awayReason === 'portrait') return;
+    clearBlurTimer();
+  }
   const attempt = fsm.attemptId;
+  awayReason = reason;
   blurTimer = window.setTimeout(() => {
     blurTimer = null;
-    if (windowFocused || document.hidden || fsm.attemptId !== attempt) return;
+    const why = awayReason;
+    awayReason = null;
+    if (fsm.attemptId !== attempt || document.hidden) return;
+    if (why === 'portrait') {
+      if (!isTouchPortrait()) return;
+      if (fsm.phase === 'racing') awayConcede('portrait');
+      else if (fsm.phase === 'countdown') {
+        bestEffortBye();
+        closeSockets('portrait');
+        dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
+      }
+      return;
+    }
+    if (windowFocused) return;
     if (fsm.phase === 'racing') awayConcede('blur');
     else if (fsm.phase === 'countdown') {
       bestEffortBye();
@@ -1231,20 +1409,59 @@ function armBlurGrace(): void {
   }, BLUR_AWAY_GRACE_MS);
 }
 
+function syncOrientation(): void {
+  syncDeviceUi();
+  const portrait = isTouchPortrait();
+  const inMatch = fsm.phase === 'countdown' || fsm.phase === 'racing';
+  if (portrait && inMatch) {
+    if (!rotateActive) {
+      rotateActive = true;
+      input.clear();
+    }
+    if (!awayConceded) armAwayGrace('portrait');
+    renderUI();
+    return;
+  }
+  if (!portrait) {
+    const hadPortrait = rotateActive || awayReason === 'portrait';
+    rotateActive = false;
+    if (hadPortrait) input.clear();
+    if (awayReason === 'portrait') clearBlurTimer();
+    if (hadPortrait && fsm.phase === 'racing' && !windowFocused && !awayConceded) armAwayGrace('blur');
+    renderUI();
+    return;
+  }
+  if (rotateActive) {
+    rotateActive = false;
+    if (awayReason === 'portrait') clearBlurTimer();
+  }
+  if (fsm.phase === 'queued' || fsm.phase === 'matched' || fsm.phase === 'roomConnecting' || fsm.phase === 'connecting') {
+    cancelOrLeave();
+    return;
+  }
+  renderUI();
+}
+
 window.addEventListener('blur', () => {
   windowFocused = false;
   if (document.hidden) return;
   if (fsm.phase !== 'racing' && fsm.phase !== 'countdown') return;
   showToast('Focus lost — return within 3 seconds or you concede', BLUR_AWAY_GRACE_MS);
-  armBlurGrace();
+  armAwayGrace('blur');
 });
 
 window.addEventListener('focus', () => {
   windowFocused = true;
   clearBlurTimer();
-  if (away && fsm.phase === 'racing') {
+  if (away && fsm.phase === 'racing' && !awayConceded) {
     away = false;
     announceOnce('resumed', 'Match resumed');
+  }
+  if (isTouchPortrait() && (fsm.phase === 'countdown' || fsm.phase === 'racing')) {
+    rotateActive = true;
+    input.clear();
+    if (!awayConceded) armAwayGrace('portrait');
+    renderUI();
   }
   if (fsm.phase === 'racing') {
     lastFrameMs = performance.now();
@@ -1339,15 +1556,20 @@ document.addEventListener('visibilitychange', () => {
     reconcileDeadlines();
     if (fsm.phase === 'racing') {
       away = false;
-      if (windowFocused) clearBlurTimer();
-      else armBlurGrace();
+      if (isTouchPortrait()) {
+        rotateActive = true;
+        if (!awayConceded) armAwayGrace('portrait');
+      } else if (windowFocused) clearBlurTimer();
+      else armAwayGrace('blur');
       void acquireWakeLock();
     }
+    syncOrientation();
     syncPill();
   }
 });
 
 window.addEventListener('offline', () => {
+  clearBlurTimer();
   input.clear();
   syncPill();
   showToast('Offline — connection lost', 2400);
@@ -1374,6 +1596,18 @@ window.addEventListener('online', () => {
   syncPill();
   showToast('');
   announceOnce('online', 'Connection restored');
+});
+
+coarseQuery.addEventListener('change', () => {
+  input.clear();
+  syncOrientation();
+});
+portraitQuery.addEventListener('change', syncOrientation);
+window.addEventListener('resize', syncOrientation);
+window.addEventListener('orientationchange', syncOrientation);
+window.visualViewport?.addEventListener('resize', syncOrientation);
+window.addEventListener('storage', (e) => {
+  if (e.key === null || e.key === DUEL_SOUND_KEY || e.key === DUEL_MUTE_KEY) applyQuickAudioPrefs();
 });
 
 // ---------- loops ----------
@@ -1523,6 +1757,10 @@ function debugSnapshot(): {
   rttMs: number;
   hardSnaps: number;
   audio: string;
+  audioVolume: number;
+  audioMuted: boolean;
+  input: ReturnType<LocalInput['debugState']>;
+  framing: ReturnType<QuickView['debugFraming']> | null;
   quality: string | null;
   reducedMotion: boolean;
   visible: boolean;
@@ -1538,6 +1776,10 @@ function debugSnapshot(): {
     rttMs: net.rttMs,
     hardSnaps: guest?.hardSnaps ?? 0,
     audio: audio.state,
+    audioVolume: audio.getVolume(),
+    audioMuted: audio.getMuted(),
+    input: input.debugState(),
+    framing: fsm.phase === 'racing' && view ? view.debugFraming() : null,
     quality: view?.qualityTier ?? null,
     reducedMotion: view?.reducedMotion ?? false,
     visible: !document.hidden,
@@ -1596,6 +1838,7 @@ function guestClock(): void {
 
 // ---------- boot ----------
 async function boot(): Promise<void> {
+  syncDeviceUi();
   try {
     dispatch({ t: 'enter' });
   } catch {
