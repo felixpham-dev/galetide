@@ -275,6 +275,11 @@ export function readViewportSize(): {
   };
 }
 
+export interface GameViewOptions {
+  /** Optional horizontal framing cap (Quick-only opt-in); null keeps the original duel FOV. */
+  maxDuelAspect?: number | null;
+}
+
 export class GameView {
   readonly renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
@@ -383,6 +388,7 @@ export class GameView {
   private duelZoomSm = 1;
   private duelEnemyDist = 0;
   private duelFov = 57;
+  private duelMaxAspect: number | null = null;
   private fovKickSm = 0;
   private duelShakeTime = 0;
   private duelQualityTier: DuelQualityTier = 'high';
@@ -411,7 +417,9 @@ export class GameView {
     this.onContextRestored?.();
   };
 
-  constructor(canvas: HTMLCanvasElement, waves: WaveSet, visualSeed = 1) {
+  constructor(canvas: HTMLCanvasElement, waves: WaveSet, visualSeed = 1, options?: GameViewOptions) {
+    const maxAspect = options?.maxDuelAspect;
+    this.duelMaxAspect = typeof maxAspect === 'number' && Number.isFinite(maxAspect) && maxAspect > 0 ? maxAspect : null;
     this.waves = waves;
     this.visualSeed = Number.isFinite(visualSeed) ? visualSeed >>> 0 : 1;
     this.rand = mulberry32((this.visualSeed ^ SCENE_RNG_SALT) >>> 0);
@@ -514,6 +522,35 @@ export class GameView {
     };
   }
 
+  private clampDuelFov(fov: number): number {
+    if (this.duelMaxAspect === null) return fov;
+    const aspect = this.camera.aspect;
+    if (!Number.isFinite(aspect) || aspect <= 0 || aspect <= this.duelMaxAspect) return fov;
+    const half = (Math.max(1, Math.min(170, fov)) * Math.PI) / 360;
+    return (Math.atan(Math.tan(half) * (this.duelMaxAspect / aspect)) * 360) / Math.PI;
+  }
+
+  getDuelFramingInfo(): {
+    aspect: number;
+    fov: number;
+    maxDuelAspect: number | null;
+    horizontalSpanFactor: number;
+    verticalSpanFactor: number;
+    resizeCount: number;
+  } {
+    const aspect = this.camera.aspect;
+    const fov = this.camera.fov;
+    const verticalSpanFactor = Math.tan((fov * Math.PI) / 360);
+    return {
+      aspect,
+      fov,
+      maxDuelAspect: this.duelMaxAspect,
+      horizontalSpanFactor: verticalSpanFactor * aspect,
+      verticalSpanFactor,
+      resizeCount: this.resizeCount,
+    };
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -570,9 +607,18 @@ export class GameView {
     const tier = this.duelQualityTier;
     const dpr = this.duelTierDpr(tier);
     const size = readViewportSize();
+    const resized =
+      this.lastResizeWidth > 0 &&
+      (Math.abs(size.width - this.lastResizeWidth) >= 0.5 ||
+        Math.abs(size.height - this.lastResizeHeight) >= 0.5 ||
+        dpr !== this.lastResizeDpr);
+    if (resized) this.resizeCount++;
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(size.width, size.height);
     this.camera.aspect = size.width / size.height;
+    if (this.duelMaxAspect !== null) {
+      this.camera.fov = this.clampDuelFov(this.duelFov);
+    }
     this.camera.updateProjectionMatrix();
     this.lastResizeWidth = size.width;
     this.lastResizeHeight = size.height;
@@ -812,7 +858,7 @@ export class GameView {
         r.pitch = 0;
         r.y = 0;
       }
-      this.camera.fov = this.duelFov;
+      this.camera.fov = this.clampDuelFov(this.duelFov);
       this.camera.updateProjectionMatrix();
     } else if (prev > 0 && next !== prev) {
       this.shake = Math.min(0.65, this.shake * (next / prev));
@@ -835,6 +881,9 @@ export class GameView {
     this.lastResizeHeight = size.height;
     this.lastResizeDpr = dpr;
     this.camera.aspect = size.width / size.height;
+    if (this.duelMaxAspect !== null) {
+      this.camera.fov = this.clampDuelFov(this.duelFov);
+    }
     this.camera.updateProjectionMatrix();
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(size.width, size.height);
@@ -990,6 +1039,7 @@ export class GameView {
     this.duelZoomSm = 1;
     this.duelEnemyDist = 0;
     this.duelFov = 57;
+    if (this.duelMaxAspect !== null) this.camera.fov = this.clampDuelFov(57);
     this.fovKick = 0;
     this.fovKickSm = 0;
     this.duelShakeTime = 0;
@@ -1541,7 +1591,7 @@ export class GameView {
     this.duelZoomSm = 1;
     this.duelEnemyDist = Math.hypot(duel.enemy.x - p.x, duel.enemy.z - p.z);
     this.duelFov = 57;
-    this.camera.fov = 57;
+    this.camera.fov = this.clampDuelFov(57);
     this.camera.updateProjectionMatrix();
     this.shake = 0;
     this.fovKick = 0;
@@ -1732,7 +1782,7 @@ export class GameView {
     const fovTarget = 57 + 3.4 * far * autos - 0.5 * near * autos + 1.2 * fovWs + outcomeBonus;
     this.duelFov += (fovTarget - this.duelFov) * kPos;
     this.fovKickSm += (this.fovKick - this.fovKickSm) * (1 - Math.exp(-12 * dt));
-    this.camera.fov = this.duelFov + (reduced ? 0 : this.fovKickSm * qScale);
+    this.camera.fov = this.clampDuelFov(this.duelFov + (reduced ? 0 : this.fovKickSm * qScale));
     this.camera.updateProjectionMatrix();
     this.camera.lookAt(this.camTarget.x, this.camTarget.y, this.camTarget.z);
 

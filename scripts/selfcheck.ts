@@ -6514,7 +6514,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(!/id="qmToast"[^>]*role="status"/.test(quickHtml) && /id="qmSrStatus"[^>]*role="status"/.test(quickHtml), 'O5 a11y: single live status channel');
   ok(quickHtml.includes('<details id="qmHelp"') && quickHtml.includes('<summary>Help &amp; controls</summary>'), 'O5 help: accessible details reference');
   ok(quickHtml.includes('Keep screen on — hiding or locking concedes the duel.'), 'O5 help: keep-screen-on warning');
-  ok(quickHtml.includes('W/S or Up/Down throttle') && quickHtml.includes('tap DBL'), 'O5 help: desktop + touch controls reference');
+  ok(quickHtml.includes('W/S or Up/Down throttle') && quickHtml.includes('tap DOUBLE') && quickHtml.includes('hold SLOW') && quickHtml.includes('Rotate to landscape to play'), 'O5 help: desktop + touch controls reference');
   ok(quickHtml.includes('Rivals still receive your approximate region'), 'O5 region: honest local-only notice');
   ok(quickHtml.includes('No accounts, chat or match history.') && /no analytics or ads/.test(quickHtml) && /no IP, token or payload logs/i.test(quickHtml), 'O5 privacy: notice wording');
   ok(quickHtml.includes('SHOW MY REGION ON SCREEN') || quickMain.includes('SHOW MY REGION ON SCREEN'), 'O5 region: local-only toggle label');
@@ -6531,12 +6531,12 @@ function approx(a: number, b: number, eps: number, msg: string): void {
 
   // Input keyboard/AT + cleanup
   ok(/AbortController/.test(quickInput) && /buttonAbort\?\.abort\(\)/.test(quickInput), 'O5 input: rebind/destroy aborts listeners');
-  ok(/closest\('button, a, input, select, textarea, \[role="button"\]/.test(quickInput), 'O5 input: global keys do not steal button activation');
+  ok(/isTextEntryTarget/.test(quickInput) && /isControlTarget/.test(quickInput) && /activation/.test(quickInput), 'O5 input: global keys guard text entry/control activation');
   ok(/detail !== 0/.test(quickInput) && /addEventListener\('click'/.test(quickInput), 'O5 input: fire/dbl AT click support');
   ok(/addEventListener\('keydown'/.test(quickInput) && /ke\.key !== ' ' && ke\.key !== 'Enter'/.test(quickInput), 'O5 input: hold controls keyboard support');
 
   // Lifecycle
-  ok(quickMain.includes('BLUR_AWAY_GRACE_MS = 3000') && quickMain.includes('awayConcede'), 'O5 lifecycle: blur grace + away concede');
+  ok(quickMain.includes('BLUR_AWAY_GRACE_MS = 3000') && quickMain.includes('armAwayGrace') && quickMain.includes("'portrait'") && quickMain.includes('awayConcede'), 'O5 lifecycle: shared away grace + portrait + concede');
   ok(quickMain.includes("addEventListener('blur'") && quickMain.includes("addEventListener('focus'") && quickMain.includes("addEventListener('pageshow'") && quickMain.includes("addEventListener('offline'") && quickMain.includes("addEventListener('online'"), 'O5 lifecycle: blur/focus/pageshow/offline/online handlers');
   ok(/if \(away \|\| document\.hidden\) return;/.test(quickMain) && /\|\| away \|\| document\.hidden\)/.test(quickMain), 'O5 lifecycle: host stepping gated when hidden/away');
   ok(quickMain.includes('wakeLock') && /navigator as Navigator & \{ wakeLock/.test(quickMain), 'O5 lifecycle: guarded wake lock');
@@ -6547,7 +6547,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
 
   // Audio/quality/reduced motion
   ok(/import \{ GameAudio \} from '\.\/audio\.ts'/.test(quickMain) && /const audio = new GameAudio\(\)/.test(quickMain), 'O5 audio: single GameAudio singleton');
-  ok(/findBtn\.addEventListener\('click', \(\) => \{\s*startAudio\(\);/.test(quickMain) && /function startAudio/.test(quickMain), 'O5 audio: start inside FIND RIVAL gesture');
+  ok(/findBtn\.addEventListener\('click', \(\) => \{\s*(?:if \([^\n]*\) return;\s*)?startAudio\(\);/.test(quickMain) && /function startAudio/.test(quickMain), 'O5 audio: start inside FIND RIVAL gesture');
   ok(/audio\.setHidden\(true\)/.test(quickMain) && /audio\.sync\(\)/.test(quickMain) && /audio\.suspend\(\)/.test(quickMain) && /audio\.dispose\(\)/.test(quickMain), 'O5 audio: visibility lifecycle hooks');
   ok(/audio\.sinking\(/.test(quickMain) && /audio\.stinger\(/.test(quickMain), 'O5 audio: outcome cues');
   ok(/setAudio\(/.test(quickMain) && /audio\?\.cannon\(/.test(quickView) && /audio\?\.hitWood\(/.test(quickView) && /audio\?\.splash\(/.test(quickView) && /audio\?\.reefHit\(/.test(quickView) && /audio\?\.lightningWarn\(/.test(quickView) && /audio\?\.lightningStrike\(/.test(quickView), 'O5 audio: existing cue map wired without new cues');
@@ -6555,6 +6555,34 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/setDuelComfort\(reduced, reduced \? 0 : 1\)/.test(quickView) && /effectiveReduceMotion\(/.test(quickView), 'O5 motion: effective reduce motion + shakeScale 0');
   ok(/localStorage\.getItem\(key\)/.test(quickView) && !/localStorage\.(setItem|removeItem)/.test(quickView), 'O5 quality: solo prefs read-only (never written by quick)');
   ok(!/new AudioContext/.test(quickMain + quickView + transport), 'O5 audio: no second AudioContext outside GameAudio');
+
+  // MN1 Quick UI/input parity: touch gating, two clusters, SLOW, orientation, framing, read-only audio.
+  {
+    const scene = read('src/render/scene.ts');
+    const readmeNow = read('README.md');
+    ok(/id="qmTouchLeft"/.test(quickHtml) && /id="qmTouchRight"/.test(quickHtml) && /data-qc="slow"/.test(quickHtml), 'MN1 html: two touch clusters + slow control');
+    ok(['left', 'right', 'thr', 'slow', 'fire', 'dbl'].every((c) => quickHtml.includes(`data-qc="${c}"`)) && /id="qmTouch"[^>]*hidden/.test(quickHtml), 'MN1 html: six controls + hidden by default');
+    ok(['LEFT', 'RIGHT', 'THROTTLE', 'SLOW', 'FIRE', 'DOUBLE'].every((t) => quickHtml.includes(t)) && /aria-label="Steer left"/.test(quickHtml) && /aria-label="Slow or cut throttle"/.test(quickHtml), 'MN1 html: clear touch labels + aria labels');
+    ok(/id="qmHint"/.test(quickHtml) && /class="qm-help-kb"/.test(quickHtml) && /class="qm-help-touch"/.test(quickHtml) && /id="qmRotateNote"/.test(quickHtml) && /id="qmRotate"/.test(quickHtml), 'MN1 html: hint + device help split + rotate note/overlay');
+    ok((quickHtml.match(/data-qm-start/g) || []).length >= 2, 'MN1 html: preflight match-entry links gated');
+    ok(/body:not\(\.touch-input\)\s+#qmTouch/.test(quickCss) || /body:not\(\.touch-input\)\s*#qmTouch/.test(quickCss), 'MN1 css: desktop hides touch controls');
+    ok(/\.qm-touch-left/.test(quickCss) && /\.qm-touch-right/.test(quickCss) && /\.qm-touch-cluster\s*\{[^}]*gap:\s*8px/.test(quickCss) && /\.qm-touch-right\s*\{[^}]*repeat\(2,/.test(quickCss) && /\.qm-touch button\s*\{[^}]*min-height:\s*56px/.test(quickCss), 'MN1 css: two clusters + gap>=8 + 2x2 right + >=56px controls');
+    ok(/body\.touch-input\s+\.qm-hint/.test(quickCss) && /body\.touch-input\s+\.qm-help-kb/.test(quickCss) && /\.qm-rotate-note/.test(quickCss), 'MN1 css: device-aware help/hint + rotate note');
+    ok(/isTextEntryTarget/.test(quickInput) && /isControlTarget/.test(quickInput) && /held[^=]*=\s*\{[^}]*slow/.test(quickInput) && /this\.held\.slow/.test(quickInput) && /debugState\(|snapshot\(/.test(quickInput), 'MN1 input: guard helpers + slow hold + debug state');
+    ok(/isTouchPortrait/.test(quickMain) && /orientationchange/.test(quickMain) && /armAwayGrace/.test(quickMain) && /rotateActive/.test(quickMain) && !/portraitTimer/.test(quickMain), 'MN1 orientation: single shared timer + portrait gate');
+    ok(/maxDuelAspect/.test(scene) && /getDuelFramingInfo/.test(scene) && /clampDuelFov/.test(scene) && /QUICK_MAX_DUEL_ASPECT\s*=\s*1\.84/.test(quickView) && /maxDuelAspect:\s*QUICK_MAX_DUEL_ASPECT/.test(quickView) && /debugFraming/.test(quickView), 'MN1 framing: default-off opt-in + actual metrics');
+    ok(/DUEL_SOUND_KEY/.test(quickView) && /DUEL_MUTE_KEY/.test(quickView) && /parseSoundVolume/.test(quickView) && /parseMuted/.test(quickView) && /readQuickAudioPrefs/.test(quickView), 'MN1 audio: solo sound/mute read-only helper');
+    ok(/readQuickAudioPrefs/.test(quickMain) && /audio\.setVolume\(/.test(quickMain) && /audio\.setMuted\(/.test(quickMain) && /audioVolume:/.test(quickMain) && /audioMuted:/.test(quickMain) && /addEventListener\('storage'/.test(quickMain), 'MN1 audio: prefs applied + live storage + debug fields');
+    ok(/input:\s*(?:input\.debugState\(\)|\{)/.test(quickMain) && /framing:/.test(quickMain) && /__quickDebug[^}]*snapshot: \(\) => debugSnapshot\(\)/.test(quickMain), 'MN1 debug: additive input/framing/audio snapshot only');
+    ok(/SLOW/.test(readmeNow) && /Rotate to landscape/.test(readmeNow) && !/hold L \/ FWD \/ R/.test(readmeNow), 'MN1 README: Quick controls updated');
+    ok(/quality, motion, sound and mute preferences read-only/i.test(readmeNow) && !/quality\/motion preferences read-only/.test(readmeNow) && /__quickDebug/.test(readmeNow), 'MN1 README: sound/mute read-only + debug hook documented');
+    ok(/isControlTarget/.test(quickInput) && /input, select, textarea/.test(quickInput) && /held\[control\]\.add|held\[control as HoldControl\]\.add/.test(quickInput) && /endKeyHold/.test(quickInput) && /closest\('#qmTouch'\)/.test(quickInput), 'MN1 input: multi-source holds + non-text controls + cluster contextmenu');
+    ok(/keydown[\s\S]{0,200}isTouchPortrait\(\)[\s\S]{0,80}preventDefault/.test(quickMain) && /coarseQuery\.addEventListener\('change', \(\) => \{\s*input\.clear\(\)/.test(quickMain) && /summary, input, select, textarea/.test(quickMain) && /wakeLockEpoch/.test(quickMain) && /clearBlurTimer\(\);\s*input\.clear\(\)/.test(quickMain), 'MN1 lifecycle: portrait link keydown, coarse clear, summary tab, wake-lock epoch, offline timer');
+    ok(/reason !== 'portrait' \|\| awayReason === 'portrait'/.test(quickMain) && /framing: fsm\.phase === 'racing'/.test(quickMain), 'MN1 orientation/debug: portrait grace takeover + framing null outside racing');
+    const quickPrefCalls = Array.from(quickView.matchAll(/readSoloPref\(([^)]+)\)/g)).map((m) => m[1].trim()).filter((k) => !k.includes(':'));
+    ok(quickPrefCalls.length >= 4 && quickPrefCalls.every((k) => ['DUEL_QUALITY_KEY', 'DUEL_MOTION_KEY', 'DUEL_SOUND_KEY', 'DUEL_MUTE_KEY'].includes(k)) && !/sessionStorage|localStorage\.(?:clear|removeItem|setItem)/.test(quickView), 'MN1 audio: solo prefs read-only + allowlisted keys only');
+    ok(!/sessionStorage|localStorage\.(?:clear|removeItem)/.test(quickMain) && !/sessionStorage/.test(quickInput), 'MN1 storage: no remove/clear/sessionStorage in quick');
+  }
 
   // Worker logging/obs config
   ok(/\[observability\]/.test(wrangler) && /\[observability\.logs\]/.test(wrangler) && /invocation_logs = false/.test(wrangler) && /head_sampling_rate = 0\.1/.test(wrangler), 'O5 worker: observability without invocation logs');

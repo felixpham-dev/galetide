@@ -24,14 +24,20 @@ import type { ShipState } from '../sim/duelShared.ts';
 import { ARENA_RADIUS } from '../sim/duelShared.ts';
 import {
   DUEL_MOTION_KEY,
+  DUEL_MUTE_KEY,
   DUEL_QUALITY_KEY,
+  DUEL_SOUND_KEY,
   bootQuality,
   effectiveReduceMotion,
   parseMotionPref,
+  parseMuted,
   parseQualityPref,
+  parseSoundVolume,
   qualityPostfx,
   type DuelQualityTier,
 } from '../sim/duelSettings.ts';
+
+export const QUICK_MAX_DUEL_ASPECT = 1.84;
 
 export interface QuickAudioSink {
   cannon(power?: number, dist?: number, double?: boolean): void;
@@ -48,6 +54,14 @@ function readSoloPref(key: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Read-only solo sound/mute preferences for Quick audio; never written by /quick. */
+export function readQuickAudioPrefs(): { volume: number; muted: boolean } {
+  return {
+    volume: parseSoundVolume(readSoloPref(DUEL_SOUND_KEY)),
+    muted: parseMuted(readSoloPref(DUEL_MUTE_KEY)),
+  };
 }
 
 const OUTCOME_REASONS: PvpOutcomeReason[] = ['sunk', 'timeout', 'surrender', 'disconnect', 'idle'];
@@ -98,7 +112,7 @@ export class QuickView {
   constructor(canvas: HTMLCanvasElement, seed: number) {
     this.seed = seed;
     this.waves = makeDuelWaveSet(seed);
-    this.view = new GameView(canvas, this.waves, seed);
+    this.view = new GameView(canvas, this.waves, seed, { maxDuelAspect: QUICK_MAX_DUEL_ASPECT });
     // Read solo quality preference read-only; never write solo keys from /quick.
     const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
     const lowCores = typeof navigator.hardwareConcurrency === 'number' && navigator.hardwareConcurrency > 0 && navigator.hardwareConcurrency <= 4;
@@ -341,6 +355,27 @@ export class QuickView {
 
   getLayout(): ReturnType<GameView['getLayoutInfo']> {
     return this.view.getLayoutInfo();
+  }
+
+  debugFraming(): {
+    aspect: number;
+    fov: number;
+    maxDuelAspect: number | null;
+    horizontalSpanFactor: number;
+    verticalSpanFactor: number;
+    resizeCount: number;
+    layout: ReturnType<GameView['getLayoutInfo']>;
+    ships: { x: number; y: number; visible: boolean; infront: boolean }[];
+  } {
+    const info = this.view.getDuelFramingInfo();
+    const frame = this.lastFrame;
+    const ships = frame
+      ? frame.ships.map((s) => {
+          const p = this.view.projectPoint(s.x, s.y, s.z);
+          return { x: p.x, y: p.y, visible: p.visible, infront: p.infront };
+        })
+      : [];
+    return { ...info, layout: this.view.getLayoutInfo(), ships };
   }
 
   dispose(): void {
