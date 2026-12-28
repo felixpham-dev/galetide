@@ -10,17 +10,178 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="GALETIDE" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black" />
-    <meta http-equiv="refresh" content="0; url=/duel" />
-    <meta name="description" content="GALETIDE — Broadside Duel in the storm." />
+    <meta name="description" content="GALETIDE — storm-sea broadside duels against AI and the three-fight Storm Run." />
     <link
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a1219'/%3E%3Cpath d='M3 20c4-5 8-5 12 0s8 5 14 0v4c-6 5-10 5-14 0s-8-5-12 0z' fill='%236fe3f2'/%3E%3C/svg%3E"
     />
-    <link rel="canonical" href="/duel" />
-    <title>GALETIDE — Broadside Duel</title>
+    <link rel="canonical" href="/" vite-ignore />
+    <title>GALETIDE — Main Menu</title>
   </head>
-  <body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0a1219;color:#cfe6f2;font-family:system-ui,sans-serif">
-    <p>Loading Broadside Duel… <a href="/duel" style="color:#6fe3f2">Enter</a></p>
-    <script>location.replace('/duel' + location.search + location.hash);</script>
+  <body class="menu-page">
+    <header class="menu-top">
+      <span class="menu-brand" aria-label="GALETIDE">GALETIDE</span>
+      <button
+        id="menu-settings-btn"
+        class="menu-icon-btn"
+        type="button"
+        aria-label="Settings"
+        aria-haspopup="dialog"
+        aria-controls="menu-settings"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path
+            d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Zm8.4 4.7v-2.4l-2.1-.5a6.7 6.7 0 0 0-.7-1.6l1.2-1.8-1.7-1.7-1.8 1.2a6.7 6.7 0 0 0-1.6-.7L13.2 3.6h-2.4l-.5 2.1a6.7 6.7 0 0 0-1.6.7L6.9 5.2 5.2 6.9l1.2 1.8a6.7 6.7 0 0 0-.7 1.6l-2.1.5v2.4l2.1.5c.2.6.4 1.1.7 1.6l-1.2 1.8 1.7 1.7 1.8-1.2c.5.3 1 .5 1.6.7l.5 2.1h2.4l.5-2.1c.6-.2 1.1-.4 1.6-.7l1.8 1.2 1.7-1.7-1.2-1.8c.3-.5.5-1 .7-1.6l2.1-.5Z"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
+    </header>
+
+    <main id="menu-main" class="menu-shell">
+      <section class="menu-hero" aria-labelledby="menu-title">
+        <p class="menu-kicker">STORM-SEA BROADSIDE DUELS</p>
+        <h1 id="menu-title">Choose your seas.</h1>
+        <p class="menu-tagline">Solo duels against the storm, or one more run through the gale.</p>
+      </section>
+
+      <section class="menu-modes" aria-label="Game modes">
+        <a id="menu-duel-link" class="menu-card menu-card-primary" href="/duel">
+          <span class="menu-card-tag">1v1 VS AI</span>
+          <span class="menu-card-title">BROADSIDE DUEL</span>
+          <span class="menu-card-desc">Practice, Daily Duel and Ghost Challenge.</span>
+          <span class="menu-card-cta">PLAY DUEL</span>
+        </a>
+
+        <div
+          id="menu-quick-card"
+          class="menu-card menu-card-locked"
+          role="group"
+          aria-disabled="true"
+          aria-labelledby="menu-quick-title"
+          aria-describedby="menu-quick-desc menu-quick-badge"
+        >
+          <span class="menu-card-tag">1v1 ONLINE</span>
+          <span id="menu-quick-title" class="menu-card-title">QUICK MATCH</span>
+          <span id="menu-quick-desc" class="menu-card-desc">Race a stranger online. Not open yet.</span>
+          <span id="menu-quick-badge" class="menu-badge">COMING SOON</span>
+        </div>
+      </section>
+
+      <details id="menu-more" class="menu-more">
+        <summary>More ways to play</summary>
+        <div class="menu-more-body">
+          <a id="menu-run-link" class="menu-card menu-card-secondary" href="/run">
+            <span class="menu-card-tag">3 FIGHTS · ONE HULL</span>
+            <span class="menu-card-title">STORM RUN</span>
+            <span class="menu-card-desc">Cinder, Long Tom and Barnacle in one gauntlet.</span>
+            <span class="menu-card-cta">START STORM RUN</span>
+          </a>
+        </div>
+      </details>
+    </main>
+
+    <footer class="menu-footer">
+      <p>No accounts · No ads · No tracking</p>
+      <button id="menu-privacy-btn" class="menu-text-btn" type="button">Privacy</button>
+    </footer>
+
+    <dialog id="menu-settings" class="menu-settings" aria-labelledby="menu-settings-title" aria-modal="true">
+      <div class="menu-settings-head">
+        <h2 id="menu-settings-title">Settings</h2>
+        <button id="menu-settings-close" class="menu-icon-btn" type="button" aria-label="Close settings">
+          <span aria-hidden="true">×</span>
+        </button>
+      </div>
+
+      <div class="menu-settings-body">
+        <section class="menu-section" aria-labelledby="menu-sound-title">
+          <h3 id="menu-sound-title">Sound</h3>
+          <div class="menu-row">
+            <span class="menu-row-label" id="menu-volume-label">VOLUME</span>
+            <div class="menu-sound">
+              <input
+                id="menu-sound-range"
+                type="range"
+                min="0"
+                max="100"
+                step="5"
+                value="55"
+                aria-label="Sound volume"
+              />
+              <span id="menu-sound-value" class="menu-value">55</span>
+              <button id="menu-sound-mute" class="menu-toggle" type="button" aria-pressed="false" aria-label="Mute sound">
+                MUTE
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="menu-section" aria-labelledby="menu-display-title">
+          <h3 id="menu-display-title">Display</h3>
+          <div class="menu-row">
+            <span class="menu-row-label" id="menu-quality-label">QUALITY</span>
+            <div class="menu-seg" role="group" aria-labelledby="menu-quality-label">
+              <button id="menu-quality-auto" type="button" aria-pressed="false">AUTO</button>
+              <button id="menu-quality-high" type="button" aria-pressed="false">HIGH</button>
+              <button id="menu-quality-medium" type="button" aria-pressed="false">MED</button>
+              <button id="menu-quality-low" type="button" aria-pressed="false">LOW</button>
+            </div>
+          </div>
+          <div class="menu-row">
+            <span class="menu-row-label" id="menu-motion-label">MOTION</span>
+            <div class="menu-seg" role="group" aria-labelledby="menu-motion-label">
+              <button id="menu-motion-auto" type="button" aria-pressed="false">AUTO</button>
+              <button id="menu-motion-reduce" type="button" aria-pressed="false">REDUCE</button>
+              <button id="menu-motion-full" type="button" aria-pressed="false">FULL</button>
+            </div>
+          </div>
+          <div class="menu-row">
+            <span class="menu-row-label" id="menu-shake-label">SHAKE</span>
+            <div class="menu-seg" role="group" aria-labelledby="menu-shake-label">
+              <button id="menu-shake-off" type="button" aria-pressed="false">OFF</button>
+              <button id="menu-shake-low" type="button" aria-pressed="false">LOW</button>
+              <button id="menu-shake-full" type="button" aria-pressed="false">FULL</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="menu-section" aria-labelledby="menu-controls-title">
+          <h3 id="menu-controls-title">Controls</h3>
+          <div class="menu-control-block" data-scheme="keyboard">
+            <h4>Keyboard</h4>
+            <p><strong>W/S or ↑/↓</strong> throttle · <strong>A/D or ←/→</strong> steer</p>
+            <p><strong>SPACE / F / click</strong> — broadside · hold 0.45s, release — double-shot</p>
+            <p><strong>Q/E</strong> look · <strong>C</strong> view · <strong>V</strong> recenter · <strong>Z/X</strong> zoom</p>
+            <p><strong>R</strong> restart · <strong>ESC</strong> pause · <strong>G</strong> casual assist (Broadside Duel)</p>
+          </div>
+          <div class="menu-control-block" data-scheme="touch">
+            <h4>Touch</h4>
+            <p><strong>STEER</strong> — hold ◀ / ▶ · both = straight</p>
+            <p><strong>THROTTLE</strong> — slider (Standard) or hold BOOST / BRAKE (Casual)</p>
+            <p><strong>FIRE</strong> — tap broadside · hold 0.45s, release — double-shot</p>
+            <p><strong>PAUSE</strong> — top-right · CAM · ⟲ chase · RESTART twice to confirm</p>
+            <p>Rotate to landscape; your fight auto-pauses if you leave or turn upright.</p>
+          </div>
+          <p class="menu-note">Quick Match controls will be listed here when it opens.</p>
+        </section>
+
+        <section class="menu-section" aria-labelledby="menu-privacy-title">
+          <h3 id="menu-privacy-title" tabindex="-1">Privacy</h3>
+          <p>
+            No accounts, no ads, no analytics. Settings and progress stay in this browser. Online matches are relayed by Cloudflare without storing match history. Quick Match shows an approximate country/region to your rival.
+          </p>
+        </section>
+      </div>
+
+      <div class="menu-settings-foot">
+        <button id="menu-settings-done" class="menu-primary-btn" type="button">Done</button>
+      </div>
+    </dialog>
+
+    <script type="module" src="/src/menuMain.ts"></script>
   </body>
 </html>
