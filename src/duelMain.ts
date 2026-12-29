@@ -1141,6 +1141,8 @@ function updatePauseUI(): void {
   const muteBtn = el('soundMuteBtn') as HTMLButtonElement;
   setPressed(muteBtn, soundMuted);
   muteBtn.textContent = soundMuted ? 'UNMUTE' : 'MUTE';
+  muteBtn.setAttribute('aria-label', soundMuted ? 'Unmute sound' : 'Mute sound');
+  (el('soundRange') as HTMLInputElement).setAttribute('aria-valuetext', soundMuted ? `Muted, volume ${soundVolume}` : String(soundVolume));
   (el('audioResumeBtn') as HTMLButtonElement).hidden = !audio.needsResumePrompt;
 }
 

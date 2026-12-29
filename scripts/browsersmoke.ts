@@ -77,6 +77,9 @@ type M1Scenario =
   | 'menu-canhigh-false'
   | 'menu-low-override'
   | 'menu-malformed'
+  | 'mn2-solo-storage-fail'
+  | 'mn2-pause-viewport'
+  | 'mn2-pause-mobile-viewport'
   | 'm6-casual-layout'
   | 'm6-a11y'
   | 'm6-coach-stages'
@@ -943,6 +946,40 @@ ${MENU_WRITE_SPY_SCRIPT}`,
     path: '/mobile?reason=webgl2&retry=%2F%2Fevil.example%2Fduel',
     expectPath: '/mobile',
     screenshot: 'm6-mobile-bad-retry-390x844.png',
+  },
+  {
+    name: 'mn2-solo-storage-fail',
+    kind: 'game',
+    profile: 'desktop',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'mn2-solo-storage-fail-1280x720.png',
+    desktopOverride: true,
+    preScript: `(() => {
+      const fail = () => { throw new Error('storage blocked'); };
+      try { Storage.prototype.getItem = fail; Storage.prototype.setItem = fail; Storage.prototype.removeItem = fail; } catch {}
+    })()`,
+    scenario: 'mn2-solo-storage-fail',
+  },
+  {
+    name: 'mn2-pause-viewport',
+    kind: 'game',
+    profile: 'desktop',
+    path: `/duel?debug=1&desktop=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'mn2-pause-viewport-1280x720.png',
+    desktopOverride: true,
+    scenario: 'mn2-pause-viewport',
+  },
+  {
+    name: 'mn2-pause-mobile-viewport',
+    kind: 'game',
+    profile: 'phone-landscape',
+    path: `/duel?debug=1&seed=${SEED}`,
+    expectPath: '/duel',
+    screenshot: 'mn2-pause-mobile-viewport-844x390.png',
+    preScript: "try { localStorage.setItem('galetide.duel.casual.v1', '0'); localStorage.setItem('galetide.duel.onboarded.v1', '1'); } catch {}",
+    scenario: 'mn2-pause-mobile-viewport',
   },
 ];
 
@@ -3430,6 +3467,96 @@ async function menuLayoutInfo(cdp: CdpClient, sessionId: string): Promise<MenuLa
   );
 }
 
+interface PausePrefsInfo {
+  visible: boolean;
+  quality: { auto: boolean; high: boolean; medium: boolean; low: boolean };
+  motion: { auto: boolean; reduce: boolean; full: boolean };
+  shake: { off: boolean; low: boolean; full: boolean };
+  volume: string;
+  valueText: string;
+  valueAttr: string;
+  muteText: string;
+  muteLabel: string;
+  mutePressed: boolean;
+  casualHidden: boolean;
+  keyboardText: string;
+  menuLink: { visible: boolean; href: string | null; text: string; h: number; w: number; focusable: boolean };
+  storage: Record<string, string | null> | null;
+}
+
+const PAUSE_PREFS_EXPR = `(() => {
+  const q = (id) => document.getElementById(id);
+  const pressed = (id) => { const e = q(id); return !!e && e.getAttribute('aria-pressed') === 'true'; };
+  const range = q('sound-range');
+  const val = q('sound-val');
+  const mute = q('sound-mute-btn');
+  const overlay = q('duel-pause');
+  const casual = q('setting-casual');
+  const kb = document.querySelector('#pause-controls .help-keyboard');
+  const link = q('duel-pause-menu-link');
+  const lr = link ? link.getBoundingClientRect() : null;
+  let storage = null;
+  try {
+    storage = {};
+    for (const k of ['quality', 'motion', 'shake', 'sound', 'mute']) storage['galetide.duel.' + k + '.v1'] = localStorage.getItem('galetide.duel.' + k + '.v1');
+  } catch { storage = null; }
+  return {
+    visible: !!overlay && !overlay.hidden && getComputedStyle(overlay).display !== 'none',
+    quality: { auto: pressed('quality-auto'), high: pressed('quality-high'), medium: pressed('quality-medium'), low: pressed('quality-low') },
+    motion: { auto: pressed('motion-auto'), reduce: pressed('motion-reduce'), full: pressed('motion-full') },
+    shake: { off: pressed('shake-off'), low: pressed('shake-low'), full: pressed('shake-full') },
+    volume: range instanceof HTMLInputElement ? range.value : '',
+    valueText: val ? val.textContent || '' : '',
+    valueAttr: range ? range.getAttribute('aria-valuetext') || '' : '',
+    muteText: mute ? mute.textContent || '' : '',
+    muteLabel: mute ? mute.getAttribute('aria-label') || '' : '',
+    mutePressed: pressed('sound-mute-btn'),
+    casualHidden: !casual || casual.hidden || getComputedStyle(casual).display === 'none',
+    keyboardText: kb ? kb.textContent || '' : '',
+    menuLink: {
+      visible: !!link && !!lr && lr.width >= 44 && lr.height >= 44 && !!overlay && !overlay.hidden,
+      href: link ? link.getAttribute('href') : null,
+      text: link ? (link.textContent || '').trim() : '',
+      h: lr ? lr.height : 0,
+      w: lr ? lr.width : 0,
+      focusable: !!link && link.tabIndex >= 0,
+    },
+    storage,
+  };
+})()`;
+
+async function readPausePrefs(cdp: CdpClient, sessionId: string): Promise<PausePrefsInfo | null> {
+  return tryEvaluate<PausePrefsInfo>(cdp, sessionId, PAUSE_PREFS_EXPR);
+}
+
+async function waitSoloPathRacing(cdp: CdpClient, sessionId: string, path: string, timeoutMs = 18000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ready = await tryEvaluate<boolean>(
+      cdp,
+      sessionId,
+      `location.pathname === ${JSON.stringify(path)} && !!window.__galetideDebug && window.__galetideDebug.snapshot().phase === 'racing'`,
+    );
+    if (ready) return true;
+    await delay(150);
+  }
+  return false;
+}
+
+async function waitMenuPath(cdp: CdpClient, sessionId: string, timeoutMs = 10000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ready = await tryEvaluate<boolean>(
+      cdp,
+      sessionId,
+      "location.pathname === '/' && document.readyState === 'complete' && !!document.getElementById('menu-settings-btn')",
+    );
+    if (ready) return true;
+    await delay(100);
+  }
+  return false;
+}
+
 async function runMenuDesktopScenario(
   cdp: CdpClient,
   sessionId: string,
@@ -3791,34 +3918,14 @@ async function runMenuDesktopScenario(
     await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
     await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
     await delay(120);
-    const soloPrefs = await tryEvaluate<{
-      qualityMedium: boolean; qualityHigh: boolean; motionReduce: boolean; shakeLow: boolean;
-      sound: string; valueText: string; mutePressed: boolean; muteText: string;
-      storage: Record<string, string | null>;
-    }>(
-      cdp,
-      sessionId,
-      `(() => {
-        const pressed = (id) => { const e = document.getElementById(id); return !!e && e.getAttribute('aria-pressed') === 'true'; };
-        const range = document.getElementById('sound-range');
-        const val = document.getElementById('sound-val');
-        const mute = document.getElementById('sound-mute-btn');
-        let storage = {};
-        try {
-          for (const k of ['quality', 'motion', 'shake', 'sound', 'mute']) storage['galetide.duel.' + k + '.v1'] = localStorage.getItem('galetide.duel.' + k + '.v1');
-        } catch {}
-        return {
-          qualityMedium: pressed('quality-medium'), qualityHigh: pressed('quality-high'), motionReduce: pressed('motion-reduce'), shakeLow: pressed('shake-low'),
-          sound: range ? range.value : '', valueText: val ? val.textContent || '' : '', mutePressed: pressed('sound-mute-btn'), muteText: mute ? mute.textContent || '' : '', storage,
-        };
-      })()`,
-    );
+    const soloPrefs = await readPausePrefs(cdp, sessionId);
     check(
       'solo Pause: menu settings roundtrip (quality/motion/shake/sound/mute)',
       !!soloPrefs &&
-        soloPrefs.qualityMedium && !soloPrefs.qualityHigh &&
-        soloPrefs.motionReduce && soloPrefs.shakeLow &&
-        soloPrefs.sound === '85' && soloPrefs.valueText === 'MUTED' &&
+        soloPrefs.visible &&
+        soloPrefs.quality.medium && !soloPrefs.quality.high &&
+        soloPrefs.motion.reduce && soloPrefs.shake.low &&
+        soloPrefs.volume === '85' && soloPrefs.valueText === 'MUTED' &&
         soloPrefs.mutePressed && soloPrefs.muteText === 'UNMUTE' &&
         soloPrefs.storage?.['galetide.duel.quality.v1'] === 'medium' &&
         soloPrefs.storage?.['galetide.duel.motion.v1'] === '1' &&
@@ -3826,6 +3933,39 @@ async function runMenuDesktopScenario(
         soloPrefs.storage?.['galetide.duel.sound.v1'] === '85' &&
         soloPrefs.storage?.['galetide.duel.mute.v1'] === '1',
       JSON.stringify(soloPrefs),
+    );
+    check(
+      'MN2 Pause: mute aria-label + valuetext + F keyboard copy match menu',
+      !!soloPrefs &&
+        soloPrefs.muteLabel === 'Unmute sound' &&
+        soloPrefs.valueAttr === 'Muted, volume 85' &&
+        soloPrefs.keyboardText.includes('SPACE / F / click') &&
+        soloPrefs.keyboardText.includes('hold 0.45s, release — double-shot') &&
+        !soloPrefs.keyboardText.includes('SPACE / click') &&
+        soloPrefs.menuLink.visible && soloPrefs.menuLink.focusable && soloPrefs.menuLink.href === '/' && soloPrefs.menuLink.text === 'MAIN MENU',
+      JSON.stringify({ label: soloPrefs?.muteLabel, attr: soloPrefs?.valueAttr, kb: soloPrefs?.keyboardText.slice(0, 180), link: soloPrefs?.menuLink }),
+    );
+    await clickElement(cdp, sessionId, '#sound-mute-btn');
+    await delay(80);
+    const duetUnmuted = await readPausePrefs(cdp, sessionId);
+    check(
+      'MN2 Pause: unmute updates aria-label + range valuetext',
+      !!duetUnmuted &&
+        !duetUnmuted.mutePressed && duetUnmuted.muteText === 'MUTE' && duetUnmuted.muteLabel === 'Mute sound' &&
+        duetUnmuted.valueText === '85' && duetUnmuted.valueAttr === '85' &&
+        duetUnmuted.storage?.['galetide.duel.mute.v1'] === '0',
+      JSON.stringify({ pressed: duetUnmuted?.mutePressed, text: duetUnmuted?.muteText, label: duetUnmuted?.muteLabel, val: duetUnmuted?.valueText, attr: duetUnmuted?.valueAttr, stored: duetUnmuted?.storage?.['galetide.duel.mute.v1'] }),
+    );
+    await clickElement(cdp, sessionId, '#sound-mute-btn');
+    await delay(80);
+    const duelMutedAgain = await readPausePrefs(cdp, sessionId);
+    check(
+      'MN2 Pause: re-mute restores aria-label + valuetext',
+      !!duelMutedAgain &&
+        duelMutedAgain.mutePressed && duelMutedAgain.muteText === 'UNMUTE' && duelMutedAgain.muteLabel === 'Unmute sound' &&
+        duelMutedAgain.valueText === 'MUTED' && duelMutedAgain.valueAttr === 'Muted, volume 85' &&
+        duelMutedAgain.storage?.['galetide.duel.mute.v1'] === '1',
+      JSON.stringify({ label: duelMutedAgain?.muteLabel, attr: duelMutedAgain?.valueAttr, stored: duelMutedAgain?.storage?.['galetide.duel.mute.v1'] }),
     );
     const pauseLink = await tryEvaluate<{ visible: boolean; href: string | null; text: string; h: number; resultDom: boolean }>(
       cdp,
@@ -3859,6 +3999,112 @@ async function runMenuDesktopScenario(
     }
     const finalSoloPath = await tryEvaluate<string>(cdp, sessionId, 'location.pathname + location.search + "|" + document.title');
     check('solo MAIN MENU: clicking Pause link returns to / menu', clicked && back, JSON.stringify({ clicked, back, finalSoloPath }));
+
+    if (back) {
+      await clickElement(cdp, sessionId, '#menu-settings-btn');
+      await delay(80);
+      const menuAfterDuel = await menuReadSettings(cdp, sessionId);
+      check(
+        'MN2 menu roundtrip: 5 settings preserved after /duel Pause MAIN MENU',
+        !!menuAfterDuel &&
+          menuAfterDuel.open && menuAfterDuel.quality.medium && menuAfterDuel.motion.reduce && menuAfterDuel.shake.low &&
+          menuAfterDuel.volume === '85' && menuAfterDuel.mutePressed && menuAfterDuel.muteText === 'UNMUTE' && menuAfterDuel.muteLabel === 'Unmute sound' &&
+          menuAfterDuel.valueAttr === 'Muted, volume 85' &&
+          menuAfterDuel.storage?.['galetide.duel.quality.v1'] === 'medium' &&
+          menuAfterDuel.storage?.['galetide.duel.motion.v1'] === '1' &&
+          menuAfterDuel.storage?.['galetide.duel.shake.v1'] === '50' &&
+          menuAfterDuel.storage?.['galetide.duel.sound.v1'] === '85' &&
+          menuAfterDuel.storage?.['galetide.duel.mute.v1'] === '1',
+        JSON.stringify({ q: menuAfterDuel?.quality, m: menuAfterDuel?.motion, s: menuAfterDuel?.shake, v: menuAfterDuel?.volume, mute: menuAfterDuel?.muteText, label: menuAfterDuel?.muteLabel, attr: menuAfterDuel?.valueAttr }),
+      );
+      await clickElement(cdp, sessionId, '#menu-settings-done');
+      await delay(60);
+
+      // MN2 roundtrip: /run Pause shows the same 5 settings, hides Casual, and returns to menu.
+      await evaluate(cdp, sessionId, `location.href = '/run?debug=1&desktop=1&seed=${SEED}'`);
+      const runRacing = await waitSoloPathRacing(cdp, sessionId, '/run');
+      check('MN2 /run roundtrip: reaches racing', runRacing);
+      if (runRacing) {
+        await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+        await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+        await delay(120);
+        const runPrefs = await readPausePrefs(cdp, sessionId);
+        check(
+          'MN2 /run Pause: 5 settings + dynamic aria + F copy + Casual hidden',
+          !!runPrefs &&
+            runPrefs.visible && runPrefs.casualHidden &&
+            runPrefs.quality.medium && !runPrefs.quality.high &&
+            runPrefs.motion.reduce && runPrefs.shake.low &&
+            runPrefs.volume === '85' && runPrefs.valueText === 'MUTED' &&
+            runPrefs.mutePressed && runPrefs.muteText === 'UNMUTE' && runPrefs.muteLabel === 'Unmute sound' &&
+            runPrefs.valueAttr === 'Muted, volume 85' &&
+            runPrefs.keyboardText.includes('SPACE / F / click') && !runPrefs.keyboardText.includes('SPACE / click') &&
+            runPrefs.menuLink.visible && runPrefs.menuLink.focusable && runPrefs.menuLink.href === '/' &&
+            runPrefs.storage?.['galetide.duel.quality.v1'] === 'medium' &&
+            runPrefs.storage?.['galetide.duel.motion.v1'] === '1' &&
+            runPrefs.storage?.['galetide.duel.shake.v1'] === '50' &&
+            runPrefs.storage?.['galetide.duel.sound.v1'] === '85' &&
+            runPrefs.storage?.['galetide.duel.mute.v1'] === '1',
+          JSON.stringify(runPrefs),
+        );
+        await clickElement(cdp, sessionId, '#duel-pause-menu-link');
+        const runBack = await waitMenuPath(cdp, sessionId);
+        check('MN2 /run MAIN MENU: returns to /', runBack);
+        if (runBack) {
+          await clickElement(cdp, sessionId, '#menu-settings-btn');
+          await delay(80);
+          const menuAfterRun = await menuReadSettings(cdp, sessionId);
+          check(
+            'MN2 menu roundtrip: 5 settings preserved after /run Pause MAIN MENU',
+            !!menuAfterRun &&
+              menuAfterRun.open && menuAfterRun.quality.medium && menuAfterRun.motion.reduce && menuAfterRun.shake.low &&
+              menuAfterRun.volume === '85' && menuAfterRun.mutePressed,
+            JSON.stringify({ q: menuAfterRun?.quality, m: menuAfterRun?.motion, s: menuAfterRun?.shake, v: menuAfterRun?.volume, mute: menuAfterRun?.mutePressed }),
+          );
+          await clickElement(cdp, sessionId, '#menu-settings-done');
+          await delay(60);
+
+          // MN2 shared/challenge link -> racing -> Pause -> MAIN MENU keeps settings.
+          const challengePath = `/duel?debug=1&desktop=1&seed=${SEED}#v=2&r=w72.3-100-5-3&g=v2z.g4.NcZZCkBQAIbRP7sgQ4ZwM2TIlGtDVmpRipTvPB1JciXnvnQ-nv3jk4CEJCIxSUhKMpKTgpTEkIrUpCEt6UhPBjKSicxkISvZyE4sOb68`;
+          await evaluate(cdp, sessionId, `location.href = ${JSON.stringify(challengePath)}`);
+          const challengeRacing = await waitSoloPathRacing(cdp, sessionId, '/duel');
+          check('MN2 challenge roundtrip: challenge link reaches racing', challengeRacing);
+          if (challengeRacing) {
+            await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+            await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+            await delay(120);
+            const challengePrefs = await readPausePrefs(cdp, sessionId);
+            check(
+              'MN2 challenge roundtrip: Pause MAIN MENU anchor visible/focusable + settings intact',
+              !!challengePrefs &&
+                challengePrefs.visible && challengePrefs.menuLink.visible && challengePrefs.menuLink.focusable &&
+                challengePrefs.menuLink.href === '/' && challengePrefs.menuLink.text === 'MAIN MENU' &&
+                challengePrefs.quality.medium && challengePrefs.motion.reduce && challengePrefs.shake.low &&
+                challengePrefs.volume === '85' && challengePrefs.mutePressed && challengePrefs.muteLabel === 'Unmute sound' &&
+                challengePrefs.valueAttr === 'Muted, volume 85',
+              JSON.stringify({ visible: challengePrefs?.visible, link: challengePrefs?.menuLink, q: challengePrefs?.quality, v: challengePrefs?.volume }),
+            );
+            await clickElement(cdp, sessionId, '#duel-pause-menu-link');
+            const challengeBack = await waitMenuPath(cdp, sessionId);
+            check('MN2 challenge roundtrip: MAIN MENU returns to /', challengeBack);
+            if (challengeBack) {
+              await clickElement(cdp, sessionId, '#menu-settings-btn');
+              await delay(80);
+              const menuAfterChallenge = await menuReadSettings(cdp, sessionId);
+              check(
+                'MN2 challenge roundtrip: settings preserved on menu',
+                !!menuAfterChallenge &&
+                  menuAfterChallenge.open && menuAfterChallenge.quality.medium && menuAfterChallenge.motion.reduce && menuAfterChallenge.shake.low &&
+                  menuAfterChallenge.volume === '85' && menuAfterChallenge.mutePressed && menuAfterChallenge.muteText === 'UNMUTE',
+                JSON.stringify({ q: menuAfterChallenge?.quality, m: menuAfterChallenge?.motion, s: menuAfterChallenge?.shake, v: menuAfterChallenge?.volume, mute: menuAfterChallenge?.mutePressed }),
+              );
+              await clickElement(cdp, sessionId, '#menu-settings-done');
+              await delay(60);
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -4025,6 +4271,300 @@ async function runMenuSpecialScenario(
   }
 }
 
+async function runMn2SoloStorageFailScenario(
+  cdp: CdpClient,
+  sessionId: string,
+  check: (name: string, ok: boolean, detail?: string) => void,
+): Promise<void> {
+  const duelRacing = await waitSoloPathRacing(cdp, sessionId, '/duel');
+  check('MN2 solo storage-fail: /duel reaches racing without storage', duelRacing);
+  if (!duelRacing) return;
+  await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+  await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+  let pause: PausePrefsInfo | null = null;
+  for (let i = 0; i < 30; i++) {
+    await delay(80);
+    pause = await readPausePrefs(cdp, sessionId);
+    if (pause?.visible) break;
+  }
+  check(
+    'MN2 solo storage-fail: /duel boots to racing + Pause renders defaults',
+    !!pause &&
+      pause.visible &&
+      pause.quality.auto && !pause.quality.medium &&
+      pause.motion.auto && pause.shake.full &&
+      pause.volume === '55' && pause.valueText === '55' && pause.valueAttr === '55' &&
+      pause.mutePressed === false && pause.muteText === 'MUTE' && pause.muteLabel === 'Mute sound' &&
+      pause.keyboardText.includes('SPACE / F / click') &&
+      pause.storage === null,
+    JSON.stringify(pause),
+  );
+  await clickElement(cdp, sessionId, '#motion-reduce');
+  await delay(60);
+  await evaluate(cdp, sessionId, "(() => { const r = document.getElementById('sound-range'); r.value = '70'; r.dispatchEvent(new Event('input', { bubbles: true })); })()");
+  await delay(60);
+  await clickElement(cdp, sessionId, '#sound-mute-btn');
+  await delay(80);
+  const changed = await readPausePrefs(cdp, sessionId);
+  check(
+    'MN2 solo storage-fail: /duel Pause updates motion/volume/mute in memory',
+    !!changed &&
+      changed.visible && changed.motion.reduce && !changed.motion.auto &&
+      changed.volume === '70' && changed.valueText === 'MUTED' && changed.valueAttr === 'Muted, volume 70' &&
+      changed.mutePressed && changed.muteText === 'UNMUTE' && changed.muteLabel === 'Unmute sound' &&
+      changed.storage === null,
+    JSON.stringify({ m: changed?.motion, v: changed?.volume, val: changed?.valueText, attr: changed?.valueAttr, mute: changed?.muteLabel, storage: changed?.storage }),
+  );
+  await clickElement(cdp, sessionId, '#resume-btn');
+  let resumed = false;
+  for (let i = 0; i < 30; i++) {
+    resumed = (await tryEvaluate<boolean>(cdp, sessionId, "!!window.__galetideDebug && window.__galetideDebug.snapshot().paused === false && window.__galetideDebug.snapshot().phase === 'racing'")) ?? false;
+    if (resumed) break;
+    await delay(100);
+  }
+  check('MN2 solo storage-fail: /duel resume works without storage', resumed);
+
+  await evaluate(cdp, sessionId, `location.href = '/run?debug=1&desktop=1&seed=${SEED}'`);
+  const runRacing = await waitSoloPathRacing(cdp, sessionId, '/run');
+  check('MN2 solo storage-fail: /run boots to racing without crash', runRacing);
+  if (!runRacing) return;
+  await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+  await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+  let runPause: PausePrefsInfo | null = null;
+  for (let i = 0; i < 30; i++) {
+    await delay(80);
+    runPause = await readPausePrefs(cdp, sessionId);
+    if (runPause?.visible) break;
+  }
+  check(
+    'MN2 solo storage-fail: /run Pause renders defaults (Casual hidden)',
+    !!runPause &&
+      runPause.visible && runPause.casualHidden &&
+      runPause.quality.auto && runPause.motion.auto && runPause.shake.full &&
+      runPause.volume === '55' && runPause.valueAttr === '55' &&
+      runPause.muteLabel === 'Mute sound' &&
+      runPause.keyboardText.includes('SPACE / F / click') &&
+      runPause.storage === null,
+    JSON.stringify(runPause),
+  );
+  await clickElement(cdp, sessionId, '#motion-reduce');
+  await delay(60);
+  await clickElement(cdp, sessionId, '#sound-mute-btn');
+  await delay(80);
+  const runChanged = await readPausePrefs(cdp, sessionId);
+  check(
+    'MN2 solo storage-fail: /run Pause updates in memory + dynamic aria',
+    !!runChanged &&
+      runChanged.visible && runChanged.motion.reduce &&
+      runChanged.mutePressed && runChanged.muteText === 'UNMUTE' && runChanged.muteLabel === 'Unmute sound' &&
+      runChanged.valueAttr === 'Muted, volume 55' &&
+      runChanged.storage === null,
+    JSON.stringify({ m: runChanged?.motion, mute: runChanged?.muteLabel, attr: runChanged?.valueAttr }),
+  );
+}
+
+async function pauseGeometryCheck(
+  cdp: CdpClient,
+  sessionId: string,
+  check: (name: string, ok: boolean, detail?: string) => void,
+  label: string,
+  minAction = 44,
+): Promise<boolean> {
+  const geom = await tryEvaluate<{
+    visible: boolean;
+    sw: number; cw: number; vw: number; vh: number;
+    left: number; right: number; top: number; bottom: number;
+    panelScrollHeight: number; panelClientHeight: number; overflowY: string;
+    actionsOk: boolean; controlsReachable: boolean; minSegH: number;
+    targets: Array<{ id: string; w: number; h: number; hit: boolean; inView: boolean }>;
+  }>(
+    cdp,
+    sessionId,
+    `(() => {
+      const overlay = document.getElementById('duel-pause');
+      const panel = overlay ? overlay.querySelector('.panel') : null;
+      if (!overlay || !panel || overlay.hidden) return null;
+      panel.scrollTop = 0;
+      const r = panel.getBoundingClientRect();
+      const ids = ['resume-btn', 'duel-pause-menu-link', 'quality-auto', 'quality-low', 'motion-auto', 'motion-full', 'shake-off', 'shake-full', 'sound-range', 'sound-mute-btn'];
+      const targets = ids.map((id) => {
+        const e = document.getElementById(id);
+        if (!e) return { id, w: 0, h: 0, hit: false, inView: false };
+        e.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const b = e.getBoundingClientRect();
+        const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+        return { id, w: b.width, h: b.height, hit: !!hit && (hit === e || e.contains(hit)), inView: b.top >= -1 && b.bottom <= window.innerHeight + 1 && b.left >= -1 && b.right <= window.innerWidth + 1 };
+      });
+      panel.scrollTop = 0;
+      const actionIds = ['resume-btn', 'duel-pause-menu-link'];
+      const actionsOk = actionIds.every((id) => {
+        const t = targets.find((x) => x.id === id);
+        return !!t && t.w >= 44 && t.h >= ${minAction} && t.hit && t.inView;
+      });
+      const controls = targets.filter((x) => !actionIds.includes(x.id));
+      const controlsReachable = controls.every((x) => x.hit && x.inView && x.w >= 44 && x.h >= 36);
+      const segs = targets.filter((x) => /^(quality|motion|shake)-/.test(x.id));
+      const minSegH = segs.length ? Math.min(...segs.map((x) => x.h)) : 0;
+      return {
+        visible: true,
+        sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth,
+        vw: window.innerWidth, vh: window.innerHeight,
+        left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+        panelScrollHeight: panel.scrollHeight, panelClientHeight: panel.clientHeight,
+        overflowY: getComputedStyle(panel).overflowY,
+        actionsOk, controlsReachable, minSegH, targets,
+      };
+    })()`,
+  );
+  const fits =
+    !!geom &&
+    geom.visible &&
+    geom.sw <= geom.cw + 1 &&
+    geom.left >= -1 &&
+    geom.right <= geom.vw + 1 &&
+    geom.top >= -1 &&
+    geom.bottom <= geom.vh + 1 &&
+    geom.overflowY === 'auto' &&
+    geom.panelScrollHeight >= geom.panelClientHeight &&
+    geom.actionsOk &&
+    geom.controlsReachable;
+  check(label, fits, JSON.stringify(geom));
+  return fits;
+}
+
+async function runMn2PauseViewportScenario(
+  cdp: CdpClient,
+  sessionId: string,
+  check: (name: string, ok: boolean, detail?: string) => void,
+): Promise<void> {
+  const racing = await waitSoloPathRacing(cdp, sessionId, '/duel');
+  check('MN2 Pause viewport: /duel reaches racing', racing);
+  if (!racing) return;
+  await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+  await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+  let visible = false;
+  for (let i = 0; i < 30; i++) {
+    await delay(80);
+    visible = (await readPausePrefs(cdp, sessionId))?.visible ?? false;
+    if (visible) break;
+  }
+  check('MN2 Pause viewport: Escape opens Pause', visible);
+  if (!visible) return;
+  const focus0 = await tryEvaluate<{ active: string; inPause: boolean }>(
+    cdp,
+    sessionId,
+    "(() => { const p = document.getElementById('duel-pause'); const a = document.activeElement; return { active: a && a.id ? a.id : '', inPause: !!p && !!a && p.contains(a) }; })()",
+  );
+  check('MN2 Pause viewport: initial focus inside dialog on resume', !!focus0 && focus0.active === 'resume-btn' && focus0.inPause, JSON.stringify(focus0));
+  await pressTab(cdp, sessionId, true);
+  const wrapBack = await tryEvaluate<string | null>(cdp, sessionId, "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null");
+  await pressTab(cdp, sessionId, false);
+  const wrapFwd = await tryEvaluate<string | null>(cdp, sessionId, "document.activeElement instanceof HTMLElement ? (document.activeElement.id || document.activeElement.tagName) : null");
+  check('MN2 Pause viewport: Shift+Tab/Tab wrap inside dialog', wrapBack !== null && wrapBack !== 'resume-btn' && wrapFwd === 'resume-btn', JSON.stringify({ wrapBack, wrapFwd }));
+
+  const viewports: Array<[number, number]> = [[1280, 800], [844, 390], [568, 320], [640, 280], [390, 844]];
+  for (const [vw, vh] of viewports) {
+    const landscape = vw >= vh;
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width: vw, height: vh, deviceScaleFactor: 1, mobile: false, screenWidth: vw, screenHeight: vh, screenOrientation: { type: landscape ? 'landscapePrimary' : 'portraitPrimary', angle: landscape ? 90 : 0 } },
+      sessionId,
+      5000,
+    );
+    await delay(150);
+    const minAction = vh <= 480 ? 40 : 44;
+    await pauseGeometryCheck(cdp, sessionId, check, `MN2 Pause viewport ${vw}x${vh}: no overflow, actions >=${minAction}, controls reachable`, minAction);
+  }
+  await cdp.send(
+    'Emulation.setDeviceMetricsOverride',
+    { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false, screenWidth: 1280, screenHeight: 720, screenOrientation: { type: 'landscapePrimary', angle: 90 } },
+    sessionId,
+    5000,
+  );
+  await delay(150);
+
+  // Escape closes Pause; Escape reopens with focus and focus trap intact.
+  await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+  await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+  let closed = false;
+  for (let i = 0; i < 20; i++) {
+    await delay(80);
+    closed = (await tryEvaluate<boolean>(cdp, sessionId, "!!window.__galetideDebug && window.__galetideDebug.snapshot().paused === false")) ?? false;
+    if (closed) break;
+  }
+  check('MN2 Pause viewport: Escape closes Pause', closed);
+  if (closed) {
+    await dispatchKey(cdp, sessionId, 'keyDown', 'Escape', 'Escape', 27);
+    await dispatchKey(cdp, sessionId, 'keyUp', 'Escape', 'Escape', 27);
+    let reopened = false;
+    for (let i = 0; i < 20; i++) {
+      await delay(80);
+      reopened = (await readPausePrefs(cdp, sessionId))?.visible ?? false;
+      if (reopened) break;
+    }
+    const focus1 = await tryEvaluate<{ active: string; inPause: boolean }>(
+      cdp,
+      sessionId,
+      "(() => { const p = document.getElementById('duel-pause'); const a = document.activeElement; return { active: a && a.id ? a.id : '', inPause: !!p && !!a && p.contains(a) }; })()",
+    );
+    check('MN2 Pause viewport: Escape reopens Pause with focus restored', reopened && !!focus1 && focus1.active === 'resume-btn' && focus1.inPause, JSON.stringify({ reopened, focus1 }));
+  }
+}
+
+async function runMn2PauseMobileViewportScenario(
+  cdp: CdpClient,
+  sessionId: string,
+  check: (name: string, ok: boolean, detail?: string) => void,
+): Promise<void> {
+  const racing = await waitSoloPathRacing(cdp, sessionId, '/duel');
+  check('MN2 mobile Pause: /duel reaches racing', racing);
+  if (!racing) return;
+  const point = await elementPoint(cdp, sessionId, '#touch-pause');
+  check('MN2 mobile Pause: touch pause button present', !!point);
+  if (!point) return;
+  await touchTap(cdp, sessionId, point);
+  let visible = false;
+  for (let i = 0; i < 30; i++) {
+    await delay(80);
+    visible = (await readPausePrefs(cdp, sessionId))?.visible ?? false;
+    if (visible) break;
+  }
+  check('MN2 mobile Pause: touch opens Pause', visible);
+  if (!visible) return;
+  const help = await tryEvaluate<{ touchVisible: boolean; kbVisible: boolean; touchText: string }>(
+    cdp,
+    sessionId,
+    `(() => {
+      const vis = (e) => !!e && !e.hidden && getComputedStyle(e).display !== 'none';
+      const t = document.querySelector('#pause-controls .help-touch');
+      const k = document.querySelector('#pause-controls .help-keyboard');
+      return { touchVisible: vis(t), kbVisible: vis(k), touchText: t ? t.textContent || '' : '' };
+    })()`,
+  );
+  check(
+    'MN2 mobile Pause: touch help visible, keyboard hidden',
+    !!help && help.touchVisible && !help.kbVisible && help.touchText.includes('hold 0.45s, release') && help.touchText.includes('PAUSE — top-right button'),
+    JSON.stringify(help),
+  );
+  for (const [vw, vh] of [[844, 390], [568, 320]] as Array<[number, number]>) {
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width: vw, height: vh, deviceScaleFactor: 3, mobile: true, screenWidth: vw, screenHeight: vh, screenOrientation: { type: 'landscapePrimary', angle: 90 } },
+      sessionId,
+      5000,
+    );
+    await delay(150);
+    await pauseGeometryCheck(cdp, sessionId, check, `MN2 mobile Pause ${vw}x${vh}: no overflow, actions >=44, controls reachable`);
+  }
+  await cdp.send(
+    'Emulation.setDeviceMetricsOverride',
+    { width: 844, height: 390, deviceScaleFactor: 3, mobile: true, screenWidth: 844, screenHeight: 390, screenOrientation: { type: 'landscapePrimary', angle: 90 } },
+    sessionId,
+    5000,
+  );
+  await delay(150);
+}
+
 async function runScenario(
   cdp: CdpClient,
   sessionId: string,
@@ -4043,6 +4583,18 @@ async function runScenario(
   }
   if (scenario === 'menu-storage-fail' || scenario === 'menu-canhigh-false' || scenario === 'menu-low-override' || scenario === 'menu-malformed') {
     await runMenuSpecialScenario(cdp, sessionId, scenario, check);
+    return {};
+  }
+  if (scenario === 'mn2-solo-storage-fail') {
+    await runMn2SoloStorageFailScenario(cdp, sessionId, check);
+    return {};
+  }
+  if (scenario === 'mn2-pause-viewport') {
+    await runMn2PauseViewportScenario(cdp, sessionId, check);
+    return {};
+  }
+  if (scenario === 'mn2-pause-mobile-viewport') {
+    await runMn2PauseMobileViewportScenario(cdp, sessionId, check);
     return {};
   }
 
@@ -9269,7 +9821,8 @@ async function runScenario(
           pauseHelp.touchText.includes(
             'PAUSE — top-right button · CAM cycle · ⟲ chase · RESTART twice to confirm',
           ) &&
-          pauseHelp.keyboardText.includes('SPACE / click') &&
+          pauseHelp.keyboardText.includes('SPACE / F / click') &&
+          !pauseHelp.keyboardText.includes('SPACE / click') &&
           pauseHelp.keyboardText.includes('ESC'),
         JSON.stringify({ paused: paused?.lifecycle, pauseHelp }),
       );
