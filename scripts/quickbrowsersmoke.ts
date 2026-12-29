@@ -149,7 +149,7 @@ class Cdp {
   }
 }
 
-async function startChrome(label: string, userDir: string, width: number, height: number, mobile: boolean, extraArgs: string[] = []): Promise<{ chrome: ChildProcess; cdp: Cdp }> {
+async function startChrome(label: string, userDir: string, width: number, height: number, mobile: boolean, extraArgs: string[] = [], extraInit = ''): Promise<{ chrome: ChildProcess; cdp: Cdp }> {
   mkdirSync(userDir, { recursive: true });
   const portFile = join(userDir, 'DevToolsActivePort');
   try { unlinkSync(portFile); } catch { /* absent */ }
@@ -204,8 +204,10 @@ async function startChrome(label: string, userDir: string, width: number, height
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
   cdp.send('Log.enable').catch(() => {});
+  const baseInit = "window.__cspViolations = []; window.addEventListener('securitypolicyviolation', (e) => { window.__cspViolations.push(e.effectiveDirective || e.violatedDirective || 'unknown'); }); window.__lsSet = []; window.__lsRemove = []; window.__audioCtxCount = 0; (function(){ const AC = window.AudioContext || window.webkitAudioContext; if (AC) { const W = function(...a) { window.__audioCtxCount++; return new AC(...a); }; W.prototype = AC.prototype; try { Object.setPrototypeOf(W, AC); } catch {} window.AudioContext = W; } const s = Storage.prototype.setItem; const r = Storage.prototype.removeItem; Storage.prototype.setItem = function(k, v) { window.__lsSet.push(String(k)); return s.call(this, k, v); }; Storage.prototype.removeItem = function(k) { window.__lsRemove.push(String(k)); return r.call(this, k); }; })();";
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
-    source: "window.__cspViolations = []; window.addEventListener('securitypolicyviolation', (e) => { window.__cspViolations.push(e.effectiveDirective || e.violatedDirective || 'unknown'); }); window.__lsSet = []; window.__lsRemove = []; window.__audioCtxCount = 0; (function(){ const AC = window.AudioContext || window.webkitAudioContext; if (AC) { const W = function(...a) { window.__audioCtxCount++; return new AC(...a); }; W.prototype = AC.prototype; try { Object.setPrototypeOf(W, AC); } catch {} window.AudioContext = W; } const s = Storage.prototype.setItem; const r = Storage.prototype.removeItem; Storage.prototype.setItem = function(k, v) { window.__lsSet.push(String(k)); return s.call(this, k, v); }; Storage.prototype.removeItem = function(k) { window.__lsRemove.push(String(k)); return r.call(this, k); }; })();",
+    source: extraInit ? `${baseInit};
+${extraInit}` : baseInit,
   });
   cdp.onEvent((method, params) => {
     if (method === 'Runtime.exceptionThrown') {
@@ -389,7 +391,8 @@ async function main(): Promise<void> {
     check('worker: local wrangler dev on + /api/geo mode on', workerUp);
 
     // 3. Static servers for built quick entries + mock relay (unavailable lane, then kill-switch lanes).
-    const mime: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
+    const mime: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.png': 'image/png' };
+    const menuDistDir = join(ROOT, 'dist');
     const headersTemplate = readFileSync(join(ROOT, 'public/_headers'), 'utf8');
     const testHeaders = parseHeadersFile(buildHeadersText(headersTemplate, `http://127.0.0.1:${workerPort}`));
     const downTestHeaders = parseHeadersFile(buildHeadersText(headersTemplate, `http://127.0.0.1:${mockDownPort}`));
@@ -407,12 +410,21 @@ async function main(): Promise<void> {
           return;
         }
         const ruleHeaders = { ...(headersMap.get('/*') ?? {}), ...(headersMap.get(url.pathname) ?? {}) };
-        const p = url.pathname === '/quick' ? 'quick.html' : url.pathname.replace(/^\/+/, '');
-        const file = join(dir, p);
-        if (!file.startsWith(dir) || !existsSync(file) || !statSync(file).isFile()) {
+        const p = url.pathname === '/quick' ? 'quick.html' : url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
+        let file = join(dir, p);
+        if (!file.startsWith(dir)) {
           res.writeHead(404, { 'content-type': 'text/plain', ...ruleHeaders });
           res.end('not found');
           return;
+        }
+        if (!existsSync(file) || !statSync(file).isFile()) {
+          const alt = join(menuDistDir, p);
+          if (!p.includes('..') && alt.startsWith(menuDistDir + '/') && existsSync(alt) && statSync(alt).isFile()) file = alt;
+          else {
+            res.writeHead(404, { 'content-type': 'text/plain', ...ruleHeaders });
+            res.end('not found');
+            return;
+          }
         }
         res.writeHead(200, { 'content-type': mime[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', ...ruleHeaders });
         res.end(readFileSync(file));
@@ -631,7 +643,7 @@ async function main(): Promise<void> {
     check('preflight: notice copy', hostPre.notice.includes('No accounts, chat or match history.'), hostPre.notice);
     check('preflight: region qualifier', /Your region: approx\. .* \(from your connection\)/.test(hostPre.region), hostPre.region);
     check('preflight: honest rival-region privacy notice', hostPre.notes.includes('Rivals still receive your approximate region') && hostPre.notes.includes('Keep screen on — hiding or locking concedes the duel.'), hostPre.notes);
-    check('preflight: help & controls details present', hostPre.help.includes('Help & controls') && hostPre.help.includes('W/S or Up/Down throttle') && hostPre.help.includes('No pause online'), hostPre.help.slice(0, 120));
+    check('preflight: help & controls details present', hostPre.help.includes('Help & controls') && hostPre.help.includes('W/S or Up/Down throttle') && hostPre.help.includes('G double shot') && !hostPre.help.includes('double-click') && hostPre.help.includes('tap DOUBLE for a double shot') && hostPre.help.includes('No pause online'), hostPre.help.slice(0, 160));
     check('a11y: region toggle fixed accessible name + pressed state', hostPre.toggleLabel === 'Show my region on screen / hide my region on screen' && hostPre.pressed === 'true', JSON.stringify({ label: hostPre.toggleLabel, pressed: hostPre.pressed }));
     check('a11y: preflight focuses dialog heading', hostPre.active === 'qmPreflightTitle', String(hostPre.active));
     const hostDesktopTouch = await host.cdp.eval<{ display: string; hidden: boolean; hit: boolean; hintShown: boolean; kbShown: boolean; touchShown: boolean }>(`(() => {
@@ -1612,28 +1624,81 @@ async function main(): Promise<void> {
     const newRivalPortrait = await guest.cdp.eval<{ findDisabled: boolean; queueHidden: boolean; phase: string }>(`(() => ({ findDisabled: document.getElementById('qmFind').disabled, queueHidden: document.getElementById('qmQueue').hidden, phase: window.__quickDebug.snapshot().phase }))()`);
     check('touch portrait result FIND NEW RIVAL: does not queue, returns to gated preflight', newRivalPortrait.findDisabled && newRivalPortrait.queueHidden && newRivalPortrait.phase === 'preflight', JSON.stringify(newRivalPortrait));
 
-    // Lane 9b (MN1): sound/mute read-only prefs from solo keys apply on gesture; no duel storage writes.
+    // Lane 9b (MN1 + MN2): real menu UI writes prefs -> /quick reads read-only; gesture re-reads; no duel storage writes.
     await setViewport(guest.cdp, 844, 390, true, 'audio guest landscape');
-    for (const cdp of [host.cdp, guest.cdp]) {
-      await cdp.eval(`localStorage.setItem('galetide.duel.sound.v1', '40'); localStorage.setItem('galetide.duel.mute.v1', '1'); localStorage.removeItem('galetide.duel.quality.v1'); localStorage.removeItem('galetide.duel.motion.v1');`);
-    }
+    await guest.cdp.eval(`localStorage.setItem('galetide.duel.sound.v1', '40'); localStorage.setItem('galetide.duel.mute.v1', '1'); localStorage.removeItem('galetide.duel.quality.v1'); localStorage.removeItem('galetide.duel.motion.v1');`);
+
+    // MN2 quick menu roundtrip: drive the real menu Settings UI on the same origin as /quick.
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/` });
+    await waitFor(host.cdp, `document.readyState === 'complete' && !!document.getElementById('menu-settings-btn')`, 15000, 'mn2 menu ready');
+    await host.cdp.eval(`document.getElementById('menu-settings-btn').click()`);
+    await waitFor(host.cdp, `document.getElementById('menu-settings').open === true`, 4000, 'mn2 menu settings open');
+    await host.cdp.eval(`(() => { const r = document.getElementById('menu-sound-range'); r.value = '70'; r.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('menu-motion-reduce').click(); document.getElementById('menu-quality-low').click(); document.getElementById('menu-shake-low').click(); document.getElementById('menu-sound-mute').click(); })()`);
+    await waitFor(host.cdp, `document.getElementById('menu-sound-mute').getAttribute('aria-pressed') === 'true' && document.getElementById('menu-motion-reduce').getAttribute('aria-pressed') === 'true' && document.getElementById('menu-quality-low').getAttribute('aria-pressed') === 'true' && document.getElementById('menu-shake-low').getAttribute('aria-pressed') === 'true'`, 4000, 'mn2 menu settings changed');
+    const menuPrefs = await host.cdp.eval<{ sound: string | null; mute: string | null; motion: string | null; quality: string | null; shake: string | null; writes: string[]; label: string; valuetext: string }>(`(() => {
+      const r = document.getElementById('menu-sound-range');
+      return {
+        sound: localStorage.getItem('galetide.duel.sound.v1'), mute: localStorage.getItem('galetide.duel.mute.v1'),
+        motion: localStorage.getItem('galetide.duel.motion.v1'), quality: localStorage.getItem('galetide.duel.quality.v1'),
+        shake: localStorage.getItem('galetide.duel.shake.v1'),
+        writes: window.__lsSet || [],
+        label: document.getElementById('menu-sound-mute').getAttribute('aria-label') || '',
+        valuetext: r ? r.getAttribute('aria-valuetext') || '' : '',
+      };
+    })()`);
+    const expectedMenuKeys = ['galetide.duel.motion.v1', 'galetide.duel.mute.v1', 'galetide.duel.quality.v1', 'galetide.duel.shake.v1', 'galetide.duel.sound.v1'];
+    check('MN2 menu UI: writes exact 5 keys (quality=low/motion=1/shake=50/sound=70/mute=1) + dynamic aria', menuPrefs.sound === '70' && menuPrefs.mute === '1' && menuPrefs.motion === '1' && menuPrefs.quality === 'low' && menuPrefs.shake === '50' && menuPrefs.writes.length === 5 && [...menuPrefs.writes].sort().join(',') === expectedMenuKeys.join(',') && menuPrefs.label === 'Unmute sound' && menuPrefs.valuetext === 'Muted, volume 70', JSON.stringify(menuPrefs));
+    await host.cdp.eval(`document.getElementById('menu-settings-done').click()`);
+
     await navFresh(host.cdp, 'audio host');
     await navFresh(guest.cdp, 'audio guest');
-    const preAudio = await host.cdp.eval<{ volume: number; muted: boolean; audio: string; audioCtxCount: number; set: string[]; rem: string[]; sound: string | null; mute: string | null }>(`(() => { const s = window.__quickDebug.snapshot(); return { volume: s.audioVolume, muted: s.audioMuted, audio: s.audio, audioCtxCount: window.__audioCtxCount, set: window.__lsSet || [], rem: window.__lsRemove || [], sound: localStorage.getItem('galetide.duel.sound.v1'), mute: localStorage.getItem('galetide.duel.mute.v1') }; })()`);
-    check('audio prefs: preset sound=40/mute=1 read read-only before gesture (no AudioContext/no duel writes)', Math.abs(preAudio.volume - 0.4) < 1e-6 && preAudio.muted === true && preAudio.audio === 'idle' && preAudio.audioCtxCount === 0 && preAudio.sound === '40' && preAudio.mute === '1' && preAudio.set.length === 0 && preAudio.rem.length === 0, JSON.stringify(preAudio));
-    // Change solo prefs in the same document (no storage event) before the gesture: startAudio must re-read them.
+    const preAudio = await host.cdp.eval<{ volume: number; muted: boolean; audio: string; audioCtxCount: number; set: string[]; rem: string[]; sound: string | null; mute: string | null; motion: string | null; quality: string | null; shake: string | null; reducedMotion: boolean; tier: string | null }>(`(() => { const s = window.__quickDebug.snapshot(); return { volume: s.audioVolume, muted: s.audioMuted, audio: s.audio, audioCtxCount: window.__audioCtxCount, set: window.__lsSet || [], rem: window.__lsRemove || [], sound: localStorage.getItem('galetide.duel.sound.v1'), mute: localStorage.getItem('galetide.duel.mute.v1'), motion: localStorage.getItem('galetide.duel.motion.v1'), quality: localStorage.getItem('galetide.duel.quality.v1'), shake: localStorage.getItem('galetide.duel.shake.v1'), reducedMotion: s.reducedMotion, tier: s.quality }; })()`);
+    check('audio prefs: menu sound=70/mute=1 + motion/quality/shake present read read-only before gesture (no AudioContext/no duel writes)', Math.abs(preAudio.volume - 0.7) < 1e-3 && preAudio.muted === true && preAudio.audio === 'idle' && preAudio.audioCtxCount === 0 && preAudio.sound === '70' && preAudio.mute === '1' && preAudio.motion === '1' && preAudio.quality === 'low' && preAudio.shake === '50' && preAudio.set.length === 0 && preAudio.rem.length === 0, JSON.stringify(preAudio));
+    // Change solo sound/mute in the same document (no storage event) before the gesture: startAudio must re-read them; quality/motion stay from menu.
     await host.cdp.eval(`localStorage.setItem('galetide.duel.sound.v1', '0'); localStorage.setItem('galetide.duel.mute.v1', '0'); window.__lsSet.length = 0;`);
     await startPair();
     await waitRacing('audio');
-    const raceAudio = await host.cdp.eval<{ phase: string; volume: number; muted: boolean; audio: string; audioCtxCount: number; set: string[]; rem: string[]; sound: string | null; mute: string | null; duelKeys: string[] }>(`(() => {
+    const raceAudio = await host.cdp.eval<{ phase: string; volume: number; muted: boolean; audio: string; audioCtxCount: number; set: string[]; rem: string[]; sound: string | null; mute: string | null; motion: string | null; quality: string | null; shake: string | null; tier: string | null; reducedMotion: boolean; hasShakeField: boolean; duelKeys: string[] }>(`(() => {
       const s = window.__quickDebug.snapshot();
-      return { phase: s.phase, volume: s.audioVolume, muted: s.audioMuted, audio: s.audio, audioCtxCount: window.__audioCtxCount, set: window.__lsSet || [], rem: window.__lsRemove || [], sound: localStorage.getItem('galetide.duel.sound.v1'), mute: localStorage.getItem('galetide.duel.mute.v1'), duelKeys: Object.keys(localStorage).filter((k) => k.startsWith('galetide.duel.')) };
+      return { phase: s.phase, volume: s.audioVolume, muted: s.audioMuted, audio: s.audio, audioCtxCount: window.__audioCtxCount, set: window.__lsSet || [], rem: window.__lsRemove || [], sound: localStorage.getItem('galetide.duel.sound.v1'), mute: localStorage.getItem('galetide.duel.mute.v1'), motion: localStorage.getItem('galetide.duel.motion.v1'), quality: localStorage.getItem('galetide.duel.quality.v1'), shake: localStorage.getItem('galetide.duel.shake.v1'), tier: s.quality, reducedMotion: s.reducedMotion, hasShakeField: Object.keys(s).some((k) => /shake/i.test(k)), duelKeys: Object.keys(localStorage).filter((k) => k.startsWith('galetide.duel.')) };
     })()`);
-    check('audio prefs: startAudio re-reads preset (sound=0/mute=0) + creates one context on gesture, no galetide.duel writes', raceAudio.phase === 'racing' && raceAudio.volume === 0 && raceAudio.muted === false && raceAudio.audio !== 'idle' && raceAudio.audioCtxCount === 1 && raceAudio.sound === '0' && raceAudio.mute === '0' && raceAudio.set.every((k) => k === 'galetide.quick.showRegion.v1') && raceAudio.rem.length === 0 && raceAudio.duelKeys.every((k) => k === 'galetide.duel.sound.v1' || k === 'galetide.duel.mute.v1'), JSON.stringify(raceAudio));
+    check('audio prefs: startAudio re-reads preset (sound=0/mute=0) + creates one context on gesture, no galetide.duel writes', raceAudio.phase === 'racing' && raceAudio.volume === 0 && raceAudio.muted === false && raceAudio.audio !== 'idle' && raceAudio.audioCtxCount === 1 && raceAudio.sound === '0' && raceAudio.mute === '0' && Array.isArray(raceAudio.set) && raceAudio.set.every((k) => k === 'galetide.quick.showRegion.v1') && raceAudio.rem.length === 0 && raceAudio.duelKeys.every((k) => k === 'galetide.duel.sound.v1' || k === 'galetide.duel.mute.v1' || k === 'galetide.duel.quality.v1' || k === 'galetide.duel.motion.v1' || k === 'galetide.duel.shake.v1'), JSON.stringify(raceAudio));
+    check('MN2 quick roundtrip: menu quality=low/reduced-motion=true read by racing view; seeded shake=50 untouched/not exposed', raceAudio.tier === 'low' && raceAudio.reducedMotion === true && raceAudio.quality === 'low' && raceAudio.motion === '1' && raceAudio.shake === '50' && raceAudio.hasShakeField === false && raceAudio.rem.length === 0 && raceAudio.set.every((k) => k === 'galetide.quick.showRegion.v1'), JSON.stringify({ tier: raceAudio.tier, reduced: raceAudio.reducedMotion, quality: raceAudio.quality, motion: raceAudio.motion, shake: raceAudio.shake, hasShakeField: raceAudio.hasShakeField, keys: raceAudio.duelKeys, set: raceAudio.set, rem: raceAudio.rem }));
     await host.cdp.eval(`localStorage.setItem('galetide.duel.sound.v1', '70'); localStorage.setItem('galetide.duel.mute.v1', '0'); window.__lsSet.length = 0; window.dispatchEvent(new StorageEvent('storage', { key: 'galetide.duel.sound.v1' })); window.dispatchEvent(new StorageEvent('storage', { key: 'galetide.duel.mute.v1' }));`);
     await waitFor(host.cdp, `(() => { const s = window.__quickDebug.snapshot(); return Math.abs(s.audioVolume - 0.7) < 1e-6 && s.audioMuted === false; })()`, 2000, 'storage sound/mute update applied live');
     const liveAudio = await host.cdp.eval<{ volume: number; muted: boolean; set: string[]; rem: string[] }>(`(() => { const s = window.__quickDebug.snapshot(); return { volume: s.audioVolume, muted: s.audioMuted, set: window.__lsSet || [], rem: window.__lsRemove || [] }; })()`);
     check('audio prefs: storage event applies solo sound/mute change live without app writes', Math.abs(liveAudio.volume - 0.7) < 1e-6 && liveAudio.muted === false && liveAudio.set.length === 0 && liveAudio.rem.length === 0, JSON.stringify(liveAudio));
+
+    // MN2 quick storage-fail: Storage getItem/setItem/removeItem throw; preflight/gesture still work in memory.
+    const storageFailInit = `(() => {
+      window.__storageWriteAttempts = [];
+      const fail = () => { throw new Error('storage blocked'); };
+      try {
+        Storage.prototype.getItem = fail;
+        Storage.prototype.removeItem = fail;
+        Storage.prototype.setItem = function(k) { window.__storageWriteAttempts.push(String(k)); throw new Error('storage blocked'); };
+      } catch {}
+    })()`;
+    const sf = await startChrome('quick-storage-fail', join(tmp, 'chrome-storage-fail'), 1280, 720, false, [], storageFailInit);
+    const storageFailChrome = sf.chrome;
+    opens.push(sf.cdp);
+    try {
+      await sf.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+      await waitFor(sf.cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'mn2 storage-fail preflight');
+      await waitFor(sf.cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay ready' && !document.getElementById('qmFind').disabled`, 12000, 'mn2 storage-fail relay ready');
+      const sfPre = await sf.cdp.eval<{ volume: number; muted: boolean; audio: string; audioCtxCount: number; phase: string; bootHidden: boolean; set: string[]; rem: string[]; attempts: string[] }>(`(() => { const s = window.__quickDebug.snapshot(); return { volume: s.audioVolume, muted: s.audioMuted, audio: s.audio, audioCtxCount: window.__audioCtxCount, phase: s.phase, bootHidden: document.getElementById('bootError').hidden, set: window.__lsSet || [], rem: window.__lsRemove || [], attempts: window.__storageWriteAttempts || [] }; })()`);
+      check('MN2 quick storage-fail: preflight renders defaults, no boot error, no writes', sfPre.phase === 'preflight' && sfPre.bootHidden === true && Math.abs(sfPre.volume - 0.55) < 1e-6 && sfPre.muted === false && sfPre.audio === 'idle' && sfPre.audioCtxCount === 0 && sfPre.set.length === 0 && sfPre.rem.length === 0 && sfPre.attempts.length === 0, JSON.stringify(sfPre));
+      await sf.cdp.eval(`document.getElementById('qmRegionToggle').click()`);
+      await waitFor(sf.cdp, `document.getElementById('qmRegionToggle').textContent === 'SHOW MY REGION ON SCREEN' && document.getElementById('qmRegionToggle').getAttribute('aria-pressed') === 'false'`, 3000, 'mn2 storage-fail region toggle');
+      const sfToggle = await sf.cdp.eval<{ text: string; pressed: string; attempts: string[]; preflightHidden: boolean }>(`(() => ({ text: document.getElementById('qmRegionToggle').textContent, pressed: document.getElementById('qmRegionToggle').getAttribute('aria-pressed'), attempts: window.__storageWriteAttempts || [], preflightHidden: document.getElementById('qmPreflight').hidden }))()`);
+      check('MN2 quick storage-fail: region toggle updates in memory despite failed write', sfToggle.text === 'SHOW MY REGION ON SCREEN' && sfToggle.pressed === 'false' && !sfToggle.preflightHidden && sfToggle.attempts.length === 1 && sfToggle.attempts[0] === 'galetide.quick.showRegion.v1', JSON.stringify(sfToggle));
+      await sf.cdp.eval(`document.getElementById('qmFind').click()`);
+      await waitFor(sf.cdp, `window.__audioCtxCount >= 1 && !document.getElementById('qmQueue').hidden`, 8000, 'mn2 storage-fail find gesture');
+      const sfGesture = await sf.cdp.eval<{ audio: string; audioCtxCount: number; queueHidden: boolean; set: string[]; rem: string[]; attempts: string[] }>(`(() => { const s = window.__quickDebug.snapshot(); return { audio: s.audio, audioCtxCount: window.__audioCtxCount, queueHidden: document.getElementById('qmQueue').hidden, set: window.__lsSet || [], rem: window.__lsRemove || [], attempts: window.__storageWriteAttempts || [] }; })()`);
+      check('MN2 quick storage-fail: FIND gesture starts one AudioContext, queues, no duel writes/removes', sfGesture.audio !== 'idle' && sfGesture.audioCtxCount === 1 && sfGesture.queueHidden === false && sfGesture.rem.length === 0 && sfGesture.set.length === 0 && sfGesture.attempts.length === 1 && sfGesture.attempts[0] === 'galetide.quick.showRegion.v1', JSON.stringify(sfGesture));
+    } finally {
+      await killChild(storageFailChrome);
+    }
 
     // 10. No-WebGL2 boot fallback redirects to /mobile?reason=webgl2.
     const fb = await startChrome('fallback', join(tmp, 'chrome-fallback'), 1280, 720, false, ['--disable-3d-apis', '--disable-webgl', '--disable-webgl2']);

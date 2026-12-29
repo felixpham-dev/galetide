@@ -6933,4 +6933,99 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   );
 }
 
+// --- MN2 solo pause alignment + closeout ---
+{
+  const read = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+  const indexHtml = read('index.html');
+  const menuMain = read('src/menuMain.ts');
+  const duelHtml = read('duel.html');
+  const runHtml = read('run.html');
+  const quickHtml = read('quick.html');
+  const readme = read('README.md');
+  const duelMainSrc = read('src/duelMain.ts');
+  const fireCopy = '<p><strong>SPACE / F / click</strong> — broadside · hold 0.45s, release — double-shot</p>';
+  ok(
+    duelHtml.includes(fireCopy) &&
+      runHtml.includes(fireCopy) &&
+      !duelHtml.includes('SPACE / click') &&
+      !runHtml.includes('SPACE / click') &&
+      indexHtml.includes(fireCopy),
+    'MN2 copy: Pause duel/run fire line lists F and matches menu',
+  );
+  ok(
+    menuMain.includes("muteBtn.setAttribute('aria-label', soundMuted ? 'Unmute sound' : 'Mute sound')") &&
+      menuMain.includes("soundRange.setAttribute('aria-valuetext', soundMuted ? `Muted, volume ${soundVolume}` : String(soundVolume))") &&
+      duelMainSrc.includes("muteBtn.setAttribute('aria-label', soundMuted ? 'Unmute sound' : 'Mute sound')") &&
+      duelMainSrc.includes("(el('soundRange') as HTMLInputElement).setAttribute('aria-valuetext', soundMuted ? `Muted, volume ${soundVolume}` : String(soundVolume))"),
+    'MN2 a11y: Pause mute aria-label + sound range aria-valuetext match menu',
+  );
+  {
+    const quickViewSrc = read('src/quick/view.ts');
+    const quickMainSrc = read('src/quickMain.ts');
+    ok(
+      !/DUEL_SHAKE_KEY|parseShakePref|galetide\.duel\.shake|shake\.v1/.test(quickViewSrc + quickMainSrc),
+      'MN2 Quick read-only: quick sources never read shake key',
+    );
+  }
+  ok(
+    quickHtml.includes('F or Space tap fire, G double shot, Esc or Leave = concede') &&
+      !/double-click/i.test(quickHtml) &&
+      !/G or double-click/i.test(readme) &&
+      /Tap Space \/ F \/ click/.test(readme) &&
+      /Hold Space \/ F \/ click ≥ 0\.45 s/.test(readme) &&
+      /F or Space tap fire, G double shot/.test(readme) &&
+      quickHtml.includes('tap DOUBLE for a double shot'),
+    'MN2 copy: Quick help/README drop double-click; README solo desktop lists F',
+  );
+  ok(
+    DUEL_QUALITY_KEY === 'galetide.duel.quality.v1' &&
+      DUEL_MOTION_KEY === 'galetide.duel.motion.v1' &&
+      DUEL_SHAKE_KEY === 'galetide.duel.shake.v1' &&
+      DUEL_SOUND_KEY === 'galetide.duel.sound.v1' &&
+      DUEL_MUTE_KEY === 'galetide.duel.mute.v1' &&
+      parseQualityPref(null) === 'auto' &&
+      parseMotionPref(null) === 'auto' &&
+      parseShakePref(null) === 'full' &&
+      parseSoundVolume(null) === 55 &&
+      parseMuted(null) === false &&
+      encodeMotionPref('reduce') === '1' &&
+      encodeShakePref('low') === '50' &&
+      encodeMuted(true) === '1',
+    'MN2 parity: shared 5 keys + defaults/encodings',
+  );
+  {
+    const menuSounds = ['menu-quality-auto', 'menu-quality-high', 'menu-quality-medium', 'menu-quality-low'];
+    const pauseSounds = ['quality-auto', 'quality-high', 'quality-medium', 'quality-low'];
+    const labels = ['AUTO', 'HIGH', 'MED', 'LOW', 'REDUCE', 'FULL', 'OFF'];
+    const flat = (html: string) => html.replace(/\s+/g, ' ');
+    const rangeOk = (html: string, id: string) =>
+      flat(html).includes(`<input id="${id}" type="range" min="0" max="100" step="5" value="55" aria-label="Sound volume" />`);
+    const muteOk = (html: string) =>
+      /<button id="(?:menu-)?sound-mute[^>]*aria-pressed="false" aria-label="Mute sound"/.test(flat(html));
+    ok(
+      [...menuSounds, ...pauseSounds].every((id) => indexHtml.includes(`id="${id}"`) || duelHtml.includes(`id="${id}"`)) &&
+        pauseSounds.every((id) => runHtml.includes(`id="${id}"`)) &&
+        labels.every((label) => indexHtml.includes(`>${label}</button>`) && duelHtml.includes(`>${label}</button>`) && runHtml.includes(`>${label}</button>`)) &&
+        rangeOk(indexHtml, 'menu-sound-range') &&
+        rangeOk(duelHtml, 'sound-range') &&
+        rangeOk(runHtml, 'sound-range') &&
+        muteOk(indexHtml) &&
+        muteOk(duelHtml) &&
+        /<button id="sound-mute-btn"[^>]*aria-pressed="false" aria-label="Mute sound"/.test(runHtml),
+      'MN2 parity: menu vs Pause options/defaults/range/mute markup',
+    );
+    const order = ['menu-sound-title', 'menu-display-title', 'menu-controls-title', 'menu-privacy-title'].map((id) => indexHtml.indexOf(`id="${id}"`));
+    ok(order.every((v, i) => v >= 0 && (i === 0 || v > order[i - 1]!)), 'MN2 parity: menu section order preserved');
+    ok(
+      duelHtml.includes('id="setting-casual"') &&
+        duelHtml.includes('id="audio-resume-btn"') &&
+        runHtml.includes('id="audio-resume-btn"') &&
+        !duelHtml.includes('menu-privacy-title') &&
+        !runHtml.includes('menu-privacy-title') &&
+        !duelHtml.includes('Quick Match controls will be listed here'),
+      'MN2 parity: Intentional Pause differences (Casual, audio-resume, no Privacy/Quick note)',
+    );
+  }
+}
+
 console.log(`selfcheck: ${checks} assertions passed`);
