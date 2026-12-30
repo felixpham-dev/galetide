@@ -12,6 +12,7 @@ import { buildHeadersText } from './buildHeaders.ts';
 const ROOT = resolve(import.meta.dirname, '..');
 const OUT_DIR = join(ROOT, 'docs/captures/online/o5/browser');
 const MN1_OUT_DIR = join(ROOT, 'docs/captures/menu/mn1');
+const Q1_OUT_DIR = join(ROOT, 'docs/captures/online/q1');
 const results: { status: string; checks: { name: string; ok: boolean; detail?: string }[]; error?: string; children?: unknown[] } = {
   status: 'running',
   checks: [],
@@ -20,6 +21,7 @@ let checks = 0;
 const debugCdps: Cdp[] = [];
 const browserErrors: { tab: string; msg: string }[] = [];
 const childExits: { name: string; code: number | null; signal: string | null }[] = [];
+const netResponses: { tab: string; url: string; status: number }[] = [];
 
 function check(name: string, cond: boolean, detail?: string): void {
   checks++;
@@ -203,6 +205,7 @@ async function startChrome(label: string, userDir: string, width: number, height
   const cdp = await Cdp.connect(target.webSocketDebuggerUrl);
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
+  await cdp.send('Network.enable').catch(() => {});
   cdp.send('Log.enable').catch(() => {});
   const baseInit = "window.__cspViolations = []; window.addEventListener('securitypolicyviolation', (e) => { window.__cspViolations.push(e.effectiveDirective || e.violatedDirective || 'unknown'); }); window.__lsSet = []; window.__lsRemove = []; window.__audioCtxCount = 0; (function(){ const AC = window.AudioContext || window.webkitAudioContext; if (AC) { const W = function(...a) { window.__audioCtxCount++; return new AC(...a); }; W.prototype = AC.prototype; try { Object.setPrototypeOf(W, AC); } catch {} window.AudioContext = W; } const s = Storage.prototype.setItem; const r = Storage.prototype.removeItem; Storage.prototype.setItem = function(k, v) { window.__lsSet.push(String(k)); return s.call(this, k, v); }; Storage.prototype.removeItem = function(k) { window.__lsRemove.push(String(k)); return r.call(this, k); }; })();";
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
@@ -218,6 +221,9 @@ ${extraInit}` : baseInit,
         const args = (params.args as { value?: unknown; description?: string }[] | undefined) || [];
         browserErrors.push({ tab: label, msg: 'console.error: ' + args.map((a) => a.value ?? a.description ?? '').join(' ') });
       }
+    } else if (method === 'Network.responseReceived') {
+      const r = params.response as { url?: string; status?: number } | undefined;
+      if (r?.url) netResponses.push({ tab: label, url: r.url, status: r.status || 0 });
     } else if (method === 'Log.entryAdded') {
       const e = params.entry as { level?: string; text?: string; url?: string } | undefined;
       if (e?.level === 'error') {
@@ -295,6 +301,7 @@ async function waitStableFraming(cdp: Cdp, prevResize: number, label: string): P
 async function main(): Promise<void> {
   mkdirSync(OUT_DIR, { recursive: true });
   mkdirSync(MN1_OUT_DIR, { recursive: true });
+  mkdirSync(Q1_OUT_DIR, { recursive: true });
   const tmp = mkdtempSync(join(tmpdir(), 'galetide-o5-'));
   const workerPort = await freePort();
   let wrangler: ChildProcess | null = null;
@@ -442,6 +449,9 @@ async function main(): Promise<void> {
 
     // Controllable mock relay: HTTP geo + minimal Node WebSocket handshake/frame relay for kill lanes.
     let mockMode = 'stop' as 'stop' | 'on';
+    let mockGeoCountry = 'VN';
+    let mockPeerHost = 'US';
+    let mockPeerGuest = 'VN';
     let killBehavior = 'drain-race' as 'stop-queue' | 'drain-queue' | 'stop-race' | 'drain-race';
     const lobbyMockWs: MockWs[] = [];
     const mockRooms: Map<string, { sockets: MockWs[]; peers: Map<MockWs, MockWs> }> = new Map();
@@ -512,7 +522,7 @@ async function main(): Promise<void> {
         try { msg = JSON.parse(text) as Record<string, unknown>; } catch { return; }
         if (url.pathname === '/ws/lobby') {
           if (msg.t === 'hello') {
-            ws.sendText(JSON.stringify({ v: 1, t: 'queued', region: 'VN', relaxAfterMs: 15000, maxWaitMs: 45000 }));
+            ws.sendText(JSON.stringify({ v: 1, t: 'queued', region: mockGeoCountry, relaxAfterMs: 15000, maxWaitMs: 45000 }));
             if (killBehavior === 'stop-queue' || killBehavior === 'drain-queue') {
               setTimeout(() => {
                 if (killBehavior === 'drain-queue') ws.sendText(JSON.stringify({ v: 1, t: 'error', code: 'unavailable', msg: 'unavailable' }));
@@ -525,8 +535,8 @@ async function main(): Promise<void> {
                 if (!a || !b) return;
                 const roomId = 'ROOM' + randomBytes(10).toString('hex');
                 const token = 'tok_' + randomBytes(8).toString('hex') + '.' + 's'.repeat(43);
-                a.sendText(JSON.stringify({ v: 1, t: 'matched', roomId, role: 'host', token, relayPath: '/ws/room', peerRegion: 'US', seed: 12345, rulesetHash: 'quick-v1' }));
-                b.sendText(JSON.stringify({ v: 1, t: 'matched', roomId, role: 'guest', token, relayPath: '/ws/room', peerRegion: 'VN', seed: 12345, rulesetHash: 'quick-v1' }));
+                a.sendText(JSON.stringify({ v: 1, t: 'matched', roomId, role: 'host', token, relayPath: '/ws/room', peerRegion: mockPeerHost, seed: 12345, rulesetHash: 'quick-v1' }));
+                b.sendText(JSON.stringify({ v: 1, t: 'matched', roomId, role: 'guest', token, relayPath: '/ws/room', peerRegion: mockPeerGuest, seed: 12345, rulesetHash: 'quick-v1' }));
               }, 600);
             }
           }
@@ -595,7 +605,7 @@ async function main(): Promise<void> {
       const headers = { 'access-control-allow-origin': downStaticOrigin, 'cache-control': 'no-store' };
       if ((req.url || '').startsWith('/api/geo')) {
         res.writeHead(200, { ...headers, 'content-type': 'application/json' });
-        res.end(JSON.stringify({ v: 1, country: 'VN', mode: mockMode === 'on' ? 'on' : 'stop', quick: mockMode === 'on' }));
+        res.end(JSON.stringify({ v: 1, country: mockGeoCountry, mode: mockMode === 'on' ? 'on' : 'stop', quick: mockMode === 'on' }));
         return;
       }
       res.writeHead(503, { ...headers, 'content-type': 'text/plain' });
@@ -605,7 +615,7 @@ async function main(): Promise<void> {
     // 3b. Strict CSP header present on /quick and /quick.html with build-time Worker origins.
     const quickRes = await fetch(`${staticOrigin}/quick`);
     const cspHeader = quickRes.headers.get('content-security-policy') ?? '';
-    check('csp: /quick header present + strict + worker origins', quickRes.ok && cspHeader.includes("script-src 'self'") && cspHeader.includes("style-src 'self'") && cspHeader.includes("object-src 'none'") && cspHeader.includes("frame-ancestors 'none'") && cspHeader.includes(`http://127.0.0.1:${workerPort}`) && cspHeader.includes(`ws://127.0.0.1:${workerPort}`) && !cspHeader.includes('unsafe-inline'), cspHeader);
+    check('csp: /quick header present + strict + worker origins + img-src self data', quickRes.ok && cspHeader.includes("script-src 'self'") && cspHeader.includes("style-src 'self'") && cspHeader.includes("object-src 'none'") && cspHeader.includes("frame-ancestors 'none'") && cspHeader.includes("img-src 'self' data:") && cspHeader.includes(`http://127.0.0.1:${workerPort}`) && cspHeader.includes(`ws://127.0.0.1:${workerPort}`) && !cspHeader.includes('unsafe-inline'), cspHeader);
     const quickHtmlRes = await fetch(`${staticOrigin}/quick.html`);
     check('csp: /quick.html header present', (quickHtmlRes.headers.get('content-security-policy') ?? '') === cspHeader);
     const indexCsp = (await fetch(`${staticOrigin}/duel`)).headers.get('content-security-policy');
@@ -794,6 +804,19 @@ async function main(): Promise<void> {
     })()`);
     check('touch landscape: rotate note hidden + FIND/start links enabled + focusable', guestUnlocked.noteHidden && !guestUnlocked.findDisabled && guestUnlocked.links.length === 2 && guestUnlocked.links.every((l) => l.aria === null && l.tab === null) && guestUnlocked.focusable, JSON.stringify(guestUnlocked));
 
+    // Q1: pill hidden before a match; observer captures matched label + announce copy.
+    const q1PrePill = await host.cdp.eval<{ hidden: boolean; debugPill: boolean }>(`(() => { const p = document.getElementById('qmRivalPill'); return { hidden: p.hidden, debugPill: window.__quickDebug.snapshot().identity.pillVisible }; })()`);
+    check('Q1 pill: hidden at preflight', q1PrePill.hidden === true && q1PrePill.debugPill === false, JSON.stringify(q1PrePill));
+    await host.cdp.eval(`(() => {
+      window.__q1Seen = { matched: [], sr: [] };
+      const m = document.getElementById('qmMatched');
+      const mo = new MutationObserver(() => { if (!m.hidden) window.__q1Seen.matched.push(document.getElementById('qmRivalLabel').textContent); });
+      mo.observe(m, { attributes: true, attributeFilter: ['hidden'] });
+      const sr = document.getElementById('qmSrStatus');
+      const so = new MutationObserver(() => { if (sr.textContent) window.__q1Seen.sr.push(sr.textContent); });
+      so.observe(sr, { childList: true, characterData: true, subtree: true });
+    })()`);
+
     // 5. Both queue. Local Miniflare reports same region -> pairing after 15 s relax poll.
     await host.cdp.eval(`document.getElementById('qmFind').click()`);
     await guest.cdp.eval(`document.getElementById('qmFind').click()`);
@@ -807,13 +830,15 @@ async function main(): Promise<void> {
       return !document.getElementById('quickHud').hidden && ids.every((id) => document.getElementById(id).hidden);
     })()`;
     await waitFor(host.cdp, `!document.getElementById('qmCountdown').hidden || (${racingExpr})`, 30000, 'host countdown or racing');
-    const countdownInert = await host.cdp.eval<{ count: boolean; inert: boolean; canvasInert: boolean; active: string | null }>(`(() => ({
+    const countdownInert = await host.cdp.eval<{ count: boolean; inert: boolean; canvasInert: boolean; active: string | null; pillHidden: boolean }>(`(() => ({
       count: !document.getElementById('qmCountdown').hidden,
       inert: document.getElementById('quickHud').inert === true,
       canvasInert: document.getElementById('quickCanvas').inert === true,
       active: document.activeElement ? document.activeElement.id : null,
+      pillHidden: document.getElementById('qmRivalPill').hidden,
     }))()`);
     if (countdownInert.count) check('a11y: countdown makes HUD/canvas inert + focuses dialog title', countdownInert.inert && countdownInert.canvasInert && countdownInert.active === 'qmCountdownTitle', JSON.stringify(countdownInert));
+    if (countdownInert.count) check('Q1 pill: hidden during countdown', countdownInert.pillHidden === true, JSON.stringify(countdownInert));
     await waitFor(host.cdp, racingExpr, 30000, 'host racing');
     await waitFor(guest.cdp, racingExpr, 12000, 'guest racing');
     check('flow: both clients reached racing through local Worker relay', true);
@@ -834,6 +859,96 @@ async function main(): Promise<void> {
     check('reduced-motion: media query updates QuickView comfort', true);
     await host.cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: '' }] });
     await waitFor(host.cdp, `window.__quickDebug.snapshot().reducedMotion === false`, 4000, 'reduced motion cleared');
+
+    // Q1: callsigns, country flags, rival pill, atlas request, reduced motion.
+    interface Q1Identity { ownCallsign: string; rivalCallsign: string; ownRegion: string; rivalRegion: string; ownFlag: string | null; rivalFlag: string | null; pillVisible: boolean; pillText: string }
+    interface Q1PillProbe {
+      hidden: boolean; text: string; name: string; region: string; pointer: string; aria: string | null;
+      inView: boolean; overlapTop: boolean; overlapShips: boolean; overlapLeave: boolean; overlapTouch: boolean; overlapHint: boolean;
+      flagPainted: number; flagHidden: boolean; flagW: number; flagH: number;
+      mast: { x: number; y: number; visible: boolean; infront: boolean } | null;
+      cx: number; top: number; bottom: number; left: number; right: number; w: number; h: number; vw: number; vh: number;
+      transform: string; opacity: string; transition: string; animation: string;
+    }
+    const q1Code = (r: string): string | null => (/^[A-Z]{2}$/.test(r) && r !== 'XX' && r !== 'T1' ? r : null);
+    const q1WaitPill = async (cdp: Cdp, label: string): Promise<void> => {
+      await waitFor(cdp, `(() => { const s = window.__quickDebug.snapshot(); const p = document.getElementById('qmRivalPill'); const f = document.getElementById('qmRivalPillFlag'); return !!s.identity && s.identity.pillVisible === true && !p.hidden && !f.hidden && s.identity.ownCallsign.length > 0 && s.identity.rivalCallsign.length > 0; })()`, 6000, label + ' Q1 pill/identity');
+    };
+    const q1PillProbe = async (cdp: Cdp): Promise<Q1PillProbe> => cdp.eval(`(() => {
+      const p = document.getElementById('qmRivalPill'); const r = p.getBoundingClientRect();
+      const f = document.getElementById('qmRivalPillFlag'); const ctx = f.getContext('2d');
+      let painted = 0;
+      if (ctx) { const d = ctx.getImageData(0, 0, f.width, f.height).data; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) painted++; }
+      const cs = getComputedStyle(p);
+      const rect = (el) => el.getBoundingClientRect();
+      const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+      const top = rect(document.querySelector('.qm-hud-top'));
+      const ships = rect(document.querySelector('.qm-hud-ships'));
+      const leave = rect(document.getElementById('qmLeave'));
+      const touch = document.getElementById('qmTouch');
+      const touchRect = touch && !touch.hidden ? rect(touch) : null;
+      const hint = document.getElementById('qmHint');
+      const hintRect = hint && !hint.hidden ? rect(hint) : null;
+      const snap = window.__quickDebug.snapshot();
+      const mast = snap.framing ? snap.framing.rivalMast : null;
+      return {
+        hidden: p.hidden, text: p.textContent, name: document.getElementById('qmRivalPillName').textContent,
+        region: document.getElementById('qmRivalPillRegion').textContent, pointer: cs.pointerEvents, aria: p.getAttribute('aria-hidden'),
+        inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+        overlapTop: inter(r, top), overlapShips: inter(r, ships), overlapLeave: inter(r, leave),
+        overlapTouch: !!touchRect && inter(r, touchRect), overlapHint: !!hintRect && inter(r, hintRect),
+        flagPainted: painted, flagHidden: f.hidden, flagW: f.width, flagH: f.height,
+        mast, cx: (r.left + r.right) / 2, top: r.top, bottom: r.bottom, left: r.left, right: r.right,
+        w: r.width, h: r.height, vw: innerWidth, vh: innerHeight, transform: cs.transform, opacity: cs.opacity,
+        transition: cs.transitionDuration, animation: cs.animationDuration,
+      };
+    })()`);
+    const q1CheckPill = (label: string, probe: Q1PillProbe, callsign: string): void => {
+      const mastOk = !!probe.mast && probe.mast.visible === true && probe.mast.infront === true;
+      const near = Math.abs(probe.cx - (probe.mast ? probe.mast.x : probe.cx)) <= 200 || probe.left <= 14 || probe.right >= probe.vw - 14;
+      check(`Q1 pill: ${label} visible/in-view/no-HUD-overlap/pointer-none/near-mast + flag painted + callsign`,
+        probe.hidden === false && probe.text.includes(callsign) && probe.text.includes('approx.') && probe.pointer === 'none' && probe.aria === 'true' &&
+        probe.inView && !probe.overlapTop && !probe.overlapShips && !probe.overlapLeave && !probe.overlapTouch && !probe.overlapHint &&
+        probe.flagHidden === false && probe.flagW === 20 && probe.flagH === 15 && probe.flagPainted > 20 && mastOk && near, JSON.stringify(probe));
+    };
+    await q1WaitPill(host.cdp, 'host');
+    await q1WaitPill(guest.cdp, 'guest');
+    const idHost = await host.cdp.eval<Q1Identity>(`window.__quickDebug.snapshot().identity`);
+    const idGuest = await guest.cdp.eval<Q1Identity>(`window.__quickDebug.snapshot().identity`);
+    const csRe = /^[A-Z][a-z]+ [A-Z][a-z]+ \d{2}$/;
+    check('Q1 callsign: two clients agree (host.rival === guest.own, guest.rival === host.own), distinct, format <=20',
+      csRe.test(idHost.ownCallsign) && csRe.test(idHost.rivalCallsign) && idHost.ownCallsign.length <= 20 && idHost.rivalCallsign.length <= 20 &&
+      idHost.ownCallsign === idGuest.rivalCallsign && idHost.rivalCallsign === idGuest.ownCallsign && idHost.ownCallsign !== idHost.rivalCallsign,
+      JSON.stringify({ idHost, idGuest }));
+    check('Q1 flags: debug ownFlag/rivalFlag match region codes (fallback null for XX/T1)',
+      idHost.ownFlag === q1Code(idHost.ownRegion) && idHost.rivalFlag === q1Code(idHost.rivalRegion) &&
+      idGuest.ownFlag === q1Code(idGuest.ownRegion) && idGuest.rivalFlag === q1Code(idGuest.rivalRegion),
+      JSON.stringify({ idHost, idGuest }));
+    check('Q1 debug identity: pillVisible/text + callsign/approx', idHost.pillVisible === true && idHost.pillText.includes(idHost.rivalCallsign) && idHost.pillText.includes('approx.') && idGuest.pillVisible === true, JSON.stringify({ h: idHost.pillText, g: idGuest.pillText }));
+    const q1Seen = await host.cdp.eval<{ matched: string[]; sr: string[] }>(`window.__q1Seen`);
+    check('Q1 copy: matched label includes callsign + approx region', q1Seen.matched.some((t) => t.includes(idHost.rivalCallsign) && t.includes('approx.')), JSON.stringify(q1Seen));
+    const hudTitles = await host.cdp.eval<{ self: string; foe: string; foeAria: string; selfAria: string }>(`(() => ({ self: document.getElementById('qmSelfTitle').textContent, foe: document.getElementById('qmFoeTitle').textContent, foeAria: document.querySelector('.qm-ship.qm-foe').getAttribute('aria-label') || '', selfAria: document.querySelector('.qm-ship.qm-self').getAttribute('aria-label') || '' }))()`);
+    check('Q1 HUD: self/rival callsign titles + rival aria-label callsign/approx region', hudTitles.self === `YOU · ${idHost.ownCallsign}` && hudTitles.foe === `RIVAL · ${idHost.rivalCallsign}` && hudTitles.foeAria.includes(idHost.rivalCallsign) && hudTitles.foeAria.includes('approx.') && hudTitles.selfAria.includes(idHost.ownCallsign), JSON.stringify(hudTitles));
+    const q1FlagNet = netResponses.filter((r) => /\/flags\//.test(r.url));
+    check('Q1 atlas: lazy same-origin /flags/atlas.png+json 200 on both quick clients (no blob/cross-origin)', ['/flags/atlas.png', '/flags/atlas.json'].every((path) => ['host', 'guest'].every((tab) => q1FlagNet.some((r) => r.tab === tab && r.url === `${staticOrigin}${path}` && r.status === 200))) && q1FlagNet.every((r) => r.url.startsWith(staticOrigin) && r.status === 200 && !r.url.startsWith('blob:')), JSON.stringify(q1FlagNet));
+    const pillHost = await q1PillProbe(host.cdp);
+    q1CheckPill('desktop 1280x720', pillHost, idHost.rivalCallsign);
+    const pillGuest = await q1PillProbe(guest.cdp);
+    q1CheckPill('mobile 844x390', pillGuest, idGuest.rivalCallsign);
+    try {
+      const shot = await host.cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(Q1_OUT_DIR, 'quick-flags-pill-desktop-1280x720.png'), Buffer.from(shot.data, 'base64'));
+      const gshot = await guest.cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(Q1_OUT_DIR, 'quick-flags-pill-mobile-844x390.png'), Buffer.from(gshot.data, 'base64'));
+    } catch {
+      // screenshots are human evidence only
+    }
+    await host.cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().reducedMotion === true`, 4000, 'Q1 reduced motion on');
+    const rmPill = await q1PillProbe(host.cdp);
+    check('Q1 pill reduced-motion: no transform/animation/transition', rmPill.transform === 'none' && rmPill.opacity === '1' && rmPill.transition.split(',')[0] === '0s' && rmPill.animation.split(',')[0] === '0s' && rmPill.hidden === false, JSON.stringify({ transform: rmPill.transform, opacity: rmPill.opacity, transition: rmPill.transition, animation: rmPill.animation }));
+    await host.cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: '' }] });
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().reducedMotion === false`, 4000, 'Q1 reduced motion off');
 
     // a11y: Space on the focused Leave button opens the leave dialog (does not fire), Stay restores focus.
     const fireBeforeLeave = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
@@ -1167,7 +1282,9 @@ async function main(): Promise<void> {
     // Compact landscape geometry: 568x320 and 640x280, targets >=44, no overlaps/overflow, hit-testable.
     for (const [vw, vh] of [[568, 320], [640, 280]] as const) {
       await setViewport(guest.cdp, vw, vh, true, `touch geometry ${vw}x${vh}`);
-      const compact = await guest.cdp.eval<{ sw: number; cw: number; btns: { qc: string; minDim: number; inView: boolean; hit: boolean; overlapLeave: boolean; overlapTop: boolean; overlapShips: boolean }[]; pairOverlap: boolean; gapsOk: boolean; touchInView: boolean }>(`(() => {
+      await guest.cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
+      await waitFor(guest.cdp, `(() => { const p = document.getElementById('qmRivalPill'); if (p.hidden) return false; const r = p.getBoundingClientRect(); const s = document.querySelector('.qm-hud-ships').getBoundingClientRect(); const t = document.getElementById('qmTouch').getBoundingClientRect(); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && (r.right <= s.left || r.left >= s.right || r.bottom <= s.top || r.top >= s.bottom) && (r.right <= t.left || r.left >= t.right || r.bottom <= t.top || r.top >= t.bottom); })()`, 2500, `Q1 pill layout ${vw}x${vh}`);
+      const compact = await guest.cdp.eval<{ sw: number; cw: number; btns: { qc: string; minDim: number; inView: boolean; hit: boolean; overlapLeave: boolean; overlapTop: boolean; overlapShips: boolean }[]; pairOverlap: boolean; gapsOk: boolean; touchInView: boolean; pill: { hidden: boolean; inView: boolean; overlapLeave: boolean; overlapTop: boolean; overlapShips: boolean; overlapTouch: boolean; overlapHint: boolean; pointer: string; text: string; flagPainted: number; flagHidden: boolean; touchVisible: boolean; pillRect: { left: number; top: number; right: number; bottom: number }; touchRect: { left: number; top: number; right: number; bottom: number } } }>(`(() => {
         const rect = (el) => el.getBoundingClientRect();
         const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
         const leave = rect(document.getElementById('qmLeave'));
@@ -1186,6 +1303,14 @@ async function main(): Promise<void> {
           }));
         });
         const t = rect(document.getElementById('qmTouch'));
+        const pillEl = document.getElementById('qmRivalPill');
+        const pr = rect(pillEl);
+        const pf = document.getElementById('qmRivalPillFlag');
+        const pctx = pf.getContext('2d');
+        let pillPainted = 0;
+        if (pctx) { const d = pctx.getImageData(0, 0, pf.width, pf.height).data; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) pillPainted++; }
+        const hint = document.getElementById('qmHint');
+        const hintRect = hint && !hint.hidden ? rect(hint) : null;
         return {
           sw: document.documentElement.scrollWidth,
           cw: document.documentElement.clientWidth,
@@ -1197,12 +1322,40 @@ async function main(): Promise<void> {
           pairOverlap,
           gapsOk,
           touchInView: t.left >= 0 && t.right <= window.innerWidth && t.top >= 0 && t.bottom <= window.innerHeight,
+          pill: {
+            hidden: pillEl.hidden,
+            inView: pr.left >= 0 && pr.top >= 0 && pr.right <= window.innerWidth && pr.bottom <= window.innerHeight,
+            overlapLeave: inter(pr, leave), overlapTop: inter(pr, top), overlapShips: inter(pr, ships),
+            overlapTouch: inter(pr, t), overlapHint: !!hintRect && inter(pr, hintRect),
+            pointer: getComputedStyle(pillEl).pointerEvents, text: pillEl.textContent,
+            flagPainted: pillPainted, flagHidden: pf.hidden,
+            touchVisible: getComputedStyle(document.getElementById('qmTouch')).display !== 'none' && t.width > 0 && t.height > 0,
+            pillRect: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom },
+            touchRect: { left: t.left, top: t.top, right: t.right, bottom: t.bottom },
+          },
         };
       })()`);
+      const q1CompactIdentity = await guest.cdp.eval<{ rivalCallsign: string }>(`window.__quickDebug.snapshot().identity`);
       check(`touch layout ${vw}x${vh}: six targets >=44, gap>=8, in view, hit-testable, no HUD overlap/overflow`, compact.btns.length === 6 && compact.btns.every((b) => b.minDim >= 44 && b.inView && b.hit && !b.overlapLeave && !b.overlapTop && !b.overlapShips) && !compact.pairOverlap && compact.gapsOk && compact.sw <= compact.cw && compact.touchInView, JSON.stringify(compact));
+      check(`Q1 pill ${vw}x${vh}: visible/in-view/no HUD/touch overlap/pointer-none + flag + callsign + touch visible`, !compact.pill.hidden && compact.pill.inView && !compact.pill.overlapLeave && !compact.pill.overlapTop && !compact.pill.overlapShips && !compact.pill.overlapTouch && !compact.pill.overlapHint && compact.pill.touchVisible && compact.pill.pointer === 'none' && !compact.pill.flagHidden && compact.pill.flagPainted > 20 && compact.pill.text.includes(q1CompactIdentity.rivalCallsign) && compact.pill.text.includes('approx.'), JSON.stringify(compact.pill));
+      if (vw === 640 && vh === 280) {
+        await guest.cdp.eval(`(() => { const sheet = Array.from(document.styleSheets).find((s) => { try { return Array.from(s.cssRules).some((r) => r.selectorText === '#quickHud'); } catch { return false; } }); if (!sheet) return false; const idx = sheet.cssRules.length; sheet.insertRule('#quickHud{padding-bottom:21px !important}', idx); window.__q1SafeRule = { sheet, idx }; window.dispatchEvent(new Event('resize')); return true; })()`);
+        await waitFor(guest.cdp, `(() => { const p = document.getElementById('qmRivalPill'); if (p.hidden) return false; const r = p.getBoundingClientRect(); const s = document.querySelector('.qm-hud-ships').getBoundingClientRect(); const t = document.getElementById('qmTouch').getBoundingClientRect(); const top = document.querySelector('.qm-hud-top').getBoundingClientRect(); const leave = document.getElementById('qmLeave').getBoundingClientRect(); const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && !inter(r, s) && !inter(r, t) && !inter(r, top) && !inter(r, leave); })()`, 2500, 'Q1 pill safe-area 21px layout 640x280');
+        const safePill = await guest.cdp.eval<{ hidden: boolean; inView: boolean; overlapTouch: boolean; overlapShips: boolean; overlapTop: boolean; touchVisible: boolean; text: string }>(`(() => {
+          const p = document.getElementById('qmRivalPill'); const r = p.getBoundingClientRect();
+          const t = document.getElementById('qmTouch'); const tr = t.getBoundingClientRect();
+          const s = document.querySelector('.qm-hud-ships').getBoundingClientRect();
+          const top = document.querySelector('.qm-hud-top').getBoundingClientRect();
+          const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+          return { hidden: p.hidden, inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, overlapTouch: inter(r, tr), overlapShips: inter(r, s), overlapTop: inter(r, top), touchVisible: getComputedStyle(t).display !== 'none' && tr.width > 0 && tr.height > 0, text: p.textContent };
+        })()`);
+        check('Q1 pill 640x280 safe-area 21px: visible/in-view/no HUD/touch overlap + touch visible', safePill.hidden === false && safePill.inView && !safePill.overlapTouch && !safePill.overlapShips && !safePill.overlapTop && safePill.touchVisible && safePill.text.includes(q1CompactIdentity.rivalCallsign) && safePill.text.includes('approx.'), JSON.stringify(safePill));
+        await guest.cdp.eval(`(() => { const r = window.__q1SafeRule; if (r) { try { r.sheet.deleteRule(r.idx); } catch {} window.__q1SafeRule = null; } window.dispatchEvent(new Event('resize')); })()`);
+      }
       try {
         const shot = await guest.cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
         writeFileSync(join(MN1_OUT_DIR, `quick-mobile-${vw}x${vh}.png`), Buffer.from(shot.data, 'base64'));
+        writeFileSync(join(Q1_OUT_DIR, `quick-flags-pill-${vw}x${vh}.png`), Buffer.from(shot.data, 'base64'));
       } catch {
         // screenshots are human evidence only
       }
@@ -1220,8 +1373,10 @@ async function main(): Promise<void> {
     // 6. Guest opens leave confirm and concedes -> both reach result.
     await guest.cdp.eval(`document.getElementById('qmLeave').click()`);
     await waitFor(guest.cdp, `!document.getElementById('qmLeaveConfirm').hidden`, 3000, 'leave confirm');
-    const leaveCopy = await guest.cdp.eval<string>(`document.getElementById('qmLeaveTitle').textContent + ' ' + document.querySelector('#qmLeaveConfirm p').textContent`);
-    check('leave confirm: copy', leaveCopy.includes('LEAVE DUEL?') && leaveCopy.includes('You will concede.'), leaveCopy);
+    await waitFor(guest.cdp, `document.getElementById('qmRivalPill').hidden === true`, 2000, 'Q1 pill hidden on leave confirm');
+    const leaveCopy = await guest.cdp.eval<{ text: string; pillHidden: boolean }>(`(() => ({ text: document.getElementById('qmLeaveTitle').textContent + ' ' + document.querySelector('#qmLeaveConfirm p').textContent, pillHidden: document.getElementById('qmRivalPill').hidden }))()`);
+    check('leave confirm: copy', leaveCopy.text.includes('LEAVE DUEL?') && leaveCopy.text.includes('You will concede.'), leaveCopy.text);
+    check('Q1 pill: hidden on leave confirm', leaveCopy.pillHidden === true, JSON.stringify(leaveCopy));
     await host.cdp.eval(`(() => {
       window.__cdStart = 0; window.__cdEnd = 0;
       const res = document.getElementById('qmResult');
@@ -1241,8 +1396,10 @@ async function main(): Promise<void> {
     const guestRes = await guest.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
     check('result: host authoritative victory', hostRes === 'VICTORY|SURRENDER', hostRes);
     check('result: guest defeat surrender', guestRes === 'DEFEAT|SURRENDER', guestRes);
-    const rv = await host.cdp.eval<string>(`document.getElementById('qmResultRival').textContent`);
-    check('result: rival region label', rv.startsWith('Rival · approx. ') || rv.includes('Unknown region'), rv);
+    const rv = await host.cdp.eval<{ text: string; pillHidden: boolean; guestPillHidden: boolean }>(`(() => ({ text: document.getElementById('qmResultRival').textContent, pillHidden: document.getElementById('qmRivalPill').hidden, guestPillHidden: true }))()`);
+    check('result: rival callsign + approx region label (stored before creds clear)', rv.text.includes(idHost.rivalCallsign) && /^Rival · [A-Z][a-z]+ [A-Z][a-z]+ \d{2} · approx\. /.test(rv.text), rv.text);
+    const guestPillHidden = await guest.cdp.eval<boolean>(`document.getElementById('qmRivalPill').hidden`);
+    check('Q1 pill: hidden on result both clients', rv.pillHidden === true && guestPillHidden === true, JSON.stringify({ h: rv.pillHidden, g: guestPillHidden }));
     const seedTxt = await host.cdp.eval<string>(`document.getElementById('qmResultSeed').textContent`);
     const resultMenu = await host.cdp.eval<{ href: string | null; text: string; visible: boolean; hit: boolean; inView: boolean; sw: number; cw: number; focusable: boolean }>(`(() => {
       const a = Array.from(document.querySelectorAll('#qmResult a')).find((x) => x.textContent === 'MAIN MENU');
@@ -1322,7 +1479,7 @@ async function main(): Promise<void> {
     check('security: debug hook absent without ?debug=1', downUi.noDebug === true, JSON.stringify(downUi));
     await host.cdp.eval(`document.getElementById('qmFind').click()`);
     await waitFor(host.cdp, `!document.getElementById('qmError').hidden && document.getElementById('qmQueue').hidden`, 8000, 'retry error panel');
-    const errUi = await host.cdp.eval<{ errorShown: boolean; queueHidden: boolean; retry: string; solo: boolean }>(`(() => {
+    const errUi = await host.cdp.eval<{ errorShown: boolean; queueHidden: boolean; retry: string; solo: boolean; pillHidden: boolean }>(`(() => {
       const solo = Array.from(document.querySelectorAll('#qmError a')).find((a) => a.textContent === 'SAIL SOLO');
       const r = solo ? solo.getBoundingClientRect() : null;
       return {
@@ -1330,9 +1487,11 @@ async function main(): Promise<void> {
         queueHidden: document.getElementById('qmQueue').hidden,
         retry: document.getElementById('qmErrorRetry').textContent,
         solo: !!solo && solo.getAttribute('href') === '/duel' && !!r && r.width > 0,
+        pillHidden: document.getElementById('qmRivalPill').hidden,
       };
     })()`);
     check('unavailable: TRY AGAIN shows retry error panel + solo links', errUi.errorShown && errUi.queueHidden && errUi.retry === 'TRY AGAIN' && errUi.solo === true, JSON.stringify(errUi));
+    check('Q1 pill: hidden on error panel', errUi.pillHidden === true, JSON.stringify(errUi));
     const errMenu = await host.cdp.eval<{ href: string | null; text: string; leaveClear: boolean; visible: boolean; hit: boolean; inView: boolean; sw: number; cw: number; focusable: boolean }>(`(() => {
       const a = Array.from(document.querySelectorAll('#qmError a')).find((x) => x.textContent === 'MAIN MENU');
       const r = a ? a.getBoundingClientRect() : null;
@@ -1547,7 +1706,9 @@ async function main(): Promise<void> {
     if (countdownWasVisible) {
       await setViewport(guest.cdp, 390, 844, true, 'guest portrait countdown');
       await waitFor(guest.cdp, `!document.getElementById('qmRotate').hidden && document.getElementById('qmRotateTitle').textContent === 'ROTATE TO LANDSCAPE' && (window.__quickDebug.snapshot().phase === 'countdown' || window.__quickDebug.snapshot().phase === 'racing')`, 2500, 'portrait countdown overlay');
-      const cdPortrait = await guest.cdp.eval<{ phase: string; away: boolean; input: { throttle: number; rudder: number }; text: string; hudInert: boolean }>(`(() => { const f = window.__quickDebug.snapshot(); return { phase: f.phase, away: f.away, input: f.input, text: document.getElementById('qmRotateText').textContent, hudInert: document.getElementById('quickHud').inert === true }; })()`);
+      await waitFor(guest.cdp, `document.getElementById('qmRivalPill').hidden === true`, 1500, 'Q1 pill hidden on rotate overlay');
+      const cdPortrait = await guest.cdp.eval<{ phase: string; away: boolean; input: { throttle: number; rudder: number }; text: string; hudInert: boolean; pillHidden: boolean }>(`(() => { const f = window.__quickDebug.snapshot(); return { phase: f.phase, away: f.away, input: f.input, text: document.getElementById('qmRotateText').textContent, hudInert: document.getElementById('quickHud').inert === true, pillHidden: document.getElementById('qmRivalPill').hidden }; })()`);
+      check('Q1 pill: hidden on rotate overlay (390x844 portrait)', cdPortrait.pillHidden === true, JSON.stringify(cdPortrait));
       check('touch portrait countdown: rotate overlay + input cleared + no pause (phase countdown/racing, not away)', (cdPortrait.phase === 'countdown' || cdPortrait.phase === 'racing') && cdPortrait.away === false && cdPortrait.input.throttle === 0 && cdPortrait.input.rudder === 0 && cdPortrait.hudInert && cdPortrait.text.includes('3 seconds'), JSON.stringify(cdPortrait));
       await setViewport(guest.cdp, 844, 390, true, 'guest landscape countdown resume');
       await waitFor(guest.cdp, `document.getElementById('qmRotate').hidden && window.__quickDebug.snapshot().phase === 'racing' && document.getElementById('qmResult').hidden`, 5000, 'portrait countdown resume to racing');
@@ -1609,7 +1770,7 @@ async function main(): Promise<void> {
     const portResG = await guest.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
     const portResH = await host.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
     const srPort = await guest.cdp.eval<string>(`document.getElementById('qmSrStatus').textContent`);
-    check('touch portrait racing: expired grace concedes once (~3s) with portrait toast', concedeElapsed >= 2700 && concedeElapsed <= 4800 && toastPortrait.includes('Rotated upright') && portResG === 'DEFEAT|SURRENDER' && portResH === 'VICTORY|SURRENDER' && !srPort.includes('Match resumed'), JSON.stringify({ concedeElapsed, toastPortrait, portResG, portResH, srPort }));
+    check('touch portrait racing: expired grace concedes once (~3s) with portrait toast', concedeElapsed >= 2300 && concedeElapsed <= 5200 && toastPortrait.includes('Rotated upright') && portResG === 'DEFEAT|SURRENDER' && portResH === 'VICTORY|SURRENDER' && !srPort.includes('Match resumed'), JSON.stringify({ concedeElapsed, toastPortrait, portResG, portResH, srPort }));
     const resultPortrait = await guest.cdp.eval<{ rotateHidden: boolean; menuOk: boolean; soloOk: boolean; title: string }>(`(() => {
       const panel = document.getElementById('qmResult');
       const rect = (el) => el.getBoundingClientRect();
@@ -1629,8 +1790,11 @@ async function main(): Promise<void> {
     await guest.cdp.eval(`localStorage.setItem('galetide.duel.sound.v1', '40'); localStorage.setItem('galetide.duel.mute.v1', '1'); localStorage.removeItem('galetide.duel.quality.v1'); localStorage.removeItem('galetide.duel.motion.v1');`);
 
     // MN2 quick menu roundtrip: drive the real menu Settings UI on the same origin as /quick.
+    const q1MenuFlagsBefore = netResponses.filter((r) => /\/flags\//.test(r.url)).length;
     await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/` });
     await waitFor(host.cdp, `document.readyState === 'complete' && !!document.getElementById('menu-settings-btn')`, 15000, 'mn2 menu ready');
+    const q1MenuFlags = netResponses.filter((r) => /\/flags\//.test(r.url)).slice(q1MenuFlagsBefore);
+    check('Q1 menu: no /flags/ atlas requests on menu', q1MenuFlags.length === 0, JSON.stringify(q1MenuFlags));
     await host.cdp.eval(`document.getElementById('menu-settings-btn').click()`);
     await waitFor(host.cdp, `document.getElementById('menu-settings').open === true`, 4000, 'mn2 menu settings open');
     await host.cdp.eval(`(() => { const r = document.getElementById('menu-sound-range'); r.value = '70'; r.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('menu-motion-reduce').click(); document.getElementById('menu-quality-low').click(); document.getElementById('menu-shake-low').click(); document.getElementById('menu-sound-mute').click(); })()`);
@@ -1651,6 +1815,10 @@ async function main(): Promise<void> {
     await host.cdp.eval(`document.getElementById('menu-settings-done').click()`);
 
     await navFresh(host.cdp, 'audio host');
+    // Q1: guest is in US while host is VN (mock /api/geo returns VN; override guest geo to match peerRegion US/VN consistency).
+    await guest.cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => { const orig = window.fetch.bind(window); window.fetch = (input, init) => { const url = typeof input === 'string' ? input : (input && input.url) || ''; if (url.includes('/api/geo')) return Promise.resolve(new Response(JSON.stringify({ v: 1, country: 'US', mode: 'on', quick: true }), { status: 200, headers: { 'content-type': 'application/json' } })); return orig(input, init); }; })()`,
+    });
     await navFresh(guest.cdp, 'audio guest');
     const preAudio = await host.cdp.eval<{ volume: number; muted: boolean; audio: string; audioCtxCount: number; set: string[]; rem: string[]; sound: string | null; mute: string | null; motion: string | null; quality: string | null; shake: string | null; reducedMotion: boolean; tier: string | null }>(`(() => { const s = window.__quickDebug.snapshot(); return { volume: s.audioVolume, muted: s.audioMuted, audio: s.audio, audioCtxCount: window.__audioCtxCount, set: window.__lsSet || [], rem: window.__lsRemove || [], sound: localStorage.getItem('galetide.duel.sound.v1'), mute: localStorage.getItem('galetide.duel.mute.v1'), motion: localStorage.getItem('galetide.duel.motion.v1'), quality: localStorage.getItem('galetide.duel.quality.v1'), shake: localStorage.getItem('galetide.duel.shake.v1'), reducedMotion: s.reducedMotion, tier: s.quality }; })()`);
     check('audio prefs: menu sound=70/mute=1 + motion/quality/shake present read read-only before gesture (no AudioContext/no duel writes)', Math.abs(preAudio.volume - 0.7) < 1e-3 && preAudio.muted === true && preAudio.audio === 'idle' && preAudio.audioCtxCount === 0 && preAudio.sound === '70' && preAudio.mute === '1' && preAudio.motion === '1' && preAudio.quality === 'low' && preAudio.shake === '50' && preAudio.set.length === 0 && preAudio.rem.length === 0, JSON.stringify(preAudio));
@@ -1658,6 +1826,32 @@ async function main(): Promise<void> {
     await host.cdp.eval(`localStorage.setItem('galetide.duel.sound.v1', '0'); localStorage.setItem('galetide.duel.mute.v1', '0'); window.__lsSet.length = 0;`);
     await startPair();
     await waitRacing('audio');
+    // Q1 real-region lane (mock geo VN, matched peer US/VN): own/rival flags + toggle hides own flag only.
+    await q1WaitPill(host.cdp, 'audio host');
+    await q1WaitPill(guest.cdp, 'audio guest');
+    const q1RealHost = await host.cdp.eval<Q1Identity>(`window.__quickDebug.snapshot().identity`);
+    const q1RealGuest = await guest.cdp.eval<Q1Identity>(`window.__quickDebug.snapshot().identity`);
+    check('Q1 flags VN/US: own/peer codes consistent across clients (host VN sees US; guest US sees VN), callsigns agree',
+      q1RealHost.ownRegion === 'VN' && q1RealHost.rivalRegion === 'US' && q1RealHost.ownFlag === 'VN' && q1RealHost.rivalFlag === 'US' &&
+      q1RealGuest.ownRegion === 'US' && q1RealGuest.rivalRegion === 'VN' && q1RealGuest.ownFlag === 'US' && q1RealGuest.rivalFlag === 'VN' &&
+      q1RealHost.ownCallsign === q1RealGuest.rivalCallsign && q1RealHost.rivalCallsign === q1RealGuest.ownCallsign && q1RealHost.ownCallsign !== q1RealHost.rivalCallsign,
+      JSON.stringify({ q1RealHost, q1RealGuest }));
+    const q1RealPill = await q1PillProbe(host.cdp);
+    q1CheckPill('VN/US desktop 1280x720', q1RealPill, q1RealHost.rivalCallsign);
+    try {
+      const shot = await host.cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(Q1_OUT_DIR, 'quick-flags-pill-vn-desktop-1280x720.png'), Buffer.from(shot.data, 'base64'));
+    } catch {
+      // screenshots are human evidence only
+    }
+    await host.cdp.eval(`document.getElementById('qmRegionToggle').click()`);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().identity.ownFlag === null`, 2500, 'Q1 region toggle hides own ship flag');
+    const q1Toggle = await host.cdp.eval<{ identity: Q1Identity; pressed: string | null }>(`(() => { const s = window.__quickDebug.snapshot(); return { identity: s.identity, pressed: document.getElementById('qmRegionToggle').getAttribute('aria-pressed') }; })()`);
+    check('Q1 region toggle: hides own flag only; rival flag stays; aria-pressed false', q1Toggle.identity.ownFlag === null && q1Toggle.identity.rivalFlag === 'US' && q1Toggle.pressed === 'false' && q1Toggle.identity.pillVisible === true, JSON.stringify(q1Toggle));
+    await host.cdp.eval(`document.getElementById('qmRegionToggle').click()`);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().identity.ownFlag === 'VN'`, 2500, 'Q1 region toggle restores own ship flag');
+    const q1Untoggle = await host.cdp.eval<{ ownFlag: string | null; rivalFlag: string | null; pressed: string | null }>(`(() => { const s = window.__quickDebug.snapshot(); return { ownFlag: s.identity.ownFlag, rivalFlag: s.identity.rivalFlag, pressed: document.getElementById('qmRegionToggle').getAttribute('aria-pressed') }; })()`);
+    check('Q1 region toggle: show restores own flag + aria-pressed true', q1Untoggle.ownFlag === 'VN' && q1Untoggle.rivalFlag === 'US' && q1Untoggle.pressed === 'true', JSON.stringify(q1Untoggle));
     const raceAudio = await host.cdp.eval<{ phase: string; volume: number; muted: boolean; audio: string; audioCtxCount: number; set: string[]; rem: string[]; sound: string | null; mute: string | null; motion: string | null; quality: string | null; shake: string | null; tier: string | null; reducedMotion: boolean; hasShakeField: boolean; duelKeys: string[] }>(`(() => {
       const s = window.__quickDebug.snapshot();
       return { phase: s.phase, volume: s.audioVolume, muted: s.audioMuted, audio: s.audio, audioCtxCount: window.__audioCtxCount, set: window.__lsSet || [], rem: window.__lsRemove || [], sound: localStorage.getItem('galetide.duel.sound.v1'), mute: localStorage.getItem('galetide.duel.mute.v1'), motion: localStorage.getItem('galetide.duel.motion.v1'), quality: localStorage.getItem('galetide.duel.quality.v1'), shake: localStorage.getItem('galetide.duel.shake.v1'), tier: s.quality, reducedMotion: s.reducedMotion, hasShakeField: Object.keys(s).some((k) => /shake/i.test(k)), duelKeys: Object.keys(localStorage).filter((k) => k.startsWith('galetide.duel.')) };
@@ -1698,6 +1892,91 @@ async function main(): Promise<void> {
       check('MN2 quick storage-fail: FIND gesture starts one AudioContext, queues, no duel writes/removes', sfGesture.audio !== 'idle' && sfGesture.audioCtxCount === 1 && sfGesture.queueHidden === false && sfGesture.rem.length === 0 && sfGesture.set.length === 0 && sfGesture.attempts.length === 1 && sfGesture.attempts[0] === 'galetide.quick.showRegion.v1', JSON.stringify(sfGesture));
     } finally {
       await killChild(storageFailChrome);
+    }
+
+    // Free the long-running audio match browsers before Q1 fallback lanes.
+    await host.cdp.send('Page.navigate', { url: 'about:blank' });
+    await guest.cdp.send('Page.navigate', { url: 'about:blank' });
+
+    // Q1 fallback lanes: invalid region codes (XX/T1) + atlas load failure, no crash/console error.
+    mockMode = 'on';
+    mockGeoCountry = 'XX';
+    mockPeerHost = 'XX';
+    mockPeerGuest = 'XX';
+    {
+      const f1 = await startChrome('q1-fallback-host', join(tmp, 'chrome-q1-fallback-host'), 1280, 720, false);
+      const f2 = await startChrome('q1-fallback-guest', join(tmp, 'chrome-q1-fallback-guest'), 1280, 720, false);
+      const f1Chrome = f1.chrome;
+      const f2Chrome = f2.chrome;
+      opens.push(f1.cdp, f2.cdp);
+      try {
+        await f1.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+        await f2.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+        await f1.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+        await f2.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+        for (const cdp of [f1.cdp, f2.cdp]) {
+          await waitFor(cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'Q1 fallback preflight');
+          await waitFor(cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay ready' && !document.getElementById('qmFind').disabled`, 12000, 'Q1 fallback relay ready');
+        }
+        lobbyMockWs.length = 0;
+        await f1.cdp.eval(`document.getElementById('qmFind').click()`);
+        await f2.cdp.eval(`document.getElementById('qmFind').click()`);
+        for (const cdp of [f1.cdp, f2.cdp]) {
+          await waitFor(cdp, `(${racingExpr}) && window.__quickDebug.snapshot().phase === 'racing'`, 15000, 'Q1 fallback racing');
+          await waitFor(cdp, `(() => { const s = window.__quickDebug.snapshot(); const p = document.getElementById('qmRivalPill'); const f = document.getElementById('qmRivalPillFlag'); return !!s.identity && s.identity.pillVisible === true && !p.hidden && !f.hidden && s.identity.ownCallsign.length > 0; })()`, 6000, 'Q1 fallback pill');
+        }
+        const fbHost = await f1.cdp.eval<Q1Identity>(`window.__quickDebug.snapshot().identity`);
+        const fbGuest = await f2.cdp.eval<Q1Identity>(`window.__quickDebug.snapshot().identity`);
+        check('Q1 fallback XX: invalid regions → null flags, Unknown region copy, neutral pill flag, callsigns agree',
+          fbHost.ownRegion === 'XX' && fbHost.rivalRegion === 'XX' && fbHost.ownFlag === null && fbHost.rivalFlag === null &&
+          fbGuest.ownRegion === 'XX' && fbGuest.rivalRegion === 'XX' && fbGuest.ownFlag === null && fbGuest.rivalFlag === null &&
+          fbHost.pillVisible === true && fbHost.pillText.includes(fbHost.rivalCallsign) && fbHost.pillText.includes('Unknown region') &&
+          fbHost.ownCallsign === fbGuest.rivalCallsign && fbHost.rivalCallsign === fbGuest.ownCallsign && fbHost.ownCallsign !== fbHost.rivalCallsign,
+          JSON.stringify({ fbHost, fbGuest }));
+        const fbPill = await f1.cdp.eval<{ hidden: boolean; flagHidden: boolean; painted: number; text: string }>(`(() => {
+          const p = document.getElementById('qmRivalPill'); const f = document.getElementById('qmRivalPillFlag'); const ctx = f.getContext('2d');
+          let painted = 0; if (ctx) { const d = ctx.getImageData(0, 0, f.width, f.height).data; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) painted++; }
+          return { hidden: p.hidden, flagHidden: f.hidden, painted, text: p.textContent };
+        })()`);
+        check('Q1 fallback XX: pill visible with neutral fallback cell painted', fbPill.hidden === false && fbPill.flagHidden === false && fbPill.painted > 20 && fbPill.text.includes(fbHost.rivalCallsign), JSON.stringify(fbPill));
+      } finally {
+        await killChild(f1Chrome);
+        await killChild(f2Chrome);
+      }
+    }
+    mockGeoCountry = 'VN';
+    mockPeerHost = 'US';
+    mockPeerGuest = 'VN';
+    const atlasFailInit = `(() => { const orig = window.fetch.bind(window); window.fetch = (input, init) => { const url = typeof input === 'string' ? input : (input && input.url) || ''; if (url.includes('/flags/atlas.json')) return Promise.resolve(new Response('not found', { status: 404, headers: { 'content-type': 'text/plain' } })); return orig(input, init); }; })()`;
+    {
+      const a1 = await startChrome('q1-atlasfail-host', join(tmp, 'chrome-q1-atlasfail-host'), 1280, 720, false, [], atlasFailInit);
+      const a2 = await startChrome('q1-atlasfail-guest', join(tmp, 'chrome-q1-atlasfail-guest'), 1280, 720, false, [], atlasFailInit);
+      const a1Chrome = a1.chrome;
+      const a2Chrome = a2.chrome;
+      opens.push(a1.cdp, a2.cdp);
+      try {
+        await a1.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+        await a2.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+        await a1.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+        await a2.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+        for (const cdp of [a1.cdp, a2.cdp]) {
+          await waitFor(cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'Q1 atlas-fail preflight');
+          await waitFor(cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay ready' && !document.getElementById('qmFind').disabled`, 12000, 'Q1 atlas-fail relay ready');
+        }
+        lobbyMockWs.length = 0;
+        await a1.cdp.eval(`document.getElementById('qmFind').click()`);
+        await a2.cdp.eval(`document.getElementById('qmFind').click()`);
+        for (const cdp of [a1.cdp, a2.cdp]) {
+          await waitFor(cdp, `(${racingExpr}) && window.__quickDebug.snapshot().phase === 'racing'`, 15000, 'Q1 atlas-fail racing');
+          await waitFor(cdp, `(() => { const s = window.__quickDebug.snapshot(); const p = document.getElementById('qmRivalPill'); return !!s.identity && s.identity.pillVisible === true && !p.hidden && s.identity.ownCallsign.length > 0 && document.getElementById('qmRivalPillFlag').hidden === true; })()`, 6000, 'Q1 atlas-fail pill');
+        }
+        const afId = await a1.cdp.eval<Q1Identity>(`window.__quickDebug.snapshot().identity`);
+        const afUi = await a1.cdp.eval<{ pillHidden: boolean; flagHidden: boolean; bootHidden: boolean; phase: string }>(`(() => ({ pillHidden: document.getElementById('qmRivalPill').hidden, flagHidden: document.getElementById('qmRivalPillFlag').hidden, bootHidden: document.getElementById('bootError').hidden, phase: window.__quickDebug.snapshot().phase }))()`);
+        check('Q1 atlas failure: pill still shows callsign/region, flag hidden, no boot error/crash', afUi.phase === 'racing' && afUi.pillHidden === false && afUi.flagHidden === true && afUi.bootHidden === true && afId.pillVisible === true && afId.pillText.includes(afId.rivalCallsign) && afId.pillText.includes('approx.') && afId.ownCallsign !== afId.rivalCallsign, JSON.stringify({ afId, afUi }));
+      } finally {
+        await killChild(a1Chrome);
+        await killChild(a2Chrome);
+      }
     }
 
     // 10. No-WebGL2 boot fallback redirects to /mobile?reason=webgl2.

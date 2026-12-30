@@ -38,11 +38,35 @@ html, body {
   pointer-events: none;
 }
 .qm-ship { min-width: 0; padding: 6px 8px; background: rgba(5, 20, 30, 0.74); border: 1px solid rgba(150, 215, 235, 0.3); border-radius: 8px; overflow: hidden; }
-.qm-ship strong { display: block; font-size: 11px; letter-spacing: 0.06em; }
+.qm-ship strong { display: block; font-size: 11px; letter-spacing: 0.06em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qm-ship > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #cfe6ee; }
 .qm-self { border-color: rgba(110, 225, 220, 0.65); }
 .qm-foe { border-color: rgba(240, 140, 130, 0.65); text-align: right; }
 .qm-hud-bottom { display: flex; align-items: flex-end; justify-content: center; width: 100%; min-height: 0; }
+.qm-rival-pill {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(72vw, 260px);
+  padding: 4px 8px 4px 5px;
+  border-radius: 999px;
+  background: rgba(5, 20, 30, 0.86);
+  border: 1px solid rgba(240, 140, 130, 0.85);
+  color: #f4fbff;
+  font-size: 12px;
+  line-height: 1.15;
+  pointer-events: none;
+  transform-origin: 50% 100%;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+.qm-rival-pill-flag { display: block; flex: 0 0 auto; width: 20px; height: 15px; border-radius: 2px; border: 1px solid rgba(255, 255, 255, 0.55); }
+.qm-rival-pill-body { display: flex; flex-direction: column; min-width: 0; }
+.qm-rival-pill-name { display: block; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qm-rival-pill-region { display: block; color: #cfe6ee; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qm-hint {
   margin: 0;
   padding: 4px 8px;
@@ -200,7 +224,16 @@ body:not(.touch-input) #qmTouch { display: none !important; }
   .qm-touch { gap: 8px; }
   .qm-touch-cluster { gap: 8px; padding: 3px; }
   .qm-touch button { min-height: 48px; }
+  .qm-rival-pill { padding: 0 4px 0 2px; gap: 2px; max-width: 72vw; font-size: 10px; line-height: 1.1; }
+  .qm-rival-pill-flag { width: 13px; height: 10px; }
+  .qm-rival-pill-body { flex-direction: row; align-items: baseline; gap: 3px; }
+  .qm-rival-pill-region { font-size: 9px; }
+}
+@media (max-height: 300px) {
+  .qm-ship { padding: 2px 5px; }
+  .qm-ship strong { font-size: 10px; line-height: 1.1; }
+  .qm-ship > div { font-size: 10px; line-height: 1.15; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .qm-overlay, .qm-panel, .qm-toast, .qm-btn, .qm-touch button, .qm-pill, .qm-big, .qm-help, .qm-hint, .qm-rotate-note { transition: none !important; animation: none !important; }
+  .qm-overlay, .qm-panel, .qm-toast, .qm-btn, .qm-touch button, .qm-pill, .qm-rival-pill, .qm-big, .qm-help, .qm-hint, .qm-rotate-note { transition: none !important; animation: none !important; }
 }

@@ -445,3 +445,46 @@ export function getFlagTexture(field: string, keyline: string, glyph: string, co
   cache.set(key, tex);
   return tex;
 }
+
+export interface CountryFlagAtlas {
+  image: CanvasImageSource;
+  cellW: number;
+  cellH: number;
+  cols: number;
+  rows: number;
+  fallback: string;
+  flags: Record<string, number>;
+}
+
+export function getCountryFlagTexture(atlas: CountryFlagAtlas, code: string | null): THREE.CanvasTexture {
+  const raw = typeof code === 'string' ? code.trim().toUpperCase() : '';
+  const valid = /^[A-Z]{2}$/.test(raw) && raw !== 'XX' && raw !== 'T1';
+  const cells = atlas.cols * atlas.rows;
+  let idx = valid ? atlas.flags[raw] : atlas.flags[atlas.fallback];
+  let label = valid && typeof idx === 'number' ? raw : 'fallback';
+  if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx >= cells) {
+    idx = atlas.flags[atlas.fallback];
+    label = 'fallback';
+  }
+  if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx >= cells) idx = 0;
+  const key = `country-${label}-${idx}`;
+  const hit = cache.get(key);
+  if (hit) return hit as THREE.CanvasTexture;
+  const { canvas, ctx } = makeCanvas(atlas.cellW, atlas.cellH);
+  ctx.drawImage(
+    atlas.image,
+    (idx % atlas.cols) * atlas.cellW,
+    Math.floor(idx / atlas.cols) * atlas.cellH,
+    atlas.cellW,
+    atlas.cellH,
+    0,
+    0,
+    atlas.cellW,
+    atlas.cellH,
+  );
+  const tex = finish(canvas, true);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  cache.set(key, tex);
+  return tex;
+}
