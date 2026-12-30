@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
+  getCountryFlagTexture,
   getDeckTexture,
   getFlagTexture,
   getGlowTexture,
   getHullTexture,
   getSailTexture,
+  type CountryFlagAtlas,
 } from './textures.ts';
 import type { EnemyKind } from '../sim/duel.ts';
 
@@ -31,6 +33,8 @@ export interface TallShipVisual {
   update(env: ShipEnv, speed: number, hullRatio: number): void;
   setEnemyKind(kind: EnemyKind): void;
   setFuseGlow(v: number): void;
+  setCountryFlag(code: string | null, atlas: CountryFlagAtlas | null): void;
+  dispose(): void;
 }
 
 interface EnemyLook {
@@ -756,6 +760,20 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
   flagMesh.frustumCulled = false;
   group.add(flagMesh);
 
+  // --- Country flag (separate mesh/material above the team flag; hidden until matched) ---
+  const countryGeo = buildFlagGeometry(2.8, 1.75, 0, 30.3, -0.25, 0.9);
+  const countryMat = flagMat.clone();
+  const countryUniforms = countryMat.uniforms;
+  const countryMesh = new THREE.Mesh(countryGeo, countryMat);
+  countryMesh.frustumCulled = false;
+  const countryPoleGeo = new THREE.CylinderGeometry(0.07, 0.07, 3.2, 6);
+  const countryPole = new THREE.Mesh(countryPoleGeo, mastMat);
+  countryPole.position.set(0, 28.8, -0.25);
+  const countryGroup = new THREE.Group();
+  countryGroup.add(countryMesh, countryPole);
+  countryGroup.visible = false;
+  group.add(countryGroup);
+
   // --- Lantern halos (sprites, bloom-friendly) ---
   const baseHaloColor = new THREE.Color(warmHex).multiplyScalar(1.8);
   const haloMat = new THREE.SpriteMaterial({
@@ -816,6 +834,21 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
     fuseGlow = Math.max(0, Math.min(1, v));
   };
 
+  const setCountryFlag = (code: string | null, atlas: CountryFlagAtlas | null): void => {
+    if (!atlas) {
+      countryGroup.visible = false;
+      return;
+    }
+    countryUniforms.uMap.value = getCountryFlagTexture(atlas, code);
+    countryGroup.visible = true;
+  };
+
+  const dispose = (): void => {
+    countryGeo.dispose();
+    countryPoleGeo.dispose();
+    countryMat.dispose();
+  };
+
   const update = (env: ShipEnv, speed: number, hullRatio: number): void => {
     const damage = Math.max(0, Math.min(1, 1 - hullRatio / 0.7));
     const sailWind = Math.max(0.25, Math.min(0.95, 0.30 + 0.40 * env.windSpeed));
@@ -841,6 +874,12 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
       0.55 * Math.max(0.4, Math.min(1.2, 0.65 + 0.35 * env.windSpeed));
     (flagUniforms.uFogColor.value as THREE.Color).copy(env.fogColor);
     (flagUniforms.uFogDensity as { value: number }).value = env.fogDensity;
+    const flagAmp = 0.55 * Math.max(0.4, Math.min(1.2, 0.65 + 0.35 * env.windSpeed));
+    countryUniforms.uTime.value = env.time;
+    countryUniforms.uFlash.value = env.flash;
+    countryUniforms.uAmp.value = flagAmp;
+    (countryUniforms.uFogColor.value as THREE.Color).copy(env.fogColor);
+    countryUniforms.uFogDensity.value = env.fogDensity;
     const haloPulse = 0.58 + 0.1 * Math.sin(env.time * 11.3 + (isPlayer ? 0 : 2.1)) + 0.06 * Math.sin(env.time * 23.0);
     haloMat.opacity = Math.min(1, haloPulse * (0.75 + 0.5 * env.flash) + fuseGlow * 0.35);
     const glow = fuseGlow;
@@ -854,5 +893,5 @@ export function createTallShip(variant: 'player' | 'enemy'): TallShipVisual {
     }
   };
 
-  return { group, update, setEnemyKind, setFuseGlow };
+  return { group, update, setEnemyKind, setFuseGlow, setCountryFlag, dispose };
 }

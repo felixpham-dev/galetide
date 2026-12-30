@@ -1,5 +1,6 @@
 // Browser view adapter: GameView + perspective + FX for host and guest render frames.
 import { GameView } from '../render/scene.ts';
+import type { CountryFlagAtlas } from '../render/textures.ts';
 import {
   extraRenderZones,
   hudModel,
@@ -105,6 +106,11 @@ export class QuickView {
   private lastFrame: PvpState | null = null;
   private zones: PvpLightningZone[] = [];
   private audio: QuickAudioSink | null = null;
+  private flagAtlas: CountryFlagAtlas | null = null;
+  private ownFlag: string | null = null;
+  private rivalFlag: string | null = null;
+  private ownCallsign = '';
+  private rivalCallsign = '';
   private readonly mq: MediaQueryList;
   readonly qualityTier: DuelQualityTier;
   reducedMotion = false;
@@ -137,6 +143,29 @@ export class QuickView {
 
   setAudio(sink: QuickAudioSink | null): void {
     this.audio = sink;
+  }
+
+  setIdentity(ownCallsign: string, rivalCallsign: string, ownFlag: string | null, rivalFlag: string | null): void {
+    this.ownCallsign = ownCallsign;
+    this.rivalCallsign = rivalCallsign;
+    this.ownFlag = ownFlag;
+    this.rivalFlag = rivalFlag;
+    this.view.setDuelCountryFlags({ player: this.ownFlag, enemy: this.rivalFlag });
+  }
+
+  setFlagAtlas(atlas: CountryFlagAtlas | null): void {
+    this.flagAtlas = atlas;
+    this.view.setDuelFlagAtlas(atlas);
+  }
+
+  debugIdentityFlags(): { player: string | null; enemy: string | null; atlas: boolean; ownCallsign: string; rivalCallsign: string } {
+    return {
+      player: this.ownFlag,
+      enemy: this.rivalFlag,
+      atlas: this.flagAtlas !== null,
+      ownCallsign: this.ownCallsign,
+      rivalCallsign: this.rivalCallsign,
+    };
   }
 
   applyComfort = (): void => {
@@ -357,6 +386,32 @@ export class QuickView {
     return this.view.getLayoutInfo();
   }
 
+  projectRivalMast(): {
+    x: number;
+    y: number;
+    visible: boolean;
+    infront: boolean;
+    distance: number;
+    dead: boolean;
+    sinkT: number;
+  } | null {
+    const frame = this.lastFrame;
+    if (!frame) return null;
+    const rival = frame.ships[this.localSlot === 0 ? 1 : 0];
+    if (!rival) return null;
+    const sink = rival.sinkT;
+    const p = this.view.projectPoint(rival.x, rival.y + 30.4 - sink * sink * 24, rival.z);
+    return {
+      x: p.x,
+      y: p.y,
+      visible: p.visible,
+      infront: p.infront,
+      distance: p.distance,
+      dead: rival.dead,
+      sinkT: sink,
+    };
+  }
+
   debugFraming(): {
     aspect: number;
     fov: number;
@@ -366,6 +421,7 @@ export class QuickView {
     resizeCount: number;
     layout: ReturnType<GameView['getLayoutInfo']>;
     ships: { x: number; y: number; visible: boolean; infront: boolean }[];
+    rivalMast: ReturnType<QuickView['projectRivalMast']>;
   } {
     const info = this.view.getDuelFramingInfo();
     const frame = this.lastFrame;
@@ -375,7 +431,7 @@ export class QuickView {
           return { x: p.x, y: p.y, visible: p.visible, infront: p.infront };
         })
       : [];
-    return { ...info, layout: this.view.getLayoutInfo(), ships };
+    return { ...info, layout: this.view.getLayoutInfo(), ships, rivalMast: this.projectRivalMast() };
   }
 
   dispose(): void {

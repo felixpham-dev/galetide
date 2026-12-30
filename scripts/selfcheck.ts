@@ -7028,4 +7028,245 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   }
 }
 
+// --- Q1 Quick Match opponent country flag + callsign ---
+{
+  const root = new URL('../', import.meta.url);
+  const read = (rel: string): string => readFileSync(new URL(rel, root), 'utf8');
+  const { gzipSync } = await import('node:zlib');
+
+  // Callsign generator: pure, deterministic, ASCII <=20, distinct slots.
+  const cs = (await import('../src/quick/callsign.ts')) as { matchCallsigns?: (seed: number) => [string, string] };
+  ok(typeof cs.matchCallsigns === 'function', 'Q1 callsign: matchCallsigns exported');
+  const matchCallsigns = cs.matchCallsigns!;
+  const vectors: [number, [string, string]][] = [
+    [0, ['Frost Falcon 68', 'Iron Shoal 24']],
+    [1, ['Calm Heron 31', 'Wild Wave 28']],
+    [2, ['Frost Drift 71', 'Amber Skiff 85']],
+    [42, ['Salt Ketch 63', 'Gale Ketch 77']],
+    [123456789, ['Wild Frigate 27', 'Foam Anchor 81']],
+    [0x7fffffff, ['Marlin Ketch 80', 'Storm Sloop 79']],
+  ];
+  for (const [seed, expected] of vectors) {
+    const a = matchCallsigns(seed);
+    const b = matchCallsigns(seed);
+    ok(
+      Array.isArray(a) && a.length === 2 && a[0] === expected[0] && a[1] === expected[1] && a[0] === b[0] && a[1] === b[1],
+      `Q1 callsign: seed ${seed} deterministic vector`,
+    );
+  }
+  const csSrc = read('src/quick/callsign.ts');
+  ok(/export function matchCallsigns\(seed: number\): \[string, string\]/.test(csSrc), 'Q1 callsign: typed signature');
+  ok(
+    !/Math\.random|Date\.|localStorage|sessionStorage|fetch\s*\(|document\.|window\.|console\.|from\s+['"]/.test(csSrc),
+    'Q1 callsign: pure no random/time/DOM/storage/network/imports',
+  );
+  {
+    let bad = 0;
+    let same = 0;
+    let maxLen = 0;
+    const re = /^[A-Z][a-z]+ [A-Z][a-z]+ \d{2}$/;
+    for (let s = 0; s < 5000; s++) {
+      const [a, b] = matchCallsigns(s);
+      if (!re.test(a) || !re.test(b) || a.length > 20 || b.length > 20) bad++;
+      if (a === b) same++;
+      maxLen = Math.max(maxLen, a.length, b.length);
+    }
+    ok(bad === 0 && same === 0 && maxLen <= 20, `Q1 callsign: 5000 seeds ASCII format <=20 distinct slots (max ${maxLen})`);
+  }
+
+  // Flag atlas local assets + pure helpers.
+  const fl = (await import('../src/quick/flags.ts')) as {
+    flagCode?: (raw: string | null | undefined) => string | null;
+    flagSourceRect?: (atlas: unknown, code: string | null | undefined) => { x: number; y: number; w: number; h: number };
+    loadFlagAtlas?: () => Promise<unknown>;
+    drawFlagIcon?: (canvas: unknown, atlas: unknown, code: string | null | undefined) => boolean;
+  };
+  ok(
+    typeof fl.flagCode === 'function' &&
+      typeof fl.flagSourceRect === 'function' &&
+      typeof fl.loadFlagAtlas === 'function' &&
+      typeof fl.drawFlagIcon === 'function',
+    'Q1 flags: exports present',
+  );
+  const flagCode = fl.flagCode!;
+  ok(
+    flagCode('vn') === 'VN' &&
+      flagCode(' VN ') === 'VN' &&
+      flagCode('GB') === 'GB' &&
+      flagCode('XX') === null &&
+      flagCode('T1') === null &&
+      flagCode('USA') === null &&
+      flagCode('') === null &&
+      flagCode(null) === null &&
+      flagCode(undefined) === null &&
+      flagCode('V1') === null &&
+      flagCode('12') === null,
+    'Q1 flags: flagCode accepts ISO-2 only, rejects XX/T1/invalid',
+  );
+  const atlasJson = JSON.parse(read('public/flags/atlas.json')) as {
+    cellW: number;
+    cellH: number;
+    cols: number;
+    rows: number;
+    fallback: string;
+    flags: Record<string, number>;
+  };
+  const png = readFileSync(new URL('public/flags/atlas.png', root));
+  const isPng = png.length > 24 && png[0] === 0x89 && png.subarray(1, 4).toString() === 'PNG';
+  const pngW = png.readUInt32BE(16);
+  const pngH = png.readUInt32BE(20);
+  ok(
+    isPng && atlasJson.cellW >= 32 && atlasJson.cellH >= 24 && atlasJson.cols > 0 && atlasJson.rows > 0 && pngW === atlasJson.cellW * atlasJson.cols && pngH === atlasJson.cellH * atlasJson.rows,
+    `Q1 atlas: PNG ${pngW}x${pngH} matches JSON grid ${atlasJson.cellW}x${atlasJson.cellH} x ${atlasJson.cols}x${atlasJson.rows}`,
+  );
+  const cells = atlasJson.cols * atlasJson.rows;
+  ok(
+    atlasJson.fallback === 'XX' &&
+      typeof atlasJson.flags.XX === 'number' &&
+      ['VN', 'US', 'GB', 'BR', 'JP', 'FR', 'DE', 'CN', 'IN', 'AU'].every((c) => typeof atlasJson.flags[c] === 'number') &&
+      Object.keys(atlasJson.flags).length >= 200,
+    'Q1 atlas: map has common ISO flags + neutral fallback XX',
+  );
+  ok(
+    Object.entries(atlasJson.flags).every(([k, v]) => /^[A-Z]{2}$/.test(k) && Number.isInteger(v) && v >= 0 && v < cells),
+    'Q1 atlas: codes/indexes in bounds',
+  );
+  const atlasJsonBytes = readFileSync(new URL('public/flags/atlas.json', root)).length;
+  const rawBytes = png.length + atlasJsonBytes;
+  const gzBytes = gzipSync(png).length + gzipSync(read('public/flags/atlas.json')).length;
+  ok(rawBytes <= 200 * 1024 && gzBytes <= 100 * 1024, `Q1 atlas: budget raw ${rawBytes} <= 204800, gzip ${gzBytes} <= 102400`);
+  const notice = read('public/flags/NOTICE');
+  ok(
+    /flag-icons/i.test(notice) && /MIT License/i.test(notice) && /Copyright \(c\) 2013 Panayiotis Lipiridis/.test(notice) && /public\/flags\/atlas\.png/.test(notice),
+    'Q1 atlas: NOTICE source/license/attribution',
+  );
+  ok(!/https?:\/\//.test(read('public/flags/atlas.json')), 'Q1 atlas: JSON has no external URLs');
+  const fakeAtlas = { image: {} as CanvasImageSource, cellW: 64, cellH: 48, cols: 4, rows: 2, fallback: 'XX', flags: { VN: 5, XX: 0 } };
+  const rectVN = fl.flagSourceRect!(fakeAtlas, 'VN');
+  const rectXX = fl.flagSourceRect!(fakeAtlas, 'XX');
+  const rectBad = fl.flagSourceRect!(fakeAtlas, 'ZZ');
+  ok(rectVN.x === 64 && rectVN.y === 48 && rectVN.w === 64 && rectVN.h === 48, 'Q1 flags: flagSourceRect maps code to cell');
+  ok(rectXX.x === 0 && rectXX.y === 0 && rectBad.x === 0 && rectBad.y === 0, 'Q1 flags: flagSourceRect falls back to XX for XX/unknown');
+  const flagsSrc = read('src/quick/flags.ts');
+  ok(
+    !/https?:\/\/|cdn\.|innerHTML|outerHTML|insertAdjacentHTML|console\.|createObjectURL|blob:/.test(flagsSrc),
+    'Q1 flags: no external URL/unsafe DOM/console/blob',
+  );
+  ok(
+    /\/flags\/atlas\.json/.test(flagsSrc) && /\/flags\/atlas\.png/.test(flagsSrc) && /new Image\(\)/.test(flagsSrc) && /atlasPromise/.test(flagsSrc),
+    'Q1 flags: lazy same-origin atlas loader + cached promise',
+  );
+  ok(!/localStorage|sessionStorage/.test(flagsSrc + csSrc), 'Q1 privacy: callsign/flags no storage');
+
+  // CSP + DOM/CSS contract.
+  const headers = read('public/_headers');
+  const cspLines = headers.split('\n').filter((l) => l.includes('Content-Security-Policy:'));
+  ok(
+    cspLines.length === 2 && cspLines.every((l) => l.includes("img-src 'self' data:") && l.includes("connect-src 'self'") && !/unsafe-inline|unsafe-eval/.test(l)),
+    'Q1 CSP: /quick img-src self data + connect-src self, no unsafe directives',
+  );
+  const quickHtml = read('quick.html');
+  const quickCss = read('src/quick/quick.css');
+  const quickMain = read('src/quickMain.ts');
+  const quickView = read('src/quick/view.ts');
+  ok(
+    /id="qmRivalPill"[^>]*aria-hidden="true"[^>]*hidden/.test(quickHtml) &&
+      /id="qmRivalPillFlag"/.test(quickHtml) &&
+      /id="qmRivalPillName"/.test(quickHtml) &&
+      /id="qmRivalPillRegion"/.test(quickHtml),
+    'Q1 html: rival pill + flag/name/region nodes, hidden/aria-hidden',
+  );
+  ok(/id="qmFoeTitle"/.test(quickHtml) && /id="qmSelfTitle"/.test(quickHtml), 'Q1 html: HUD callsign title nodes');
+  ok(!/qmRivalPill[^>]*\son[a-z]+\s*=/.test(quickHtml) && !/https?:\/\//.test(quickHtml), 'Q1 html: no inline handlers/external URLs');
+  ok(
+    /\.qm-rival-pill\s*\{[^}]*pointer-events:\s*none/.test(quickCss) &&
+      /\.qm-rival-pill\s*\{[^}]*z-index:\s*4\b/.test(quickCss) &&
+      /\.qm-rival-pill-flag\s*\{[^}]*width:\s*20px[^}]*height:\s*15px/.test(quickCss),
+    'Q1 css: pill pointer-events none, z-index below HUD, 20x15 flag',
+  );
+  ok(
+    /prefers-reduced-motion: reduce[\s\S]*\.qm-rival-pill/.test(quickCss) &&
+      /\.qm-ship strong\s*\{[^}]*white-space:\s*nowrap/.test(quickCss) &&
+      /\.qm-ship strong\s*\{[^}]*text-overflow:\s*ellipsis/.test(quickCss),
+    'Q1 css: reduced-motion + HUD callsign ellipsis',
+  );
+
+  // quickMain/QuickView wiring.
+  ok(
+    /from '\.\/quick\/callsign\.ts'/.test(quickMain) && /matchCallsigns\(seed\)/.test(quickMain) &&
+      /const \[hostCs, guestCs\] = matchCallsigns\(seed\)/.test(quickMain) &&
+      /ownCallsign = msg\.role === 'host' \? hostCs : guestCs/.test(quickMain) &&
+      /rivalCallsign = msg\.role === 'host' \? guestCs : hostCs/.test(quickMain),
+    'Q1 callsign: quickMain derives own/rival from seed + role',
+  );
+  ok(
+    /from '\.\/quick\/flags\.ts'/.test(quickMain) && /loadFlagAtlas\(\)/.test(quickMain) && /flagCode\(/.test(quickMain) && /drawFlagIcon\(/.test(quickMain),
+    'Q1 flags: quickMain lazy-loads atlas + uses pure helpers',
+  );
+  ok(
+    /let ownCallsign = ''/.test(quickMain) && /let rivalCallsign = ''/.test(quickMain) && /let rivalRegion = 'XX'/.test(quickMain),
+    'Q1 state: per-match callsign/region state declared',
+  );
+  ok(/function rivalCopy\(\): string \{[\s\S]{0,260}rivalCallsign[\s\S]{0,160}regionLabel\(rivalRegion\)/.test(quickMain), 'Q1 copy: rivalCopy includes callsign + approx stored region');
+  ok(/'Matched\. ' \+ rivalCopy\(\)/.test(quickMain) && /resultRival\.textContent = rivalCopy\(\)/.test(quickMain) && /rivalLabel\.textContent = rivalCopy\(\)/.test(quickMain), 'Q1 copy: matched/announce/result all use rivalCopy');
+  ok(
+    /RIVAL · \$\{rivalCallsign\}/.test(quickMain) &&
+      /Rival ship: \$\{rivalCallsign\}, approx\. \$\{regionLabel\(rivalRegion\)\}/.test(quickMain) &&
+      /YOU · \$\{ownCallsign\}/.test(quickMain),
+    'Q1 HUD: rival/self callsign titles + rival aria-label with callsign + region',
+  );
+  ok(
+    /function updateRivalPill\(\)/.test(quickMain) &&
+      /projectRivalMast\(\)/.test(quickMain) &&
+      /function frame\(nowMs: number\): void \{[\s\S]*updateRivalPill\(\)/.test(quickMain) &&
+      /function hideRivalPill\(\)/.test(quickMain),
+    'Q1 pill: per-frame projection + hide helper',
+  );
+  ok(
+    /regionHidden = !regionHidden;[\s\S]{0,260}applyIdentityToView\(\)/.test(quickMain) &&
+      /function resetMatchObjects\(\): void \{[\s\S]{0,520}ownCallsign = ''[\s\S]{0,200}rivalCallsign = ''[\s\S]{0,200}rivalRegion = 'XX'/.test(quickMain),
+    'Q1 lifecycle: region toggle updates own flag; reset clears identity',
+  );
+  ok(
+    /identity: Object\.freeze\(\{[\s\S]{0,600}ownCallsign,[\s\S]{0,200}rivalCallsign,[\s\S]{0,200}ownRegion,[\s\S]{0,200}rivalRegion,[\s\S]{0,200}ownFlag,[\s\S]{0,200}rivalFlag,[\s\S]{0,200}pillVisible:[\s\S]{0,200}pillText/.test(quickMain),
+    'Q1 debug: frozen identity fields in snapshot',
+  );
+  ok(
+    /setIdentity\(/.test(quickView) && /setFlagAtlas\(/.test(quickView) && /projectRivalMast\(/.test(quickView) &&
+      /debugIdentityFlags\(/.test(quickView) && /dispose\(\): void/.test(quickView),
+    'Q1 QuickView: identity/atlas/projection/debug/dispose wiring',
+  );
+
+  // Ship/scene/texture render contract.
+  const shipSrc = read('src/render/ship.ts');
+  const sceneSrc = read('src/render/scene.ts');
+  const texturesSrc = read('src/render/textures.ts');
+  ok(
+    /setCountryFlag\(code: string \| null/.test(shipSrc) &&
+      /countryMat = flagMat\.clone\(\)/.test(shipSrc) &&
+      /buildFlagGeometry\(2\.8, 1\.75, 0, 30\.3/.test(shipSrc) &&
+      /getFlagTexture\(/.test(shipSrc) &&
+      /countryGroup\.visible = false/.test(shipSrc) &&
+      /setCountryFlag, dispose/.test(shipSrc),
+    'Q1 ship: separate country flag mesh/material at masthead, team flag kept, hidden default, dispose',
+  );
+  ok(/export function getCountryFlagTexture/.test(texturesSrc) && /country-/.test(texturesSrc), 'Q1 textures: cached country flag texture from atlas cell');
+  ok(
+    /setDuelCountryFlags\(/.test(sceneSrc) && /setDuelFlagAtlas\(/.test(sceneSrc) && /applyDuelCountryFlags\(/.test(sceneSrc) &&
+      /const distance = Math\.hypot/.test(sceneSrc) && /return \{ x: px, y: py, visible, infront, distance \}/.test(sceneSrc) && /duelShips\?\.player\.dispose\(\)/.test(sceneSrc),
+    'Q1 scene: duel country flags/atlas API + project distance + dispose',
+  );
+  ok(!/callsign|countryFlag/i.test(read('src/net/protocol.ts')), 'Q1 protocol: no callsign/flag wire fields');
+  ok(
+    /callsign/i.test(read('README.md')) &&
+      /approximate region/i.test(read('README.md')) &&
+      /XX/.test(read('README.md')) &&
+      /T1/.test(read('README.md')) &&
+      /VPN/.test(read('README.md')) &&
+      /custom name/i.test(read('README.md')) &&
+      /flags\/atlas/.test(read('README.md')),
+    'Q1 README: callsign/flag/fallback/no custom name/local atlas documented',
+  );
+}
+
 console.log(`selfcheck: ${checks} assertions passed`);

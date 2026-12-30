@@ -31,6 +31,8 @@ import {
 } from './net/client.ts';
 import { makePvp, type PvpFire, type PvpInput } from './sim/pvp.ts';
 import { QuickView, readQuickAudioPrefs } from './quick/view.ts';
+import { matchCallsigns } from './quick/callsign.ts';
+import { drawFlagIcon, flagCode, loadFlagAtlas, type FlagAtlas } from './quick/flags.ts';
 import { LocalInput } from './quick/input.ts';
 import { LobbySocket, RoomSocket, probeGeo, type GeoInfo } from './quick/transport.ts';
 import { GameAudio } from './audio.ts';
@@ -95,6 +97,14 @@ const resultTitle = byId<HTMLElement>('qmResultTitle');
 const resultDetail = byId<HTMLElement>('qmResultDetail');
 const resultRival = byId<HTMLElement>('qmResultRival');
 const resultSeed = byId<HTMLElement>('qmResultSeed');
+const selfGroup = document.querySelector<HTMLElement>('.qm-ship.qm-self');
+const foeGroup = document.querySelector<HTMLElement>('.qm-ship.qm-foe');
+const selfTitle = byId<HTMLElement>('qmSelfTitle');
+const foeTitle = byId<HTMLElement>('qmFoeTitle');
+const rivalPill = byId<HTMLElement>('qmRivalPill');
+const rivalPillFlag = byId<HTMLCanvasElement>('qmRivalPillFlag');
+const rivalPillName = byId<HTMLElement>('qmRivalPillName');
+const rivalPillRegion = byId<HTMLElement>('qmRivalPillRegion');
 const newRivalBtn = byId<HTMLButtonElement>('qmNewRival');
 const errorTitle = byId<HTMLElement>('qmErrorTitle');
 const errorText = byId<HTMLElement>('qmErrorText');
@@ -121,6 +131,28 @@ let guest: GuestSession | null = null;
 let creds: MatchedMsg | null = null;
 let seed = 0;
 let ownRegion = 'XX';
+let ownCallsign = '';
+let rivalCallsign = '';
+let rivalRegion = 'XX';
+let flagAtlas: FlagAtlas | null = null;
+let pillNameCache = '';
+let pillRegionCache = '';
+let pillFlagKey = '';
+let pillSizeKey = '';
+let pillSizeW = 0;
+let pillSizeH = 0;
+let pillLayoutKey = '';
+let pillPadL = 8;
+let pillPadR = 8;
+let pillPadB = 8;
+let pillTopBarBottom = 0;
+let pillShips = { left: 0, top: 0, right: 0, bottom: 0, width: 0 };
+let pillTouchTop = 0;
+let pillHintTop = 0;
+let pillLastLeft = NaN;
+let pillLastTop = NaN;
+let pillLastDistance = NaN;
+let pillLastReduced = false;
 let ghostOffered = false;
 let leaveConfirmOpen = false;
 let activePanel: string | null = null;
@@ -333,13 +365,204 @@ function regionLabel(code: string | null | undefined): string {
 }
 
 function rivalCopy(): string {
-  const peer = creds?.peerRegion ?? null;
-  return 'Rival · approx. ' + regionLabel(peer);
+  const name = rivalCallsign ? `Rival · ${rivalCallsign}` : 'Rival';
+  return `${name} · approx. ${regionLabel(rivalRegion)}`;
+}
+
+function validRegionCode(raw: string): string | null {
+  const c = raw.trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(c) && c !== 'XX' && c !== 'T1' ? c : null;
+}
+
+function ownFlagCode(): string | null {
+  return regionHidden ? null : flagCode(ownRegion);
+}
+
+function rivalFlagCode(): string | null {
+  return flagCode(rivalRegion);
+}
+
+function syncIdentityText(): void {
+  selfTitle.textContent = ownCallsign ? `YOU · ${ownCallsign}` : 'YOU';
+  foeTitle.textContent = rivalCallsign ? `RIVAL · ${rivalCallsign}` : 'RIVAL';
+  selfGroup?.setAttribute('aria-label', ownCallsign ? `Your ship: ${ownCallsign}` : 'Your ship');
+  foeGroup?.setAttribute(
+    'aria-label',
+    rivalCallsign ? `Rival ship: ${rivalCallsign}, approx. ${regionLabel(rivalRegion)}` : 'Rival ship',
+  );
+}
+
+function applyIdentityToView(): void {
+  view?.setIdentity(ownCallsign, rivalCallsign, ownFlagCode(), rivalFlagCode());
+}
+
+function syncPillFlag(): void {
+  if (!flagAtlas) {
+    if (!rivalPillFlag.hidden) rivalPillFlag.hidden = true;
+    pillFlagKey = '';
+    return;
+  }
+  const code = rivalFlagCode();
+  const key = `${code ?? 'XX'}:${rivalCallsign}`;
+  if (pillFlagKey !== key) {
+    const drawn = drawFlagIcon(rivalPillFlag, flagAtlas, code);
+    pillFlagKey = drawn ? key : 'fail';
+    if (!drawn) {
+      if (!rivalPillFlag.hidden) rivalPillFlag.hidden = true;
+      return;
+    }
+  }
+  if (pillFlagKey === 'fail') return;
+  if (rivalPillFlag.hidden) rivalPillFlag.hidden = false;
+}
+
+function hideRivalPill(): void {
+  if (!rivalPill.hidden) rivalPill.hidden = true;
+}
+
+let pillGeometryWatched = false;
+function invalidatePillGeometry(): void {
+  pillLayoutKey = '';
+  pillSizeKey = '';
+}
+
+function observePillGeometry(): void {
+  if (pillGeometryWatched) return;
+  pillGeometryWatched = true;
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(invalidatePillGeometry);
+    for (const el of [hud, document.querySelector('.qm-hud-top'), document.querySelector('.qm-hud-ships'), touchEl, hintEl]) {
+      if (el) ro.observe(el);
+    }
+  }
+  window.addEventListener('resize', invalidatePillGeometry);
+  window.addEventListener('orientationchange', invalidatePillGeometry);
+  window.visualViewport?.addEventListener('resize', invalidatePillGeometry);
+}
+
+function updateRivalPill(): void {
+  const allowed =
+    (fsm.phase === 'racing' || fsm.phase === 'sinking') &&
+    activePanel === null &&
+    !leaveConfirmOpen &&
+    !rotateActive &&
+    !away &&
+    !document.hidden &&
+    view !== null &&
+    rivalCallsign.length > 0;
+  const m = allowed && view ? view.projectRivalMast() : null;
+  if (!allowed || !m || !m.visible || !m.infront || m.dead || m.sinkT > 0.4) {
+    hideRivalPill();
+    return;
+  }
+  const code = validRegionCode(rivalRegion);
+  const shortRegion = window.innerWidth < 640 && code ? code : regionLabel(rivalRegion);
+  const regionText = `approx. ${shortRegion}`;
+  if (pillNameCache !== rivalCallsign) {
+    rivalPillName.textContent = rivalCallsign;
+    pillNameCache = rivalCallsign;
+  }
+  if (pillRegionCache !== regionText) {
+    rivalPillRegion.textContent = regionText;
+    pillRegionCache = regionText;
+  }
+  syncPillFlag();
+  if (rivalPill.hidden) rivalPill.hidden = false;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const tight = vh <= 380;
+  const edge = tight ? 1 : 4;
+  const gapV = tight ? 1 : 4;
+  const sizeKey = `${rivalCallsign}|${regionText}|${flagAtlas ? 1 : 0}|${vw}x${vh}`;
+  if (pillSizeKey !== sizeKey) {
+    pillSizeKey = sizeKey;
+    pillSizeW = rivalPill.offsetWidth;
+    pillSizeH = rivalPill.offsetHeight;
+  }
+  const w = pillSizeW;
+  const h = pillSizeH;
+  if (w <= 0 || h <= 0) {
+    hideRivalPill();
+    return;
+  }
+  const layoutKey = `${vw}x${vh}|${touchCapable ? 1 : 0}|${touchEl.hidden ? 0 : 1}|${hintEl.hidden ? 0 : 1}`;
+  if (pillLayoutKey !== layoutKey) {
+    pillLayoutKey = layoutKey;
+    const hudStyle = getComputedStyle(hud);
+    pillPadL = parseFloat(hudStyle.paddingLeft) || 8;
+    pillPadR = parseFloat(hudStyle.paddingRight) || 8;
+    pillPadB = parseFloat(hudStyle.paddingBottom) || 8;
+    const topBar = document.querySelector<HTMLElement>('.qm-hud-top')?.getBoundingClientRect();
+    const shipsBar = document.querySelector<HTMLElement>('.qm-hud-ships')?.getBoundingClientRect();
+    const leaveRect = leaveBtn.getBoundingClientRect();
+    const touchRect = touchCapable && !touchEl.hidden ? touchEl.getBoundingClientRect() : null;
+    const hintRect = !hintEl.hidden ? hintEl.getBoundingClientRect() : null;
+    pillTopBarBottom = Math.max(topBar ? topBar.bottom : 0, leaveRect.bottom);
+    pillShips = shipsBar
+      ? { left: shipsBar.left, top: shipsBar.top, right: shipsBar.right, bottom: shipsBar.bottom, width: shipsBar.width }
+      : { left: 0, top: 0, right: 0, bottom: 0, width: 0 };
+    pillTouchTop = touchRect && touchRect.height > 0 ? touchRect.top : 0;
+    pillHintTop = hintRect && hintRect.height > 0 ? hintRect.top : 0;
+  }
+  const minLeft = pillPadL + edge;
+  const maxLeft = vw - pillPadR - edge - w;
+  const minTop = pillTopBarBottom + (tight ? 1 : 6);
+  let bottomLimit = vh - pillPadB - edge;
+  if (pillTouchTop > 0) bottomLimit = Math.min(bottomLimit, pillTouchTop - gapV);
+  if (pillHintTop > 0) bottomLimit = Math.min(bottomLimit, pillHintTop - gapV);
+  const maxTop = bottomLimit - h;
+  if (maxLeft < minLeft || maxTop < minTop) {
+    hideRivalPill();
+    return;
+  }
+  let left = Math.max(minLeft, Math.min(maxLeft, m.x - w / 2));
+  let top = Math.max(minTop, Math.min(maxTop, m.y - h - (tight ? 1 : 8)));
+  if (
+    pillShips.width > 0 &&
+    left < pillShips.right &&
+    left + w > pillShips.left &&
+    top < pillShips.bottom &&
+    top + h > pillShips.top
+  ) {
+    const above = pillShips.top - h - gapV;
+    const below = pillShips.bottom + gapV;
+    if (above >= minTop) top = above;
+    else if (below <= maxTop) top = below;
+    else {
+      hideRivalPill();
+      return;
+    }
+  }
+  const leftPx = Math.round(left);
+  const topPx = Math.round(top);
+  if (leftPx !== pillLastLeft) {
+    rivalPill.style.left = `${leftPx}px`;
+    pillLastLeft = leftPx;
+  }
+  if (topPx !== pillLastTop) {
+    rivalPill.style.top = `${topPx}px`;
+    pillLastTop = topPx;
+  }
+  const reduced = view?.reducedMotion ?? false;
+  if (reduced) {
+    if (!pillLastReduced) {
+      rivalPill.style.transform = '';
+      rivalPill.style.opacity = '';
+      pillLastReduced = true;
+      pillLastDistance = NaN;
+    }
+  } else if (pillLastReduced || !Number.isFinite(pillLastDistance) || Math.abs(m.distance - pillLastDistance) >= 0.5) {
+    const t = Math.max(0, Math.min(1, (m.distance - 70) / 260));
+    rivalPill.style.transform = `scale(${(1 - 0.12 * t).toFixed(3)})`;
+    rivalPill.style.opacity = (1 - 0.15 * t).toFixed(3);
+    pillLastReduced = false;
+    pillLastDistance = m.distance;
+  }
 }
 
 function setOwnRegionUI(): void {
   if (regionHidden) {
-    regionLine.textContent = 'Your region: hidden on this screen (your rival still receives the approximate region)';
+    regionLine.textContent = 'Your region text and ship flag: hidden on this screen (your rival still receives the approximate region)';
     regionToggle.textContent = 'SHOW MY REGION ON SCREEN';
     regionToggle.setAttribute('aria-pressed', 'false');
   } else {
@@ -611,6 +834,13 @@ function handleLobbyFrame(raw: string, attempt: number): void {
   } else if (msg.t === 'matched') {
     seed = (msg.seed & 0x7fffffff) || 1;
     creds = msg;
+    rivalRegion = msg.peerRegion;
+    const [hostCs, guestCs] = matchCallsigns(seed);
+    ownCallsign = msg.role === 'host' ? hostCs : guestCs;
+    rivalCallsign = msg.role === 'host' ? guestCs : hostCs;
+    pillNameCache = '';
+    pillRegionCache = '';
+    pillFlagKey = '';
     if (view) {
       view.dispose();
       view = null;
@@ -626,6 +856,9 @@ function handleLobbyFrame(raw: string, attempt: number): void {
           lightningWarn: (duration) => audio.lightningWarn(duration),
           lightningStrike: (dist) => audio.lightningStrike(dist),
         });
+        view.setFlagAtlas(flagAtlas);
+        view.setIdentity(ownCallsign, rivalCallsign, ownFlagCode(), rivalFlagCode());
+        syncPillFlag();
       } catch {
         bootError.hidden = false;
         bootErrorText.textContent = 'Quick Match could not start in this browser.';
@@ -869,8 +1102,10 @@ function fmtElapsed(ms: number): string {
 
 function renderUI(): void {
   setOwnRegionUI();
+  syncIdentityText();
   const now = performance.now();
   const phase = fsm.phase;
+  if (phase !== 'racing' && phase !== 'sinking') hideRivalPill();
   const portrait = isTouchPortrait();
   const showHud = phase === 'countdown' || phase === 'racing' || phase === 'sinking' || phase === 'result';
   hud.hidden = !showHud;
@@ -1188,6 +1423,17 @@ function resetMatchObjects(): void {
   host = null;
   guest = null;
   creds = null;
+  ownCallsign = '';
+  rivalCallsign = '';
+  rivalRegion = 'XX';
+  pillNameCache = '';
+  pillRegionCache = '';
+  pillFlagKey = '';
+  pillSizeKey = '';
+  pillLayoutKey = '';
+  pillLastDistance = NaN;
+  hideRivalPill();
+  syncIdentityText();
   hostFinishSent = false;
   away = false;
   awayConceded = false;
@@ -1217,7 +1463,8 @@ regionToggle.addEventListener('click', () => {
   regionHidden = !regionHidden;
   storeShowRegionPref(!regionHidden);
   setOwnRegionUI();
-  announceOnce('region-' + (regionHidden ? 'hidden' : 'shown'), regionHidden ? 'Region hidden on this screen; your rival still receives the approximate region' : 'Region shown on this screen');
+  applyIdentityToView();
+  announceOnce('region-' + (regionHidden ? 'hidden' : 'shown'), regionHidden ? 'Region and own ship flag hidden on this screen; your rival still receives the approximate region' : 'Region and own ship flag shown on this screen');
 });
 cancelBtn.addEventListener('click', () => cancelOrLeave());
 matchedCancel.addEventListener('click', () => cancelOrLeave());
@@ -1732,6 +1979,7 @@ function frame(nowMs: number): void {
   }
 
   updateHudDynamic();
+  updateRivalPill();
 }
 
 function debugMetrics() {
@@ -1767,8 +2015,21 @@ function debugSnapshot(): {
   away: boolean;
   pill: string;
   cooldownMs: number;
+  identity: {
+    ownCallsign: string;
+    rivalCallsign: string;
+    ownRegion: string;
+    rivalRegion: string;
+    ownFlag: string | null;
+    rivalFlag: string | null;
+    pillVisible: boolean;
+    pillText: string;
+  };
 } {
   const net = toNetDebug(fsm, debugMetrics());
+  const applied = rivalCallsign ? view?.debugIdentityFlags() : null;
+  const ownFlag = applied ? applied.player : ownFlagCode();
+  const rivalFlag = applied ? applied.enemy : rivalFlagCode();
   return {
     net,
     phase: fsm.phase,
@@ -1786,6 +2047,16 @@ function debugSnapshot(): {
     away,
     pill: pill.textContent,
     cooldownMs: Math.max(0, Math.round((runtimeTimers.get('requeueCooldown')?.deadline ?? 0) - performance.now())),
+    identity: Object.freeze({
+      ownCallsign,
+      rivalCallsign,
+      ownRegion,
+      rivalRegion,
+      ownFlag,
+      rivalFlag,
+      pillVisible: !rivalPill.hidden,
+      pillText: rivalPill.hidden ? '' : (rivalPill.textContent ?? ''),
+    }),
   };
 }
 
@@ -1839,6 +2110,7 @@ function guestClock(): void {
 // ---------- boot ----------
 async function boot(): Promise<void> {
   syncDeviceUi();
+  observePillGeometry();
   try {
     dispatch({ t: 'enter' });
   } catch {
@@ -1852,6 +2124,11 @@ async function boot(): Promise<void> {
       snapshot: () => debugSnapshot(),
     });
   }
+  void loadFlagAtlas().then((atlas) => {
+    flagAtlas = atlas;
+    if (view) view.setFlagAtlas(atlas);
+    syncPillFlag();
+  });
   health = await probeGeo();
   healthChecked = true;
   ownRegion = health.country;

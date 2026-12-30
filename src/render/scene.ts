@@ -24,7 +24,7 @@ import { PostFX, postfxSupported } from './postfx.ts';
 import type { GhostSample } from '../sim/ghost.ts';
 import { createOcean, disposeOcean, setOceanLod, type OceanHandle } from './ocean.ts';
 import { createSky, disposeSky, setSkyLod, type SkyHandle } from './sky.ts';
-import { disposeTextureCache, getTextureAnisotropy, setTextureAnisotropy } from './textures.ts';
+import { disposeTextureCache, getTextureAnisotropy, setTextureAnisotropy, type CountryFlagAtlas } from './textures.ts';
 
 export type DuelCameraMode = 'chase' | 'wide' | 'tactical';
 
@@ -291,6 +291,8 @@ export class GameView {
   private fog: THREE.Fog;
   private waves: WaveSet;
   private duelShips: { player: TallShipVisual; enemy: TallShipVisual } | null = null;
+  private duelFlagAtlas: CountryFlagAtlas | null = null;
+  private duelCountryFlags: { player: string | null; enemy: string | null } = { player: null, enemy: null };
   private duelGhost: TallShipVisual | null = null;
   private duelGhostMat: THREE.MeshBasicMaterial | null = null;
   private duelGhostLineMat: THREE.LineBasicMaterial | null = null;
@@ -554,6 +556,13 @@ export class GameView {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.duelShips?.player.dispose();
+    this.duelShips?.enemy.dispose();
+    this.duelGhost?.dispose();
+    this.duelShips = null;
+    this.duelGhost = null;
+    this.duelFlagAtlas = null;
+    this.duelCountryFlags = { player: null, enemy: null };
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
       this.resizeTimer = null;
@@ -1393,6 +1402,22 @@ export class GameView {
     this.duelShips?.enemy.setFuseGlow(0);
   }
 
+  setDuelFlagAtlas(atlas: CountryFlagAtlas | null): void {
+    this.duelFlagAtlas = atlas;
+    this.applyDuelCountryFlags();
+  }
+
+  setDuelCountryFlags(flags: { player: string | null; enemy: string | null }): void {
+    this.duelCountryFlags = { player: flags.player, enemy: flags.enemy };
+    this.applyDuelCountryFlags();
+  }
+
+  private applyDuelCountryFlags(): void {
+    if (!this.duelShips) return;
+    this.duelShips.player.setCountryFlag(this.duelCountryFlags.player, this.duelFlagAtlas);
+    this.duelShips.enemy.setCountryFlag(this.duelCountryFlags.enemy, this.duelFlagAtlas);
+  }
+
   setDuelGhost(sample: GhostSample | null): void {
     this.duelGhostSample = sample
       ? { x: sample.x, y: sample.y, z: sample.z, yaw: sample.yaw, pitch: sample.pitch, roll: sample.roll }
@@ -1604,7 +1629,7 @@ export class GameView {
     this.syncReefs(duel.reefs);
   }
 
-  projectPoint(x: number, y: number, z: number): { x: number; y: number; visible: boolean; infront: boolean } {
+  projectPoint(x: number, y: number, z: number): { x: number; y: number; visible: boolean; infront: boolean; distance: number } {
     this.camera.updateMatrixWorld();
     const local = this.tmpVec.set(x, y, z).applyMatrix4(this.camera.matrixWorldInverse);
     const infront = local.z < 0;
@@ -1613,7 +1638,8 @@ export class GameView {
     const px = (ndc.x * 0.5 + 0.5) * size.width;
     const py = (-ndc.y * 0.5 + 0.5) * size.height;
     const visible = infront && Math.abs(ndc.x) <= 0.95 && Math.abs(ndc.y) <= 0.95;
-    return { x: px, y: py, visible, infront };
+    const distance = Math.hypot(x - this.camera.position.x, y - this.camera.position.y, z - this.camera.position.z);
+    return { x: px, y: py, visible, infront, distance };
   }
 
   /** Signed horizontal bearing (rad, positive = left on screen) from the active camera. */
