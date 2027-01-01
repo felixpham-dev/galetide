@@ -27,13 +27,13 @@ import {
   GuestSession,
   HostSession,
   makeStartMsg,
-  type WireEvent,
 } from './net/client.ts';
 import { makePvp, type PvpFire, type PvpInput } from './sim/pvp.ts';
 import { QuickView, readQuickAudioPrefs } from './quick/view.ts';
 import { matchCallsigns } from './quick/callsign.ts';
 import { drawFlagIcon, flagCode, loadFlagAtlas, type FlagAtlas } from './quick/flags.ts';
 import { LocalInput } from './quick/input.ts';
+import { enqueueFx, takeDueFx, type QueuedFx } from './quick/fxQueue.ts';
 import { LobbySocket, RoomSocket, probeGeo, probeStats, type GeoInfo } from './quick/transport.ts';
 import { GameAudio } from './audio.ts';
 import { DUEL_MUTE_KEY, DUEL_SOUND_KEY } from './sim/duelSettings.ts';
@@ -138,7 +138,6 @@ let flagAtlas: FlagAtlas | null = null;
 let pillNameCache = '';
 let pillRegionCache = '';
 let pillFlagKey = '';
-let pillSizeKey = '';
 let pillSizeW = 0;
 let pillSizeH = 0;
 let pillLayoutKey = '';
@@ -146,7 +145,7 @@ let pillPadL = 8;
 let pillPadR = 8;
 let pillPadB = 8;
 let pillTopBarBottom = 0;
-let pillShips = { left: 0, top: 0, right: 0, bottom: 0, width: 0 };
+let pillShipsBottom = 0;
 let pillTouchTop = 0;
 let pillHintTop = 0;
 let pillLastLeft = NaN;
@@ -328,7 +327,7 @@ let hostFinishSent = false;
 let sinkDoneDispatched = false;
 let viewResetDone = false;
 let peerWasJoined = false;
-let fxQueue: { tick: number; ev: WireEvent }[] = [];
+let fxQueue: QueuedFx[] = [];
 let lastFrameMs = 0;
 let outcomeT = 0;
 let lastPingSentAt = 0;
@@ -423,7 +422,6 @@ function hideRivalPill(): void {
 let pillGeometryWatched = false;
 function invalidatePillGeometry(): void {
   pillLayoutKey = '';
-  pillSizeKey = '';
 }
 
 function observePillGeometry(): void {
@@ -473,21 +471,11 @@ function updateRivalPill(): void {
   const tight = vh <= 380;
   const edge = tight ? 1 : 4;
   const gapV = tight ? 1 : 4;
-  const sizeKey = `${rivalCallsign}|${regionText}|${flagAtlas ? 1 : 0}|${vw}x${vh}`;
-  if (pillSizeKey !== sizeKey) {
-    pillSizeKey = sizeKey;
-    pillSizeW = rivalPill.offsetWidth;
-    pillSizeH = rivalPill.offsetHeight;
-  }
-  const w = pillSizeW;
-  const h = pillSizeH;
-  if (w <= 0 || h <= 0) {
-    hideRivalPill();
-    return;
-  }
-  const layoutKey = `${vw}x${vh}|${touchCapable ? 1 : 0}|${touchEl.hidden ? 0 : 1}|${hintEl.hidden ? 0 : 1}`;
+  const layoutKey = `${vw}x${vh}|${touchCapable ? 1 : 0}|${touchEl.hidden ? 0 : 1}|${hintEl.hidden ? 0 : 1}|${rivalCallsign}|${regionText}|${flagAtlas ? 1 : 0}`;
   if (pillLayoutKey !== layoutKey) {
     pillLayoutKey = layoutKey;
+    pillSizeW = rivalPill.offsetWidth;
+    pillSizeH = rivalPill.offsetHeight;
     const hudStyle = getComputedStyle(hud);
     pillPadL = parseFloat(hudStyle.paddingLeft) || 8;
     pillPadR = parseFloat(hudStyle.paddingRight) || 8;
@@ -498,15 +486,19 @@ function updateRivalPill(): void {
     const touchRect = touchCapable && !touchEl.hidden ? touchEl.getBoundingClientRect() : null;
     const hintRect = !hintEl.hidden ? hintEl.getBoundingClientRect() : null;
     pillTopBarBottom = Math.max(topBar ? topBar.bottom : 0, leaveRect.bottom);
-    pillShips = shipsBar
-      ? { left: shipsBar.left, top: shipsBar.top, right: shipsBar.right, bottom: shipsBar.bottom, width: shipsBar.width }
-      : { left: 0, top: 0, right: 0, bottom: 0, width: 0 };
+    pillShipsBottom = shipsBar ? shipsBar.bottom : pillTopBarBottom;
     pillTouchTop = touchRect && touchRect.height > 0 ? touchRect.top : 0;
     pillHintTop = hintRect && hintRect.height > 0 ? hintRect.top : 0;
   }
+  const w = pillSizeW;
+  const h = pillSizeH;
+  if (w <= 0 || h <= 0) {
+    hideRivalPill();
+    return;
+  }
   const minLeft = pillPadL + edge;
   const maxLeft = vw - pillPadR - edge - w;
-  const minTop = pillTopBarBottom + (tight ? 1 : 6);
+  const minTop = Math.max(pillTopBarBottom, pillShipsBottom) + (tight ? 1 : 6);
   let bottomLimit = vh - pillPadB - edge;
   if (pillTouchTop > 0) bottomLimit = Math.min(bottomLimit, pillTouchTop - gapV);
   if (pillHintTop > 0) bottomLimit = Math.min(bottomLimit, pillHintTop - gapV);
@@ -517,22 +509,6 @@ function updateRivalPill(): void {
   }
   let left = Math.max(minLeft, Math.min(maxLeft, m.x - w / 2));
   let top = Math.max(minTop, Math.min(maxTop, m.y - h - (tight ? 1 : 8)));
-  if (
-    pillShips.width > 0 &&
-    left < pillShips.right &&
-    left + w > pillShips.left &&
-    top < pillShips.bottom &&
-    top + h > pillShips.top
-  ) {
-    const above = pillShips.top - h - gapV;
-    const below = pillShips.bottom + gapV;
-    if (above >= minTop) top = above;
-    else if (below <= maxTop) top = below;
-    else {
-      hideRivalPill();
-      return;
-    }
-  }
   const leftPx = Math.round(left);
   const topPx = Math.round(top);
   if (leftPx !== pillLastLeft) {
@@ -602,8 +578,15 @@ function syncPill(): void {
 }
 
 function showToast(text: string, ms = 2600): void {
+  if (!text) {
+    toastEl.hidden = true;
+    toastEl.textContent = '';
+    toastUntil = 0;
+    return;
+  }
+  // Expose the live region before mutating its text so screen readers announce it reliably.
+  toastEl.hidden = false;
   toastEl.textContent = text;
-  toastEl.hidden = !text;
   toastUntil = performance.now() + ms;
 }
 
@@ -655,6 +638,7 @@ function dispatch(ev: SessionEvent): void {
     if (fsm.phase === 'racing') {
       awayConceded = false;
       away = false;
+      input.clearFire();
       if (isTouchPortrait()) {
         if (awayReason !== 'portrait') clearBlurTimer();
         rotateActive = true;
@@ -674,6 +658,7 @@ function dispatch(ev: SessionEvent): void {
     }
     if (fsm.phase === 'result') {
       cooldownReadyAnnounced = false;
+      fxQueue = [];
       releaseWakeLock();
       try { audio.stinger(fsm.outcome?.result === 'victory'); } catch { /* ignore */ }
     }
@@ -797,11 +782,10 @@ function applyEffects(effects: SessionEffect[]): void {
 function onNotify(code: QuickErrorCode): void {
   if (code === 'peer_idle') {
     showToast(PEER_IDLE_TEXT, 3200);
-    announceOnce('notify-peer-idle', PEER_IDLE_TEXT);
   } else if (code === 'cooldown') {
     showToast(ERROR_COPY.cooldown);
-    announceOnce('notify-cooldown', ERROR_COPY.cooldown);
-  } else if (code !== 'queue_timeout' && code !== 'peer_left') {
+  } else if (code !== 'queue_timeout' && code !== 'peer_left' && fsm.error !== code) {
+    // Error panels announce the same copy through qmSrStatus; skip the toast so live regions do not double-announce.
     showToast(ERROR_COPY[code] ?? ERROR_COPY.network);
   }
 }
@@ -1041,10 +1025,11 @@ function handleGuestPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> exte
   }
   if (msg.t === 'ev') {
     if (!guest) return;
+    if (fsm.phase !== 'racing' && fsm.phase !== 'sinking') return;
     const v = validateEv(msg, DEFAULT_CONFIG);
     if (!v.ok) return;
     const decoded = guest.onEvents(v.value, DEFAULT_CONFIG);
-    for (const ev of decoded) fxQueue.push({ tick: ev.tick, ev });
+    for (const ev of decoded) fxQueue = enqueueFx(fxQueue, ev, performance.now());
     return;
   }
   if (msg.t === 'ctrl') {
@@ -1134,8 +1119,9 @@ function renderUI(): void {
   const now = performance.now();
   const phase = fsm.phase;
   if (phase !== 'racing' && phase !== 'sinking') hideRivalPill();
+  pill.hidden = !(phase === 'racing' || phase === 'sinking');
   const portrait = isTouchPortrait();
-  const showHud = phase === 'countdown' || phase === 'racing' || phase === 'sinking' || phase === 'result';
+  const showHud = phase === 'countdown' || phase === 'racing' || phase === 'sinking';
   hud.hidden = !showHud;
 
   if (rotateActive && (phase === 'countdown' || phase === 'racing')) {
@@ -1298,6 +1284,7 @@ function updateHudDynamic(): void {
   }
   if (toastUntil > 0 && now >= toastUntil) {
     toastEl.hidden = true;
+    toastEl.textContent = '';
     toastUntil = 0;
   }
   if (debugMode) {
@@ -1470,8 +1457,8 @@ function resetMatchObjects(): void {
   pillNameCache = '';
   pillRegionCache = '';
   pillFlagKey = '';
-  pillSizeKey = '';
   pillLayoutKey = '';
+  pillShipsBottom = 0;
   pillLastDistance = NaN;
   hideRivalPill();
   syncIdentityText();
@@ -1941,21 +1928,6 @@ function guestLoopTick(): void {
   guest.recordInput(msg);
   if (!room.send(msg)) dropped++;
   inputsSeen++;
-  if (fire) predictGuestFire(fire);
-}
-
-function predictGuestFire(fire: 'tap' | 'double'): void {
-  const frame = view?.getFrame();
-  if (!view || !frame) return;
-  const self = frame.ships[1];
-  const foe = frame.ships[0];
-  if (self.dead) return;
-  const fx = Math.sin(self.yaw);
-  const fz = Math.cos(self.yaw);
-  const dx = foe.x - self.x;
-  const dz = foe.z - self.z;
-  const port = fx * dz - fz * dx;
-  view.predictLocalFire(1, port >= 0 ? 1 : -1, fire === 'double', self, performance.now());
 }
 
 function frame(nowMs: number): void {
@@ -1989,16 +1961,11 @@ function frame(nowMs: number): void {
       } else if (fsm.role === 'guest' && guest && viewResetDone && (fsm.phase === 'countdown' || fsm.phase === 'racing' || fsm.phase === 'sinking' || fsm.phase === 'result')) {
         const sample = guest.sample(nowMs, deltaMs);
         if (sample) {
-          // release queued FX when the presentation tick reaches the event tick
-          if (fxQueue.length > 0) {
-            const due: WireEvent[] = [];
-            const rest: { tick: number; ev: WireEvent }[] = [];
-            for (const item of fxQueue) {
-              if (item.tick <= sample.tick) due.push(item.ev);
-              else rest.push(item);
-            }
-            fxQueue = rest;
-            if (due.length > 0) v.applyWireEvents(due, sample.tick, false);
+          // release queued FX when the presentation tick reaches the event tick or wall-clock fallback expires
+          if (fxQueue.length > 0 && (fsm.phase === 'racing' || fsm.phase === 'sinking')) {
+            const due = takeDueFx(fxQueue, sample.tick, performance.now());
+            fxQueue = due.rest;
+            if (due.due.length > 0) v.applyWireEvents(due.due, sample.tick);
           }
           v.outcomeT = outcomeT;
           v.renderGuest(sample, dtSeconds);
@@ -2050,6 +2017,7 @@ function debugSnapshot(): {
   audioMuted: boolean;
   input: ReturnType<LocalInput['debugState']>;
   framing: ReturnType<QuickView['debugFraming']> | null;
+  fx: { firedApplied: number; muzzleCues: number; shells: number; queuedFx: number };
   quality: string | null;
   reducedMotion: boolean;
   visible: boolean;
@@ -2071,6 +2039,7 @@ function debugSnapshot(): {
   const applied = rivalCallsign ? view?.debugIdentityFlags() : null;
   const ownFlag = applied ? applied.player : ownFlagCode();
   const rivalFlag = applied ? applied.enemy : rivalFlagCode();
+  const fx = view ? view.debugFx(fxQueue.length) : { firedApplied: 0, muzzleCues: 0, shells: 0, queuedFx: fxQueue.length };
   return {
     net,
     phase: fsm.phase,
@@ -2082,6 +2051,7 @@ function debugSnapshot(): {
     audioMuted: audio.getMuted(),
     input: input.debugState(),
     framing: fsm.phase === 'racing' && view ? view.debugFraming() : null,
+    fx: Object.freeze({ ...fx }),
     quality: view?.qualityTier ?? null,
     reducedMotion: view?.reducedMotion ?? false,
     visible: !document.hidden,

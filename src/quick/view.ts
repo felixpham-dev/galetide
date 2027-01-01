@@ -101,8 +101,8 @@ export class QuickView {
   readonly waves: WaveSet;
   localSlot: LocalSlot = 0;
   outcomeT = 0;
-  private localFireCueAt = -1;
-  private skipSelfFired = 0;
+  private firedApplied = 0;
+  private muzzleCues = 0;
   private lastFrame: PvpState | null = null;
   private zones: PvpLightningZone[] = [];
   private audio: QuickAudioSink | null = null;
@@ -158,6 +158,15 @@ export class QuickView {
     this.view.setDuelFlagAtlas(atlas);
   }
 
+  debugFx(queuedFx = 0): { firedApplied: number; muzzleCues: number; shells: number; queuedFx: number } {
+    return Object.freeze({
+      firedApplied: this.firedApplied,
+      muzzleCues: this.muzzleCues,
+      shells: this.lastFrame?.shells.length ?? 0,
+      queuedFx,
+    });
+  }
+
   debugIdentityFlags(): { player: string | null; enemy: string | null; atlas: boolean; ownCallsign: string; rivalCallsign: string } {
     return {
       player: this.ownFlag,
@@ -178,8 +187,8 @@ export class QuickView {
   reset(_seed: number, localSlot: LocalSlot, state: PvpState): void {
     this.localSlot = localSlot;
     this.outcomeT = 0;
-    this.skipSelfFired = 0;
-    this.localFireCueAt = -1;
+    this.firedApplied = 0;
+    this.muzzleCues = 0;
     this.lastFrame = state;
     this.zones = state.lightning.zones;
     this.view.resetCameraDuel(toRenderDuel(state, localSlot, 0));
@@ -279,17 +288,6 @@ export class QuickView {
     return resultCopy(frame ? frame.outcome : null, this.localSlot);
   }
 
-  /** Local predicted muzzle cue for the guest; authoritative self `fired` is then suppressed once. */
-  predictLocalFire(slot: PvpSlot, side: 1 | -1, double: boolean, ship: ShipState | null, nowMs: number): void {
-    if (slot !== this.localSlot || !ship || !this.lastFrame) return;
-    const rd = toRenderDuel(this.lastFrame, this.localSlot, this.outcomeT);
-    this.view.broadsideFx(rd.player, side, double);
-    this.view.addShake(0.14);
-    this.skipSelfFired = Math.min(4, this.skipSelfFired + 1);
-    this.localFireCueAt = nowMs;
-    this.audio?.cannon(double ? 1 : 0.7, 0, double);
-  }
-
   applyHostEvents(events: { t: string }[], tick: number): number {
     const wire: WireEvent[] = [];
     for (const e of events) {
@@ -299,11 +297,11 @@ export class QuickView {
         // ignore unknown host event shapes
       }
     }
-    return this.applyWireEvents(wire, tick, true);
+    return this.applyWireEvents(wire, tick);
   }
 
   /** Apply wire events once; returns number of accepted events. */
-  applyWireEvents(events: WireEvent[], renderTick: number, isHost: boolean): number {
+  applyWireEvents(events: WireEvent[], renderTick: number): number {
     if (!this.lastFrame) return 0;
     const rd = toRenderDuel(this.lastFrame, this.localSlot, this.outcomeT);
     let applied = 0;
@@ -311,14 +309,12 @@ export class QuickView {
     for (const e of events) {
       switch (e.k) {
         case 'fired': {
-          if (!isHost && e.slot === this.localSlot && this.skipSelfFired > 0) {
-            this.skipSelfFired--;
-            break;
-          }
           const ship = e.slot === this.localSlot ? rd.player : rd.enemy;
           this.view.broadsideFx(ship, e.side, e.double);
           this.view.addShake(e.slot === this.localSlot ? 0.18 : 0.1);
           this.audio?.cannon(e.double ? 1 : 0.7, 0, e.double);
+          this.firedApplied++;
+          this.muzzleCues++;
           applied++;
           break;
         }
@@ -370,7 +366,6 @@ export class QuickView {
           break;
       }
     }
-    this.localFireCueAt = this.localFireCueAt;
     return applied;
   }
 

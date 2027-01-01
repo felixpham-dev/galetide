@@ -6437,7 +6437,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(/probeGeo\(\)/.test(quickTransportSrc) && /mode === 'on'/.test(quickTransportSrc), 'O4 geo preflight requires mode on');
     ok(/get isOpen|send\(obj/.test(quickTransportSrc) && /onclose/.test(quickTransportSrc), 'O4 room socket close handling');
     ok(quickMainSrc.includes('setDuelEnemyKind') === false && quickViewSrc.includes("setDuelEnemyKind('duel')") && quickViewSrc.includes('setDuelGhost(null)'), 'O4 view disables ghost/daily and sets duel enemy kind');
-    ok(/applyWireEvents/.test(quickViewSrc) && /skipSelfFired/.test(quickViewSrc) && /extraRenderZones/.test(quickViewSrc), 'O4 view maps authoritative events with local-fire dedupe');
+    ok(/applyWireEvents/.test(quickViewSrc) && !/predictLocalFire|skipSelfFired|localFireCueAt/.test(quickViewSrc) && /broadsideFx/.test(quickViewSrc) && /extraRenderZones/.test(quickViewSrc), 'Q4 view maps authoritative fired events without local prediction/skip');
     ok(/44px/.test(quickCss) && /safe-area-inset/.test(quickCss) && /prefers-reduced-motion/.test(quickCss), 'O4 quick CSS mobile/a11y rules');
     ok(/data-qc="left"/.test(quickHtml) && /id="qmTouch"/.test(quickHtml), 'O4 quick html single local touch control set');
     ok(!/QUICK PVP HARNESS|demoCheck|viewBtn|restartBtn/.test(quickHtml), 'O4 quick html removed harness chrome');
@@ -6515,7 +6515,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(quickHtml.includes('aria-describedby="qmErrorText"'), 'O5 a11y: error dialog describedby');
   ok(/class="qm-ship qm-self" role="group"/.test(quickHtml) && /class="qm-ship qm-foe" role="group"/.test(quickHtml), 'O5 a11y: ship HUD groups');
   ok(/id="quickCanvas"[^>]*role="img"/.test(quickHtml), 'O5 a11y: canvas role img + label');
-  ok(!/id="qmToast"[^>]*role="status"/.test(quickHtml) && /id="qmSrStatus"[^>]*role="status"/.test(quickHtml), 'O5 a11y: single live status channel');
+  ok(/id="qmToast"[^>]*role="status"[^>]*aria-live="polite"/.test(quickHtml) && !/id="qmToast"[^>]*aria-hidden/.test(quickHtml) && /id="qmSrStatus"[^>]*role="status"/.test(quickHtml), 'Q4 a11y: toast live status + sr status for non-toast announces');
   ok(quickHtml.includes('<details id="qmHelp"') && quickHtml.includes('<summary>Help &amp; controls</summary>'), 'O5 help: accessible details reference');
   ok(quickHtml.includes('Keep screen on — hiding or locking concedes the duel.'), 'O5 help: keep-screen-on warning');
   ok(quickHtml.includes('W/S or Up/Down throttle') && quickHtml.includes('tap DOUBLE') && quickHtml.includes('hold SLOW') && quickHtml.includes('Rotate to landscape to play'), 'O5 help: desktop + touch controls reference');
@@ -7454,6 +7454,44 @@ function approx(a: number, b: number, eps: number, msg: string): void {
       readme.includes('--var QUICK_MATCH_MODE:on --var DAILY_MATCH_CAP:100'),
     'Q3 README: stats panel, cap/reset env, /api/stats, anonymous totals, global cap, solo AI deferred, deploy var',
   );
+}
+
+// --- Q4: HUD in-match, guest authoritative fire/FX, shell sampling, input dedupe ---
+{
+  const read = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+  const quickMain = read('src/quickMain.ts');
+  const quickHtml = read('quick.html');
+  const quickCss = read('src/quick/quick.css');
+  const quickView = read('src/quick/view.ts');
+  const quickInput = read('src/quick/input.ts');
+  const fxQueueSrc = read('src/quick/fxQueue.ts');
+  const timeline = read('src/net/timeline.ts');
+  const readme = read('README.md');
+
+  ok(!/predictGuestFire|predictLocalFire|skipSelfFired|localFireCueAt/.test(quickMain + quickView), 'Q4 fire: guest local prediction + fired skip removed');
+  ok(/applyWireEvents\(events: WireEvent\[\], renderTick: number\): number/.test(quickView) && !/!isHost && e\.slot === this\.localSlot/.test(quickView) && /this\.audio\?\.cannon\(e\.double \? 1 : 0\.7, 0, e\.double\)/.test(quickView), 'Q4 fire: every authoritative fired event applies FX/audio/shake once');
+  ok(/from '\.\/quick\/fxQueue\.ts'/.test(quickMain) && /enqueueFx\(/.test(quickMain) && /takeDueFx\(/.test(quickMain), 'Q4 fxQueue: quickMain uses pure queue helper');
+  ok(/FX_QUEUE_MAX\s*=\s*128/.test(fxQueueSrc) && /FX_QUEUE_MAX_WAIT_MS\s*=\s*750/.test(fxQueueSrc) && /export function enqueueFx/.test(fxQueueSrc) && /export function takeDueFx/.test(fxQueueSrc) && !/\bwindow\b|\bdocument\b|\bperformance\b|Date\.now|new\s+Date|setTimeout|\bfetch\s*\(/.test(fxQueueSrc), 'Q4 fxQueue: pure helper with 128 cap + 750ms wall-clock expiry');
+  ok(/fx:\s*Object\.freeze\(/.test(quickMain) && /firedApplied/.test(quickMain) && /muzzleCues/.test(quickMain) && /shells/.test(quickMain) && /queuedFx/.test(quickMain), 'Q4 debug: snapshot exposes frozen firedApplied/muzzleCues/shells/queuedFx');
+  ok(/debugFx\(/.test(quickView) && /firedApplied/.test(quickView) && /muzzleCues/.test(quickView) && /queuedFx/.test(quickView) && /shells: this\.lastFrame\?\.shells\.length \?\? 0/.test(quickView), 'Q4 debug: view counts fired/muzzle/shells');
+
+  ok(/pointerAt/.test(quickInput) && /keyAt/.test(quickInput) && /800/.test(quickInput) && /clearFire\(\)/.test(quickInput) && /if \(!isHold\)[\s\S]{0,500}addEventListener\('keydown'/.test(quickInput) && /ke\.ctrlKey \|\| ke\.metaKey \|\| ke\.altKey/.test(quickInput) && /me\.detail !== 0 \|\| me\.ctrlKey \|\| me\.metaKey \|\| me\.altKey/.test(quickInput), 'Q4 input: fire/dbl pointer+key dedupe window + modifier guard + fire/dbl keydown + clearFire');
+  ok(/input\.clearFire\(\)/.test(quickMain), 'Q4 input: pre-fire queue cleared on entering racing');
+
+  ok(/justify-content:\s*flex-start/.test(quickCss) && !/#quickHud\s*\{[^}]*justify-content:\s*space-between/.test(quickCss) && /\.qm-hud-bottom\s*\{[^}]*margin-top:\s*auto/.test(quickCss), 'Q4 CSS: HUD top flow + bottom anchored (no space-between center bar)');
+  ok(/\.qm-toast\s*\{[^}]*z-index:\s*26\b/.test(quickCss) && /\.qm-toast\s*\{[^}]*bottom:\s*max\(140px,\s*calc\(env\(safe-area-inset-bottom\) \+ 132px\)\)/.test(quickCss), 'Q4 CSS: toast above overlay + offset above touch cluster');
+  ok(/id="qmPill"[^>]*hidden/.test(quickHtml), 'Q4 html: relay pill hidden by default');
+  ok(/const showHud = phase === 'countdown' \|\| phase === 'racing' \|\| phase === 'sinking';/.test(quickMain), 'Q4 HUD: visible countdown/racing/sinking only, hidden on result');
+  ok(/pill\.hidden = !\(phase === 'racing' \|\| phase === 'sinking'\)/.test(quickMain), 'Q4 pill: relay status pill phase-gated');
+
+  ok(/pillShipsBottom/.test(quickMain) && !/above >= minTop/.test(quickMain) && /const minTop = Math\.max\(pillTopBarBottom, pillShipsBottom\)/.test(quickMain), 'Q4 rival pill: stable clamp below HUD band, no ships rectangle hide/flicker');
+  ok(/const layoutKey = `\$\{vw\}x\$\{vh\}\|\$\{touchCapable \? 1 : 0\}\|\$\{touchEl\.hidden \? 0 : 1\}\|\$\{hintEl\.hidden \? 0 : 1\}\|\$\{rivalCallsign\}\|\$\{regionText\}\|\$\{flagAtlas \? 1 : 0\}`;/.test(quickMain) && /if \(pillLayoutKey !== layoutKey\) \{\s*pillLayoutKey = layoutKey;\s*pillSizeW = rivalPill\.offsetWidth;\s*pillSizeH = rivalPill\.offsetHeight;/.test(quickMain), 'Q4 rival pill: layout-aware size cache invalidates on viewport/touch/hint/callsign/font/atlas');
+  ok(!/announceOnce\('notify-peer-idle'|announceOnce\('notify-cooldown'/.test(quickMain) && /showToast\(PEER_IDLE_TEXT/.test(quickMain) && /showToast\(ERROR_COPY\.cooldown\)/.test(quickMain) && /fsm\.error !== code/.test(quickMain), 'Q4 toast: live region avoids double announce with sr channel');
+
+  ok(/back = \(1 - alpha\) \* \(span \/ 60\)/.test(timeline) && /out\.sort\(\(x, y\) => x\.a - y\.a/.test(timeline) && /0\.05 \* Math\.hypot\(b\.vx - a\.vx/.test(timeline), 'Q4 timeline: a-order matches + velocity cost + back-extrap constant');
+  ok(/fsm\.phase !== 'racing' && fsm\.phase !== 'sinking'\) return;/.test(quickMain) && /if \(fxQueue\.length > 0 && \(fsm\.phase === 'racing' \|\| fsm\.phase === 'sinking'\)\)/.test(quickMain) && /takeDueFx\(fxQueue, sample\.tick, performance\.now\(\)\)/.test(quickMain), 'Q4 fxQueue: late result-phase ev ignored, queue drains only racing/sinking on consistent clock');
+  ok(/toastEl\.hidden = false;\s*toastEl\.textContent = text;/.test(quickMain) && /toastEl\.hidden = true;\s*toastEl\.textContent = '';/.test(quickMain), 'Q4 toast: live region exposed before text mutation and cleared after hide');
+  ok(/authoritative `fired` event/.test(readme) && /In-match HUD & fire FX/.test(readme) && /sits along the top edge/.test(readme), 'Q4 README: guest authoritative fire/FX + HUD layout documented');
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);
