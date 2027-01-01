@@ -6460,9 +6460,13 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(!!pkg.dependencies && Object.keys(pkg.dependencies).length === 1 && pkg.dependencies.three === '0.187.0', 'O4 no new dependencies');
     const viteCfg = readFileSync(new URL('vite.config.ts', root), 'utf8');
     ok(!/quick/i.test(viteCfg), 'O4 solo vite.config.ts unchanged (no quick entry)');
-    for (const page of ['index.html', 'duel.html', 'run.html']) {
+    for (const page of ['duel.html', 'run.html']) {
       const pageSrc = readFileSync(new URL(page, root), 'utf8');
       ok(!/quick\.html|quickMain|\/quick\b/.test(pageSrc), `O4 ${page} does not expose quick by default`);
+    }
+    {
+      const menuSrc = readFileSync(new URL('index.html', root), 'utf8');
+      ok(!/quick\.html|quickMain|assets\/quick/.test(menuSrc) && (menuSrc.match(/\/quick\b/g) ?? []).length === 1, 'Q2 menu: index exposes only the /quick card link, no quick bundles');
     }
     // O5: mobile.html keeps the fallback whitelist only (single /quick token on the whitelist line, no link/exposure).
     const mobileSrc = readFileSync(new URL('mobile.html', root), 'utf8');
@@ -6593,12 +6597,13 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/logEvent\('queue'/.test(read('workers/net/src/lobby.ts')) && /logEvent\('match'/.test(read('workers/net/src/lobby.ts')) && /logEvent\('finish'/.test(read('workers/net/src/relay.ts')) && /logEvent\('error'/.test(read('workers/net/src/relay.ts')), 'O5 worker: obs insert points');
 
   // README / privacy / ops
-  ok(readme.includes('### Broadside Quick Match (`/quick`, unlisted)'), 'O5 README: quick section');
+  ok(readme.includes('### Broadside Quick Match (`/quick`)'), 'Q2 README: quick section');
   ok(/no IP address, token, header or payload is logged/i.test(readme) && /7-day retention/.test(readme) && /wrangler tail/.test(readme), 'O5 README: privacy + log retention + tail ban');
   ok(/Kill switch/.test(readme) && /QUICK_MATCH_MODE/.test(readme) && /100k requests\/day/.test(readme) && /10%/.test(readme), 'O5 README: quota + ops + kill switch');
   ok(/VITE_NET_BASE/.test(readme) && /check:quick-smoke/.test(readme) && /only with explicit owner approval/.test(readme), 'O5 README: dev commands + deploy boundary');
   ok(/Rivals? still receive|rival still receives/i.test(readme) && /toggle only hides it on your screen/.test(readme), 'O5 README: region Option B honesty');
-  ok(/unlisted/.test(readme) && /no link from/i.test(readme), 'O5 README: unlisted policy');
+  ok(/Main Menu[\s\S]{0,160}Quick Match/i.test(readme) && !/unlisted/i.test(readme), 'Q2 README: Quick Match card linked from Main Menu, no unlisted policy');
+  ok(/VITE_NET_BASE=https:\/\/galetide-net\.felixpham-ai\.workers\.dev npm run build/.test(readme) && /plain `npm run build` without `VITE_NET_BASE`/.test(readme), 'Q2 README: production deploy injects Worker origins into /quick CSP');
   ok(!/no backend, no accounts/.test(readme), 'O5 README: no false no-backend claim');
 
   // No console outside obs.ts in workers/net
@@ -6641,15 +6646,21 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(!/<style\b/i.test(indexHtml) && !/\sstyle=/.test(indexHtml) && !/\son[a-z]+\s*=/.test(indexHtml), 'MN0 menu: no inline style or handlers');
   ok(indexHtml.includes('id="menu-duel-link"') && indexHtml.includes('href="/duel"') && indexHtml.includes('BROADSIDE DUEL') && indexHtml.includes('PLAY DUEL'), 'MN0 menu: Duel card link');
   {
-    const start = indexHtml.indexOf('id="menu-quick-card"');
-    const end = indexHtml.indexOf('</div>', start);
-    const card = start >= 0 && end > start ? indexHtml.slice(start, end + 6) : '';
+    const start = indexHtml.indexOf('<a id="menu-quick-card"');
+    const end = indexHtml.indexOf('</a>', start);
+    const card = start >= 0 && end > start ? indexHtml.slice(start, end + 4) : '';
     ok(
-      card.includes('aria-disabled="true"') &&
+      card.length > 0 &&
+        card.includes('href="/quick"') &&
+        card.includes('class="menu-card menu-card-primary"') &&
+        card.includes('1v1 ONLINE') &&
         card.includes('QUICK MATCH') &&
-        card.includes('COMING SOON') &&
-        !/<a\b|<button\b|href=/i.test(card),
-      'MN0 menu: Quick Match card is locked non-interactive Coming Soon',
+        card.includes('Race a stranger online — no accounts, no chat.') &&
+        card.includes('PLAY QUICK MATCH') &&
+        card.includes('id="menu-quick-title"') &&
+        card.includes('id="menu-quick-desc"') &&
+        !/COMING SOON|Not open yet|aria-disabled|menu-card-locked|menu-badge/i.test(card),
+      'Q2 menu: Quick Match card is a live link to /quick',
     );
   }
   {
@@ -6721,8 +6732,9 @@ function approx(a: number, b: number, eps: number, msg: string): void {
       indexHtml.includes('data-scheme="touch"') &&
       indexHtml.includes('W/S or ↑/↓') &&
       indexHtml.includes('STEER') &&
-      /Quick Match controls will be listed here when it opens/.test(indexHtml),
-    'MN0 settings: Controls reference keyboard/touch + Quick note',
+      indexHtml.includes('Quick Match: W/S throttle · A/D steer · F/Space fire · G double-shot · Esc/Leave concede (no pause). Touch: hold ◀/▶, THROTTLE, SLOW, FIRE, DOUBLE, LEAVE; landscape only. Leaving, hiding the tab or locking the screen concedes the duel.') &&
+      !/Quick Match controls will be listed here when it opens/.test(indexHtml),
+    'Q2 settings: Controls reference keyboard/touch + Quick note',
   );
   ok(
     /No accounts, no ads, no analytics\./.test(indexHtml) &&
@@ -6730,8 +6742,8 @@ function approx(a: number, b: number, eps: number, msg: string): void {
       indexHtml.includes('approximate country/region'),
     'MN0 settings: Privacy copy',
   );
+  ok((indexHtml.match(/\/quick\b/g) ?? []).length === 1 && /<a\b[^>]*id="menu-quick-card"[^>]*href="\/quick"/.test(indexHtml), 'Q2 menu: index.html exposes /quick only via the Quick Match card');
   for (const [name, src] of [
-    ['index.html', indexHtml],
     ['src/menuMain.ts', menuMain],
     ['src/menu.css', menuCss],
     ['duel.html', duelHtml],
@@ -6739,9 +6751,9 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ['public/404.html', notFoundHtml],
     ['public/manifest.webmanifest', manifestText],
   ] as const) {
-    ok(!/\/quick\b/.test(src), `MN0 unlisted: ${name} does not expose /quick`);
+    ok(!/\/quick\b/.test(src), `Q2 listed: ${name} does not expose /quick`);
   }
-  ok(!/\]\(\/quick\b|(?:href|src)\s*=\s*["']\/quick\b/.test(readme), 'MN0 unlisted: README has no clickable /quick link');
+  ok(/### Broadside Quick Match \(`\/quick`\)/.test(readme) && /Main Menu[\s\S]{0,160}Quick Match/i.test(readme) && !/unlisted/i.test(readme), 'Q2 README: Quick Match listed from Main Menu, no unlisted policy');
   for (const [name, src] of [
     ['index.html', indexHtml],
     ['src/menuMain.ts', menuMain],
@@ -6927,9 +6939,9 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(
     /Main Menu/.test(readme) &&
       /start_url: \//.test(readme) &&
-      /no link from[^\n]*menu/i.test(readme) &&
+      /Quick Match/.test(readme) &&
       !/root redirects to `\/duel`/.test(readme),
-    'MN0 README: menu entry, start_url and unlisted policy documented',
+    'Q2 README: menu entry, start_url and Quick Match card documented',
   );
 }
 
