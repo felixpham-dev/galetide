@@ -3567,7 +3567,7 @@ async function runMenuDesktopScenario(
   check('menu: no storage writes during boot', Array.isArray(bootWrites) && bootWrites.length === 0, JSON.stringify(bootWrites));
   const info = await tryEvaluate<{
     path: string; title: string; canonical: string | null; refresh: boolean; h1: string;
-    duelHref: string | null; quickTag: string; quickDisabled: string | null; quickInteractive: boolean;
+    duelHref: string | null; quickTag: string; quickHref: string | null; quickDisabled: string | null;
     detailsOpen: boolean; runHref: string | null; runVisible: boolean; gearLabel: string | null;
     gearHaspopup: string | null; gearControls: string | null; manifestHref: string | null;
     appleHref: string | null; theme: string | null; viewportFit: boolean; favicon: boolean; footer: string;
@@ -3590,8 +3590,8 @@ async function runMenuDesktopScenario(
         h1: q('h1') ? q('h1').textContent : '',
         duelHref: duel ? duel.getAttribute('href') : null,
         quickTag: quick ? quick.tagName : '',
+        quickHref: quick ? quick.getAttribute('href') : null,
         quickDisabled: quick ? quick.getAttribute('aria-disabled') : null,
-        quickInteractive: !!quick && !!quick.querySelector('a,button,[tabindex]'),
         detailsOpen: !!details && details.open === true,
         runHref: run ? run.getAttribute('href') : null,
         runVisible: !!rr && rr.width > 0 && rr.height > 0,
@@ -3610,11 +3610,19 @@ async function runMenuDesktopScenario(
   check('menu: stays on / with menu title/h1/canonical', !!info && info.path === '/' && info.title === 'GALETIDE — Main Menu' && info.h1 === 'Choose your seas.' && info.canonical === '/' && !info.refresh, JSON.stringify(info));
   check('menu: PWA head preserved (manifest/apple/theme/favicon)', !!info && info.manifestHref === '/manifest.webmanifest' && info.appleHref === '/icons/apple-touch-icon-180.png' && info.theme === '#0a1219' && info.viewportFit && info.favicon, JSON.stringify(info));
   check('menu: Duel card link /duel', !!info && info.duelHref === '/duel');
-  check('menu: Quick Match locked non-interactive Coming Soon', !!info && info.quickTag === 'DIV' && info.quickDisabled === 'true' && !info.quickInteractive, JSON.stringify(info));
+  check('menu: Quick Match card links to /quick', !!info && info.quickTag === 'A' && info.quickHref === '/quick' && info.quickDisabled === null, JSON.stringify(info));
   check('menu: More ways closed by default; Storm Run hidden', !!info && info.detailsOpen === false && info.runHref === '/run' && info.runVisible === false, JSON.stringify(info));
   check('menu: gear attrs + footer trust copy', !!info && info.gearLabel === 'Settings' && info.gearHaspopup === 'dialog' && info.gearControls === 'menu-settings' && info.footer.includes('No accounts · No ads · No tracking') && info.footer.includes('Privacy'), JSON.stringify(info));
-  const noQuick = await tryEvaluate<boolean>(cdp, sessionId, "!document.documentElement.outerHTML.includes('/quick')");
-  check('menu: built HTML exposes no /quick token', noQuick === true);
+  const menuQuick = await tryEvaluate<{ href: string | null; text: string; hasQuickBundle: boolean; quickTokenCount: number }>(
+    cdp,
+    sessionId,
+    "(() => { const q = document.getElementById('menu-quick-card'); const html = document.documentElement.outerHTML; return { href: q ? q.getAttribute('href') : null, text: q ? (q.textContent || '').trim() : '', hasQuickBundle: /quickMain|quick\\.html|assets\\/quick/.test(html), quickTokenCount: (html.match(/\\/quick\\b/g) || []).length }; })()",
+  );
+  check(
+    'menu: built HTML exposes Quick Match link /quick without quick bundles',
+    !!menuQuick && menuQuick.href === '/quick' && menuQuick.text.includes('PLAY QUICK MATCH') && !menuQuick.hasQuickBundle && menuQuick.quickTokenCount === 1,
+    JSON.stringify(menuQuick),
+  );
 
   // OS reduced motion preference toggles dataset and disables transitions.
   await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] }, sessionId, 5000);
@@ -3638,21 +3646,27 @@ async function runMenuDesktopScenario(
   );
   check('menu motion: clearing OS reduce restores auto motion', !!osClear && !osClear.matches && osClear.motion !== 'reduce', JSON.stringify(osClear));
 
-  // Locked card clicks/keys do nothing.
-  await clickElement(cdp, sessionId, '#menu-quick-card');
-  await delay(40);
-  const locked = await tryEvaluate<{ path: string; open: boolean }>(cdp, sessionId, "({ path: location.pathname, open: !!(document.getElementById('menu-settings') && document.getElementById('menu-settings').open) })");
-  check('menu: clicking locked Quick card does nothing', !!locked && locked.path === '/' && locked.open === false, JSON.stringify(locked));
-  await evaluate(cdp, sessionId, "document.body.focus()");
-  await keyboardDownUp(cdp, sessionId, 'Enter', 'Enter', 13);
-  await keyboardDownUp(cdp, sessionId, 'Space', ' ', 32);
-  await delay(50);
-  const lockedKeys = await tryEvaluate<{ path: string; open: boolean; details: boolean; tabIndex: number }>(
+  // Quick card is a real keyboard-focusable link.
+  const quickFocus = await tryEvaluate<{ tag: string; href: string | null; tabIndex: number; focused: boolean }>(
     cdp,
     sessionId,
-    "(() => { const q = document.getElementById('menu-quick-card'); return { path: location.pathname, open: !!(document.getElementById('menu-settings') && document.getElementById('menu-settings').open), details: !!(document.getElementById('menu-more') && document.getElementById('menu-more').open), tabIndex: q ? q.tabIndex : 1 }; })()",
+    "(() => { const q = document.getElementById('menu-quick-card'); if (!q) return null; q.focus(); return { tag: q.tagName, href: q.getAttribute('href'), tabIndex: q.tabIndex, focused: document.activeElement === q }; })()",
   );
-  check('menu: locked Quick card not focusable and Enter/Space do nothing', !!lockedKeys && lockedKeys.path === '/' && !lockedKeys.open && !lockedKeys.details && lockedKeys.tabIndex < 0, JSON.stringify(lockedKeys));
+  check('menu: Quick Match card is a keyboard-focusable link', !!quickFocus && quickFocus.tag === 'A' && quickFocus.href === '/quick' && quickFocus.tabIndex === 0 && quickFocus.focused, JSON.stringify(quickFocus));
+  const probeQuickClick = "(() => { window.__q2QuickClick = null; window.addEventListener('click', (e) => { const t = e.target && e.target.closest ? e.target.closest('#menu-quick-card') : null; if (!t) return; window.__q2QuickClick = { href: t.getAttribute('href'), preventedBefore: e.defaultPrevented, trusted: e.isTrusted }; e.preventDefault(); }, { once: true }); })()";
+  await evaluate(cdp, sessionId, probeQuickClick);
+  await clickElement(cdp, sessionId, '#menu-quick-card');
+  await delay(40);
+  const quickClick = await tryEvaluate<{ href: string; preventedBefore: boolean; trusted: boolean } | null>(cdp, sessionId, 'window.__q2QuickClick');
+  check('menu: real click on Quick Match card reaches /quick link unhooked by app', !!quickClick && quickClick.href === '/quick' && !quickClick.preventedBefore && quickClick.trusted, JSON.stringify(quickClick));
+  await evaluate(cdp, sessionId, "document.getElementById('menu-quick-card').focus()");
+  await evaluate(cdp, sessionId, probeQuickClick);
+  await keyboardDownUp(cdp, sessionId, 'Enter', 'Enter', 13);
+  await delay(40);
+  const quickEnter = await tryEvaluate<{ href: string; preventedBefore: boolean; trusted: boolean } | null>(cdp, sessionId, 'window.__q2QuickClick');
+  check('menu: Enter on focused Quick Match card activates /quick link', !!quickEnter && quickEnter.href === '/quick' && !quickEnter.preventedBefore && quickEnter.trusted, JSON.stringify(quickEnter));
+  check('menu: Quick Match link probes kept menu on /', (await tryEvaluate<boolean>(cdp, sessionId, "location.pathname === '/'")) === true);
+  await evaluate(cdp, sessionId, "document.getElementById('menu-quick-card').blur()");
 
   // Native details toggles.
   await clickElement(cdp, sessionId, '#menu-more summary');

@@ -223,30 +223,6 @@ a.menu-card:active {
   transform: translateY(1px);
 }
 
-.menu-card-locked {
-  cursor: default;
-  user-select: none;
-  border-style: dashed;
-  border-color: rgba(157, 180, 196, 0.38);
-  background: linear-gradient(180deg, rgba(12, 24, 34, 0.88), rgba(8, 16, 22, 0.88));
-}
-
-.menu-card-locked .menu-card-title {
-  color: #c8d8e2;
-}
-
-.menu-badge {
-  margin-top: auto;
-  padding: 8px 12px;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.16em;
-  color: #c9f6ff;
-  border: 1px solid rgba(111, 227, 242, 0.42);
-  border-radius: 8px;
-  background: rgba(111, 227, 242, 0.08);
-}
-
 /* ---------- more ways (native details) ---------- */
 
 .menu-more {
@@ -677,6 +653,12 @@ html[data-motion='reduce'] *::after {
   scroll-behavior: auto !important;
 }
 
+html[data-motion='reduce'] a.menu-card,
+html[data-motion='reduce'] a.menu-card:hover,
+html[data-motion='reduce'] a.menu-card:active {
+  transform: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -684,5 +666,11 @@ html[data-motion='reduce'] *::after {
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;
+  }
+
+  a.menu-card,
+  a.menu-card:hover,
+  a.menu-card:active {
+    transform: none !important;
   }
 }
