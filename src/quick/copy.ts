@@ -17,6 +17,7 @@ export const ERROR_COPY: Record<QuickErrorCode, string> = {
   network: 'Connection lost. Try again.',
   busy: 'Quick Match is busy right now — try again shortly.',
   cooldown: 'Wait a moment before searching again.',
+  daily_limit: 'Free daily 1v1 plays are used up. Resets 00:00 UTC.',
 };
 
 export const PEER_IDLE_TEXT = 'Rival is idle';
@@ -25,6 +26,7 @@ export function errorPanelTitle(code: QuickErrorCode): string {
   if (code === 'queue_timeout') return 'NO STRANGER AVAILABLE';
   if (code === 'version_mismatch') return 'UPDATE REQUIRED';
   if (code === 'room_timeout') return 'CONNECTION FAILED';
+  if (code === 'daily_limit') return 'DAILY 1V1 LIMIT REACHED';
   return 'QUICK MATCH';
 }
 

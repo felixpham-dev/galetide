@@ -34,7 +34,7 @@ import { QuickView, readQuickAudioPrefs } from './quick/view.ts';
 import { matchCallsigns } from './quick/callsign.ts';
 import { drawFlagIcon, flagCode, loadFlagAtlas, type FlagAtlas } from './quick/flags.ts';
 import { LocalInput } from './quick/input.ts';
-import { LobbySocket, RoomSocket, probeGeo, type GeoInfo } from './quick/transport.ts';
+import { LobbySocket, RoomSocket, probeGeo, probeStats, type GeoInfo } from './quick/transport.ts';
 import { GameAudio } from './audio.ts';
 import { DUEL_MUTE_KEY, DUEL_SOUND_KEY } from './sim/duelSettings.ts';
 import { ERROR_COPY, PEER_IDLE_TEXT, errorPanelTitle, errorRetryLabel, resultCopyLocal } from './quick/copy.ts';
@@ -699,9 +699,15 @@ function applyEffects(effects: SessionEffect[]): void {
             if (fsm.attemptId !== attempt) return;
             handleLobbyFrame(raw, attempt);
           },
-          onClose: (code, _reason, intentional) => {
+          onClose: (code, reason, intentional) => {
             if (intentional || fsm.attemptId !== attempt) return;
+            const phase = fsm.phase;
+            if (reason === 'daily_limit') {
+              dispatch({ t: 'lobbyError', code: 'daily_limit', attemptId: attempt });
+              return;
+            }
             dispatch({ t: 'lobbyError', closeCode: code, attemptId: attempt });
+            if (phase === 'connecting' || phase === 'queued') maybeDailyLimit(attempt);
           },
         });
         break;
@@ -889,7 +895,29 @@ function handleLobbyFrame(raw: string, attempt: number): void {
   } else {
     const code: QuickErrorCode = msg.code === 'version' ? 'version_mismatch' : msg.code === 'busy' ? 'busy' : msg.code === 'rate' ? 'rate_limited' : msg.code === 'unavailable' ? 'relay_unavailable' : 'network';
     dispatch({ t: 'lobbyError', code, attemptId: attempt });
+    if (code === 'relay_unavailable') maybeDailyLimit(attempt);
   }
+}
+
+// Browser WebSockets cannot read an HTTP 503 body; when the lobby is rejected while the daily cap
+// is exhausted, /api/stats is the source of truth for the daily_limit error panel.
+function maybeDailyLimit(attempt: number): void {
+  // Bypass the Worker's 10 s stats cache so a just-consumed last slot is classified reliably.
+  // A throttled fresh probe fails closed (503); retry briefly until the Worker's window passes.
+  const deadline = Date.now() + 6000;
+  const check = (): void => {
+    void probeStats(true).then((stats) => {
+      if (fsm.attemptId !== attempt || fsm.phase !== 'preflight' || fsm.error === null) return;
+      if (stats) {
+        if (stats.remainingToday !== 0) return;
+        dispatch({ t: 'preflightFail', code: 'daily_limit' });
+        renderUI();
+        return;
+      }
+      if (Date.now() < deadline) setTimeout(check, 500);
+    });
+  };
+  check();
 }
 
 function codeFromError(msg: string): QuickErrorCode {
@@ -1291,7 +1319,7 @@ async function startSearchFlow(): Promise<void> {
   }
   searching = true;
   renderUI();
-  const geo = await probeGeo();
+  const [geo, stats] = await Promise.all([probeGeo(), probeStats(false, 1500)]);
   health = geo;
   healthChecked = true;
   ownRegion = geo.country;
@@ -1303,6 +1331,12 @@ async function startSearchFlow(): Promise<void> {
   if (!geo.healthy) {
     if (fsm.phase === 'preflight') dispatch({ t: 'preflightFail', code: 'relay_unavailable' });
     else dispatch({ t: 'lobbyError', code: 'relay_unavailable' });
+    renderUI();
+    return;
+  }
+  if (stats && stats.remainingToday === 0) {
+    if (fsm.phase === 'preflight') dispatch({ t: 'preflightFail', code: 'daily_limit' });
+    else dispatch({ t: 'lobbyError', code: 'daily_limit' });
     renderUI();
     return;
   }
@@ -1395,7 +1429,7 @@ async function onNewRival(): Promise<void> {
     return;
   }
   requeueBusy = true;
-  const geo = await probeGeo();
+  const [geo, stats] = await Promise.all([probeGeo(), probeStats(false, 1500)]);
   health = geo;
   healthChecked = true;
   ownRegion = geo.country;
@@ -1410,6 +1444,13 @@ async function onNewRival(): Promise<void> {
     resetMatchObjects();
     dispatch({ t: 'leave' });
     dispatch({ t: 'preflightFail', code: 'relay_unavailable' });
+    renderUI();
+    return;
+  }
+  if (stats && stats.remainingToday === 0) {
+    resetMatchObjects();
+    dispatch({ t: 'leave' });
+    dispatch({ t: 'preflightFail', code: 'daily_limit' });
     renderUI();
     return;
   }

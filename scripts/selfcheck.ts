@@ -6769,15 +6769,18 @@ function approx(a: number, b: number, eps: number, msg: string): void {
       `MN0 assets: ${name} has no external URLs`,
     );
   }
-  ok(
-    /import ['"]\.\/menu\.css['"]/.test(menuMain) &&
-      menuMain.includes("from './sim/duelSettings.ts'") &&
-      menuMain.includes("from './sim/postfxSupport.ts'") &&
-      !/deviceGate/.test(menuMain) &&
-      !/from ['"](?:three|\.\/(?:audio|duelMain|quickMain|quick\/|render\/|scene|net\/|styles))/.test(menuMain) &&
-      !/\b(?:THREE|GameView|WebGLRenderer)\b/.test(menuMain),
-    'MN0 bundle: menu imports only lightweight shared modules + CSS',
-  );
+  {
+    const menuImports = [...menuMain.matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1]);
+    const allowedImports = new Set(['./sim/duelSettings.ts', './sim/postfxSupport.ts', './net/statsCore.ts']);
+    ok(
+      /import ['"]\.\/menu\.css['"]/.test(menuMain) &&
+        menuImports.length === allowedImports.size &&
+        menuImports.every((spec) => allowedImports.has(spec ?? '')) &&
+        !/deviceGate/.test(menuMain) &&
+        !/\b(?:THREE|GameView|WebGLRenderer)\b/.test(menuMain),
+      'MN0 bundle: menu imports only lightweight shared modules + CSS (incl. pure statsCore)',
+    );
+  }
   {
     const lum = (hex: string): number => {
       const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
@@ -6793,7 +6796,8 @@ function approx(a: number, b: number, eps: number, msg: string): void {
         ratio('#c8d8e2', '#081016') >= 4.5 &&
         ratio('#041018', '#4fc9dc') >= 4.5 &&
         ratio('#b7c9d5', '#0e202c') >= 4.5 &&
-        ratio('#6fe3f2', '#0a1219') >= 4.5,
+        ratio('#6fe3f2', '#0a1219') >= 4.5 &&
+        ratio('#ffcf8a', '#0a1219') >= 4.5,
       'MN0 contrast: palette pairs meet WCAG AA (luminance ratio)',
     );
   }
@@ -6812,10 +6816,12 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(
     !/console\./.test(menuMain) &&
       !/innerHTML/.test(menuMain) &&
-      !/\bfetch\s*\(/.test(menuMain) &&
+      (menuMain.match(/\bfetch\s*\(/g) ?? []).length === 1 &&
+      /fetch\(statsBase \+ '\/api\/stats'/.test(menuMain) &&
+      /credentials: 'omit'/.test(menuMain) &&
       !/WebSocket|AudioContext/.test(menuMain) &&
       !/localStorage\.(?:clear|removeItem)/.test(menuMain),
-    'MN0 menuMain: no console/innerHTML/network/audio/clear',
+    'MN0 menuMain: no console/innerHTML; only /api/stats fetch; no audio/clear',
   );
   ok(
     /parseQualityPref/.test(menuMain) &&
@@ -7278,6 +7284,175 @@ function approx(a: number, b: number, eps: number, msg: string): void {
       /custom name/i.test(read('README.md')) &&
       /flags\/atlas/.test(read('README.md')),
     'Q1 README: callsign/flag/fallback/no custom name/local atlas documented',
+  );
+}
+
+
+// --- Q3 live stats + daily cap closeout ---
+{
+  const read = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+  const indexHtml = read('index.html');
+  const menuMain = read('src/menuMain.ts');
+  const menuCss = read('src/menu.css');
+  const readme = read('README.md');
+  const quickMain = read('src/quickMain.ts');
+  const quickTransport = read('src/quick/transport.ts');
+  const quickCopy = read('src/quick/copy.ts');
+  const fsm = read('src/net/sessionFsm.ts');
+  const statsCore = read('src/net/statsCore.ts');
+  const statsDo = read('workers/net/src/stats.ts');
+  const workerIndex = read('workers/net/src/index.ts');
+  const lobby = read('workers/net/src/lobby.ts');
+  const relay = read('workers/net/src/relay.ts');
+  const workerHttp = read('workers/net/src/http.ts');
+  const wrangler = read('workers/net/wrangler.toml');
+
+  ok(
+    indexHtml.includes('id="menu-stats"') &&
+      indexHtml.includes('Today on the water') &&
+      indexHtml.includes('id="menu-stats-remaining"') &&
+      indexHtml.includes('id="menu-stats-matches"') &&
+      indexHtml.includes('id="menu-stats-active"') &&
+      indexHtml.includes('id="menu-stats-waiting"') &&
+      indexHtml.includes('id="menu-stats-fastest"') &&
+      /id="menu-stats"[^>]*\bhidden\b/.test(indexHtml) &&
+      indexHtml.includes('Resets 00:00 UTC · anonymous totals') &&
+      indexHtml.indexOf('id="menu-modes"') < indexHtml.indexOf('id="menu-stats"') &&
+      indexHtml.indexOf('id="menu-stats"') < indexHtml.indexOf('id="menu-more"'),
+    'Q3 menu HTML: hidden stats section between modes and more, all fields + footnote',
+  );
+  ok(
+    menuMain.includes("'./net/statsCore.ts'") &&
+      menuMain.includes('statsSlot.hidden = false') &&
+      menuMain.includes('VITE_NET_BASE') &&
+      menuMain.includes('resolveHttpBase') &&
+      menuMain.includes('parseStatsBody') &&
+      menuMain.includes('statsPanelCopy') &&
+      menuMain.includes("document.visibilityState !== 'visible'") &&
+      menuMain.includes('30000') &&
+      menuMain.includes('AbortController') &&
+      menuMain.includes('5000') &&
+      menuMain.includes('statsSection.hidden = true') &&
+      !/innerHTML|console\./.test(menuMain) &&
+      /statsBase !== null[\s\S]{0,300}statsSlot\.hidden = false[\s\S]{0,120}statsSection\.hidden = false/.test(menuMain),
+    'Q3 menuMain: env-gated fetch, 30s visible refresh, 5s timeout, hide on error, no innerHTML/console',
+  );
+  ok(
+    menuCss.includes('.menu-stats') &&
+      menuCss.includes('.menu-stats-primary') &&
+      menuCss.includes('.menu-stats-note') &&
+      /\.menu-stats\s*\{[\s\S]{0,180}min-height:/.test(menuCss) &&
+      /max-width: 720px[\s\S]{0,1200}\.menu-stats\s*\{[\s\S]{0,120}min-height:/.test(menuCss) &&
+      /max-height: 480px[\s\S]{0,2000}\.menu-stats\s*\{/.test(menuCss) &&
+      menuCss.includes("[data-motion='reduce']") &&
+      menuCss.includes('prefers-reduced-motion: reduce'),
+    'Q3 menuCSS: stats panel responsive + reserved height + reduced motion',
+  );
+  ok(
+    fsm.includes("| 'daily_limit'") &&
+      quickCopy.includes("daily_limit: 'Free daily 1v1 plays are used up. Resets 00:00 UTC.'") &&
+      quickCopy.includes("if (code === 'daily_limit') return 'DAILY 1V1 LIMIT REACHED'") &&
+      quickTransport.includes('probeStats') &&
+      quickTransport.includes("netBase() + '/api/stats'") &&
+      quickTransport.includes('parseStatsBody') &&
+      quickMain.includes('probeStats') &&
+      quickMain.includes('remainingToday === 0') &&
+      /preflightFail', code: 'daily_limit'/.test(quickMain) &&
+      /function maybeDailyLimit\(attempt: number\)/.test(quickMain) &&
+      /setTimeout\(check, 500\)/.test(quickMain),
+    'Q3 quick client: daily_limit copy + stats precheck + lobby-failure refine',
+  );
+  ok(
+    statsCore.includes('DEFAULT_DAILY_MATCH_CAP = 100') &&
+      statsCore.includes('MAX_DAILY_MATCH_CAP = 900') &&
+      statsCore.includes('ACTIVE_TTL_MS = 150000') &&
+      statsCore.includes('STATS_CACHE_MS = 10000') &&
+      statsCore.includes('export function parseDailyCap') &&
+      statsCore.includes('export function dayKey') &&
+      statsCore.includes('export function retryAfterSeconds') &&
+      statsCore.includes('export function parseStatsBody') &&
+      statsCore.includes('export function statsPanelCopy') &&
+      !/new Date|Date\.now|fetch\s*\(|window\.|document\./.test(statsCore),
+    'Q3 statsCore: pure shared cap/day/snapshot/copy helpers',
+  );
+  ok(
+    wrangler.includes('DAILY_MATCH_CAP = "100"') &&
+      wrangler.includes('QUICK_MATCH_MODE = "stop"') &&
+      /name = "STATS"\s*\nclass_name = "Stats"/.test(wrangler) &&
+      /tag = "v1"[\s\S]{0,80}new_sqlite_classes = \["Lobby", "Relay"\]/.test(wrangler) &&
+      /tag = "v2"[\s\S]{0,80}new_sqlite_classes = \["Stats"\]/.test(wrangler),
+    'Q3 wrangler: STATS binding, migration v2, DAILY_MATCH_CAP default 100, mode default stop',
+  );
+  ok(
+    workerHttp.includes('STATS?: DurableObjectNamespace') &&
+      workerHttp.includes('DAILY_MATCH_CAP?: string') &&
+      statsDo.includes('export class Stats') &&
+      statsDo.includes('CREATE TABLE IF NOT EXISTS daily') &&
+      statsDo.includes('CREATE TABLE IF NOT EXISTS active') &&
+      statsDo.includes('ON CONFLICT(day) DO UPDATE SET matches = daily.matches + 1 WHERE daily.matches < ?') &&
+      statsDo.includes('transactionSync') &&
+      statsDo.includes('DELETE FROM active WHERE started_ms < ?') &&
+      statsDo.includes('DELETE FROM active WHERE room = ?') &&
+      statsDo.includes('nextFastestWin') &&
+      statsDo.includes('dayKey(startMs)') &&
+      statsDo.includes('SELECT started_ms FROM active WHERE room = ?') &&
+      !/console\./.test(statsDo),
+    'Q3 Stats DO: SQLite daily/active tables, atomic cap reserve, stale cleanup, fastest filter, no console',
+  );
+  ok(
+    workerIndex.includes("export { Stats } from './stats.ts'") &&
+      workerIndex.includes("pathname === '/api/stats'") &&
+      workerIndex.includes('async function handleStats') &&
+      workerIndex.includes('statsCounters(env') &&
+      workerIndex.includes('lobbyQueueCount') &&
+      workerIndex.includes('/internal/queue-count') &&
+      workerIndex.includes('STATS_CACHE_MS') &&
+      workerIndex.includes('statsCache = null') &&
+      workerIndex.includes('buildStatsSnapshot') &&
+      workerIndex.includes('fresh_throttled') &&
+      workerIndex.includes('!fresh && statsInflight') &&
+      workerIndex.includes('statsCacheSeq') &&
+      /lobbyQueueCount[\s\S]{0,400}AbortSignal\.timeout\(5000\)/.test(workerIndex) &&
+      workerIndex.includes('!env.TICKET_SECRET || !env.LOBBY || !env.STATS') &&
+      /body\.error === 'daily_limit'/.test(workerIndex) &&
+      /jsonResponse\(\{ error: 'daily_limit' \}, 503/.test(workerIndex) &&
+      workerIndex.includes("url.searchParams.has('token')") &&
+      workerIndex.includes("pathname === '/api/geo'"),
+    'Q3 Worker HTTP: /api/stats cached snapshot, queue count, daily_limit pass-through, fail-closed, token/geo intact',
+  );
+  ok(
+    lobby.includes('/internal/queue-count') &&
+      lobby.includes('statsCounters') &&
+      lobby.includes("peekMsg.value.t === 'poll'") &&
+      lobby.includes('reserveMatch') &&
+      lobby.includes('/internal/queue-count') &&
+      /error: 'daily_limit'[\s\S]{0,120}Retry-After/.test(lobby) &&
+      lobby.includes('retryAfterSeconds(now)') &&
+      /reserved = await reserveMatch[\s\S]{0,1600}let hostToken/.test(lobby) &&
+      relay.includes('reportFinish') &&
+      relay.includes('finishMatch') &&
+      relay.includes('dayKey(now)') &&
+      relay.includes('startedAt') &&
+      relay.includes('waitUntil?.') &&
+      relay.includes('if (finishInfo) this.reportFinish(room, finishInfo.durationMs') &&
+      relay.includes('disconnectFinish') &&
+      relay.includes('closedRoles') &&
+      relay.includes("ctx.mode !== 'stop'") &&
+      !/disconnectFinish = [^\n]*ctx\.mode === 'on'/.test(relay),
+    'Q3 Lobby/Relay: early daily_limit, reserve before tokens, queue count, best-effort finish report',
+  );
+  ok(
+    /Today on the water/.test(readme) &&
+      /DAILY_MATCH_CAP/.test(readme) &&
+      /00:00 UTC/.test(readme) &&
+      /daily_limit/.test(readme) &&
+      /\/api\/stats/.test(readme) &&
+      /anonymous totals/i.test(readme) &&
+      /global, not per user/i.test(readme) &&
+      /Solo\/AI fastest[\s\S]{0,120}not collected/i.test(readme) &&
+      /Stats` DO/.test(readme) &&
+      readme.includes('--var QUICK_MATCH_MODE:on --var DAILY_MATCH_CAP:100'),
+    'Q3 README: stats panel, cap/reset env, /api/stats, anonymous totals, global cap, solo AI deferred, deploy var',
   );
 }
 

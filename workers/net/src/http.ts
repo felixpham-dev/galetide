@@ -3,8 +3,10 @@ import { normalizeRegion, parseMode, type Mode } from '../../../src/net/config.t
 export interface Env {
   LOBBY: DurableObjectNamespace;
   RELAY: DurableObjectNamespace;
+  STATS?: DurableObjectNamespace;
   TICKET_SECRET?: string;
   QUICK_MATCH_MODE?: string;
+  DAILY_MATCH_CAP?: string;
   ALLOWED_ORIGINS?: string;
 }
 

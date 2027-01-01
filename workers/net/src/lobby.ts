@@ -1,4 +1,5 @@
 import { DEFAULT_CONFIG, MAX_LOBBY_BYTES, normalizeRegion, parseMode, validateConfig, type Mode } from '../../../src/net/config.ts';
+import { dayKey, parseDailyCap, retryAfterSeconds } from '../../../src/net/statsCore.ts';
 import { parseJsonFrame, validateLobbyClientMsg, type CloseCode, type MatchedMsg } from '../../../src/net/protocol.ts';
 import { randomId, signToken } from '../../../src/net/tokens.ts';
 import {
@@ -12,6 +13,7 @@ import {
 } from '../../../src/net/lobbyCore.ts';
 import { jsonResponse, safeClose, safeSend, socketUsable, type Env } from './http.ts';
 import { logEvent } from './obs.ts';
+import { reserveMatch, statsCounters } from './stats.ts';
 
 interface LobbyAttachment {
   v: 2;
@@ -155,16 +157,32 @@ export class Lobby {
   }
 
   async fetch(request: Request): Promise<Response> {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === '/internal/queue-count') {
+      if (request.method !== 'GET') return jsonResponse({ error: 'method_not_allowed' }, 405, { Allow: 'GET' });
+      const { entries } = this.load();
+      let waiting = 0;
+      for (const connId of Object.keys(entries)) {
+        if (entries[connId]?.st === 'queued') waiting += 1;
+      }
+      return jsonResponse({ waiting }, 200);
+    }
     const mode = this.mode();
     if (mode !== 'on') return jsonResponse({ error: 'quick_unavailable', mode }, 503, { 'Retry-After': '60' });
-    if (!this.env.TICKET_SECRET) return jsonResponse({ error: 'server_misconfigured' }, 503, { 'Retry-After': '60' });
+    if (!this.env.TICKET_SECRET || !this.env.STATS) return jsonResponse({ error: 'server_misconfigured' }, 503, { 'Retry-After': '60' });
+    const now = Date.now();
+    const cap = parseDailyCap(this.env.DAILY_MATCH_CAP);
+    const counters = await statsCounters(this.env, dayKey(now), cap, now);
+    if (!counters) return jsonResponse({ error: 'unavailable' }, 503, { 'Retry-After': '60' });
+    if (counters.matchesToday >= cap) {
+      return jsonResponse({ error: 'daily_limit' }, 503, { 'Retry-After': String(retryAfterSeconds(now)) });
+    }
     const { entries, sockets } = this.load();
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
     const connId = randomId(16);
     sockets.set(connId, server);
-    const now = Date.now();
     const region = normalizeRegion(request.headers.get('x-gal-country'));
     const result = reduceLobby({ entries }, { t: 'open', connId, region }, this.ctxOf(now));
     this.ctx.acceptWebSocket(server);
@@ -184,6 +202,15 @@ export class Lobby {
       return;
     }
     const connId = att.connId;
+    // Both clients may send their relax poll at ~15 s; once a pair is marked matched, a poll that
+    // was already in flight must not close the socket (poll is only valid while queued).
+    if (att.entry.st === 'matched' && typeof raw === 'string') {
+      const peek = parseJsonFrame(raw, MAX_LOBBY_BYTES);
+      if (peek.ok) {
+        const peekMsg = validateLobbyClientMsg(peek.value);
+        if (peekMsg.ok && peekMsg.value.t === 'poll') return;
+      }
+    }
     let event: LobbyEvent;
     const parsed = parseJsonFrame(raw, MAX_LOBBY_BYTES);
     const valid = parsed.ok ? validateLobbyClientMsg(parsed.value) : parsed;
@@ -210,7 +237,13 @@ export class Lobby {
     if (event.t === 'hello' && result.state.entries[connId]?.st === 'queued') {
       logEvent('queue', { queueMs: Math.max(0, Math.round(now - att.entry.joinedAt)) });
     }
-    if (result.matches.length > 0) await this.sendMatches(result.matches, sockets, now);
+    if (result.matches.length > 0) {
+      try {
+        await this.sendMatches(result.matches, sockets, now);
+      } catch {
+        for (const m of result.matches) this.dropPair(m);
+      }
+    }
   }
 
   webSocketClose(ws: WebSocket, code: number, reason: string): void {
@@ -260,9 +293,25 @@ export class Lobby {
       }
       return { host, guest };
     };
+    const cap = parseDailyCap(this.env.DAILY_MATCH_CAP);
+    const day = dayKey(now);
     for (const m of matches) {
       let pair = livePair(m);
       if (!pair) continue;
+      const reserved = await reserveMatch(this.env, m.roomId, day, cap, now);
+      if (!reserved || !reserved.ok) {
+        const capReached = reserved !== null && !reserved.ok;
+        const closeReason = capReached ? 'daily_limit' : 'unavailable';
+        const live = this.load();
+        const host = live.sockets.get(m.hostConnId);
+        const guest = live.sockets.get(m.guestConnId);
+        for (const [ws, id] of [[host, m.hostConnId], [guest, m.guestConnId]] as const) {
+          if (!ws) continue;
+          if (!capReached) safeSend(ws, { v: 1, t: 'error', code: 'unavailable', msg: 'unavailable' });
+          this.drop(ws, id, 1012, closeReason);
+        }
+        continue;
+      }
       let hostToken: string;
       let guestToken: string;
       try {

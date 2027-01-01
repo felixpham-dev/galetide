@@ -3638,12 +3638,16 @@ async function runMenuDesktopScenario(
   }
   check('menu motion: OS prefers-reduced-motion disables transitions/animations', !!osReduce && osReduce.matches && osReduce.motion === 'reduce' && /^0s(?:, 0s)*$/.test(osReduce.dur) && osReduce.anim === 'none', JSON.stringify(osReduce));
   await cdp.send('Emulation.setEmulatedMedia', { features: [] }, sessionId, 5000);
-  await delay(80);
-  const osClear = await tryEvaluate<{ matches: boolean; motion: string }>(
-    cdp,
-    sessionId,
-    "({ matches: window.matchMedia('(prefers-reduced-motion: reduce)').matches, motion: document.documentElement.dataset.motion || '' })",
-  );
+  let osClear: { matches: boolean; motion: string } | null = null;
+  for (let i = 0; i < 20; i++) {
+    await delay(50);
+    osClear = await tryEvaluate<{ matches: boolean; motion: string }>(
+      cdp,
+      sessionId,
+      "({ matches: window.matchMedia('(prefers-reduced-motion: reduce)').matches, motion: document.documentElement.dataset.motion || '' })",
+    );
+    if (osClear && !osClear.matches && osClear.motion !== 'reduce') break;
+  }
   check('menu motion: clearing OS reduce restores auto motion', !!osClear && !osClear.matches && osClear.motion !== 'reduce', JSON.stringify(osClear));
 
   // Quick card is a real keyboard-focusable link.
@@ -10777,14 +10781,26 @@ async function runLane(
       }
       const requests = collector.requestList(server.origin);
       const assets = requests.filter((r) => r.path.startsWith('/assets/'));
+      const statsRequests = requests.filter((r) => pathOnly(r.path).startsWith('/api/stats'));
       check(
-        'menu loads only local menu assets (no game/quick/api/ws)',
-        requests.every(
-          (r) =>
-            /^\/(?:|favicon\.ico|assets\/[^/]+|manifest\.webmanifest|icons\/[^/]+)$/.test(pathOnly(r.path)) &&
-            !/duelMain|quickMain|three|quick/i.test(pathOnly(r.path)),
-        ),
+        'menu default build (no VITE_NET_BASE) loads only local assets and makes zero /api/stats requests',
+        statsRequests.length === 0 &&
+          requests.every(
+            (r) =>
+              /^\/(?:|favicon\.ico|assets\/[^/]+|manifest\.webmanifest|icons\/[^/]+)$/.test(pathOnly(r.path)) &&
+              !/duelMain|quickMain|three|quick/i.test(pathOnly(r.path)),
+          ),
         detailOrUndefined(requests.map((r) => r.path)),
+      );
+      const menuStatsHidden = await tryEvaluate<{ slot: boolean; section: boolean }>(
+        cdp,
+        sessionId,
+        "(() => ({ slot: document.getElementById('menu-stats-slot').hidden === true, section: document.getElementById('menu-stats').hidden === true }))()",
+      );
+      check(
+        'menu default build hides stats slot/panel (env empty)',
+        menuStatsHidden?.slot === true && menuStatsHidden?.section === true,
+        JSON.stringify(menuStatsHidden),
       );
       check('menu requests no game assets', requests.every((r) => !isGameAsset(r.path) && !/quick/i.test(pathOnly(r.path))));
       let totalGzip = 0;

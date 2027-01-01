@@ -22,6 +22,7 @@ import {
   type DuelShakePref,
 } from './sim/duelSettings.ts';
 import { highPostfxSupported } from './sim/postfxSupport.ts';
+import { parseStatsBody, resolveHttpBase, statsPanelCopy, type StatsSnapshot } from './net/statsCore.ts';
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -250,6 +251,64 @@ coarseQuery.addEventListener('change', () => {
   updateUI();
 });
 osMotionQuery.addEventListener('change', syncMotion);
+
+const statsSlot = byId('menu-stats-slot');
+const statsSection = byId('menu-stats');
+const statsRemaining = byId('menu-stats-remaining');
+const statsMatches = byId('menu-stats-matches');
+const statsActive = byId('menu-stats-active');
+const statsWaiting = byId('menu-stats-waiting');
+const statsFastest = byId('menu-stats-fastest');
+const statsBase = resolveHttpBase(
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_NET_BASE,
+);
+let statsRequest = 0;
+
+function renderMenuStats(snapshot: StatsSnapshot): void {
+  const copy = statsPanelCopy(snapshot);
+  statsRemaining.textContent = copy.remainingLine;
+  statsRemaining.classList.toggle('menu-stats-limit', copy.limitReached);
+  statsMatches.textContent = copy.matchesLine;
+  statsActive.textContent = copy.activeLine;
+  statsWaiting.textContent = copy.waitingLine;
+  statsFastest.hidden = copy.fastestLine === null;
+  if (copy.fastestLine !== null) statsFastest.textContent = copy.fastestLine;
+  statsSection.hidden = false;
+}
+
+async function refreshMenuStats(): Promise<void> {
+  if (statsBase === null || document.visibilityState !== 'visible') return;
+  const request = ++statsRequest;
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const res = await fetch(statsBase + '/api/stats', {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: 'omit',
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error('stats_http');
+    const snapshot = parseStatsBody(await res.json());
+    if (!snapshot) throw new Error('stats_shape');
+    if (request !== statsRequest) return;
+    renderMenuStats(snapshot);
+  } catch {
+    if (request === statsRequest) statsSection.hidden = true;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+if (statsBase !== null) {
+  // The slot keeps a reserved height so an error/timeout hides the panel without shifting the menu.
+  statsSlot.hidden = false;
+  statsSection.hidden = false;
+  void refreshMenuStats();
+  window.setInterval(() => {
+    if (document.visibilityState === 'visible') void refreshMenuStats();
+  }, 30000);
+}
 
 syncTouchScheme();
 syncMotion();

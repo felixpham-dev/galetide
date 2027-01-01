@@ -14,10 +14,25 @@ interface DurableObjectNamespace {
   get(id: DurableObjectId): Fetcher;
 }
 
+interface SqlStorageCursor<T = Record<string, unknown>> extends Iterable<T> {
+  toArray(): T[];
+}
+
+interface SqlStorage {
+  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlStorageCursor<T>;
+}
+
+interface DurableObjectStorage {
+  readonly sql: SqlStorage;
+  transactionSync<T>(callback: () => T): T;
+}
+
 interface DurableObjectState {
   readonly id: DurableObjectId;
+  readonly storage: DurableObjectStorage;
   acceptWebSocket(ws: WebSocket, tags?: string[]): void;
   getWebSockets(tag?: string): WebSocket[];
+  waitUntil?(promise: Promise<unknown>): void;
 }
 
 interface WebSocket {
