@@ -70,6 +70,27 @@ import { computeClock, emptySnapBuffer, pushSnapshot, sampleTimeline, TICK_MS } 
 import { makePvp, stepPvp } from '../src/sim/pvp.ts';
 import { ERROR_COPY, PEER_IDLE_TEXT, errorPanelTitle, errorRetryLabel, resultCopyLocal } from '../src/quick/copy.ts';
 import { parseGeoBody } from '../src/quick/transport.ts';
+import {
+  ACTIVE_TTL_MS,
+  DEFAULT_DAILY_MATCH_CAP,
+  FASTEST_WIN_MAX_MS,
+  MAX_DAILY_MATCH_CAP,
+  STATS_CACHE_MS,
+  STATS_FRESH_MIN_MS,
+  activeCutoff,
+  buildStatsSnapshot,
+  dayKey,
+  formatFastestWin,
+  isValidFastestWin,
+  nextFastestWin,
+  parseDailyCap,
+  parseStatsBody,
+  remainingToday,
+  resolveHttpBase,
+  retryAfterSeconds,
+  statsPanelCopy,
+  type StatsSnapshot,
+} from '../src/net/statsCore.ts';
 
 
 function sampleShellsDeterministic(buf: ReturnType<typeof emptySnapBuffer>): boolean {
@@ -1259,7 +1280,14 @@ function resultSnapshot(): SessionState {
       // O4 allowlist: only the quick entry/adapter may import src/net; solo and other scripts stay forbidden.
       const quickAllowed = rel === 'quickBoot.ts' || rel === 'quickMain.ts' || rel.startsWith('quick/');
       if (!quickAllowed) {
-        for (const spec of specs) ok(!importsNet(spec), `isolation: ${rel} must not import src/net (${spec})`);
+        for (const spec of specs) {
+          if (rel === 'menuMain.ts' && spec === './net/statsCore.ts') {
+            assertions++;
+            assert.ok(true, 'q3: menu may import pure statsCore only');
+            continue;
+          }
+          ok(!importsNet(spec), `isolation: ${rel} must not import src/net (${spec})`);
+        }
       } else {
         assertions++;
         assert.ok(true, 'o4: quick allowlist');
@@ -2128,14 +2156,18 @@ function resultSnapshot(): SessionState {
 
 // ---------- O5: copy helpers + geo body compatibility ----------
 {
-  for (const code of ['version_mismatch', 'relay_unavailable', 'queue_timeout', 'room_timeout', 'peer_left', 'peer_idle', 'disconnected', 'surrender', 'oversize', 'rate_limited', 'token_expired', 'network', 'busy', 'cooldown'] as const) {
+  for (const code of ['version_mismatch', 'relay_unavailable', 'queue_timeout', 'room_timeout', 'peer_left', 'peer_idle', 'disconnected', 'surrender', 'oversize', 'rate_limited', 'token_expired', 'network', 'busy', 'cooldown', 'daily_limit'] as const) {
     ok(typeof ERROR_COPY[code] === 'string' && ERROR_COPY[code].length > 0, `o5 copy: error copy ${code}`);
+    ok(errorPanelTitle(code).length > 0 && errorRetryLabel(code).length > 0, `o5 copy: title/retry ${code}`);
   }
   eq(errorPanelTitle('queue_timeout'), 'NO STRANGER AVAILABLE', 'o5 copy: queue timeout title');
   eq(errorPanelTitle('room_timeout'), 'CONNECTION FAILED', 'o5 copy: room timeout title');
   eq(errorPanelTitle('version_mismatch'), 'UPDATE REQUIRED', 'o5 copy: version title');
   eq(errorRetryLabel('room_timeout'), 'TRY AGAIN', 'o5 copy: room timeout retry');
   eq(errorRetryLabel('version_mismatch'), 'RELOAD', 'o5 copy: version reload');
+  eq(errorPanelTitle('daily_limit'), 'DAILY 1V1 LIMIT REACHED', 'q3 copy: daily limit title');
+  eq(ERROR_COPY.daily_limit, 'Free daily 1v1 plays are used up. Resets 00:00 UTC.', 'q3 copy: daily limit detail');
+  eq(errorRetryLabel('daily_limit'), 'TRY AGAIN', 'q3 copy: daily limit retry');
   eq(PEER_IDLE_TEXT, ERROR_COPY.peer_idle, 'o5 copy: peer_idle toast/announce unified');
   const win = resultCopyLocal({ winner: 0, reason: 'disconnect', tick: 1 }, 0);
   eq([win.title, win.detail], ['VICTORY', 'RIVAL DISCONNECTED'], 'o5 copy: win disconnect');
@@ -2164,4 +2196,136 @@ function resultSnapshot(): SessionState {
   ok(parseGeoBody({ v: 2, mode: 'on', quick: true }).healthy === false, 'o5 geo: bad version unhealthy');
   ok(parseGeoBody(null).healthy === false, 'o5 geo: null body unhealthy');
 }
+
+// ---------- Q3: live stats + daily cap core ----------
+{
+  eq(DEFAULT_DAILY_MATCH_CAP, 100, 'q3 core: default daily cap 100');
+  eq(MAX_DAILY_MATCH_CAP, 900, 'q3 core: max daily cap 900');
+  eq(ACTIVE_TTL_MS, 150000, 'q3 core: active TTL 150s');
+  eq(STATS_CACHE_MS, 10000, 'q3 core: stats cache 10s');
+  eq(STATS_FRESH_MIN_MS, 5000, 'q3 core: fresh refresh min interval 5s');
+  eq(FASTEST_WIN_MAX_MS, 100000, 'q3 core: fastest win max 100s');
+  eq(parseDailyCap(undefined), 100, 'q3 cap: undefined -> default');
+  eq(parseDailyCap(''), 100, 'q3 cap: empty -> default');
+  eq(parseDailyCap('  '), 100, 'q3 cap: blank -> default');
+  eq(parseDailyCap('abc'), 100, 'q3 cap: non-numeric -> default');
+  eq(parseDailyCap('1.5'), 100, 'q3 cap: decimal -> default');
+  eq(parseDailyCap('0'), 100, 'q3 cap: zero -> default');
+  eq(parseDailyCap('-5'), 100, 'q3 cap: negative -> default');
+  eq(parseDailyCap('901'), 100, 'q3 cap: above max -> default');
+  eq(parseDailyCap(' 50 '), 50, 'q3 cap: trimmed integer accepted');
+  eq(parseDailyCap('1'), 1, 'q3 cap: min 1');
+  eq(parseDailyCap('900'), 900, 'q3 cap: max 900');
+  eq(parseDailyCap(250 as unknown), 100, 'q3 cap: non-string rejected');
+
+  eq(dayKey(0), '1970-01-01', 'q3 day: epoch');
+  eq(dayKey(Date.UTC(2027, 0, 1, 23, 59, 59, 999)), '2027-01-01', 'q3 day: 23:59:59.999 UTC same day');
+  eq(dayKey(Date.UTC(2027, 0, 2, 0, 0, 0, 0)), '2027-01-02', 'q3 day: midnight UTC rollover');
+  eq(dayKey(Date.UTC(2028, 1, 29, 12, 0, 0)), '2028-02-29', 'q3 day: leap day');
+  eq(dayKey(Date.UTC(2027, 11, 31, 23, 59, 59)), '2027-12-31', 'q3 day: year end');
+  eq(dayKey(Date.UTC(2028, 0, 1, 0, 0, 0)), '2028-01-01', 'q3 day: new year');
+
+  eq(remainingToday(100, 0), 100, 'q3 remaining: fresh cap');
+  eq(remainingToday(100, 37), 63, 'q3 remaining: mid day');
+  eq(remainingToday(100, 100), 0, 'q3 remaining: at cap');
+  eq(remainingToday(100, 101), 0, 'q3 remaining: never negative');
+  eq(remainingToday(100, -3), 100, 'q3 remaining: negative matches treated as 0');
+
+  eq(retryAfterSeconds(Date.UTC(2027, 0, 1, 23, 59, 59, 0)), 1, 'q3 retry: 23:59:59 -> 1');
+  eq(retryAfterSeconds(Date.UTC(2027, 0, 1, 23, 59, 59, 999)), 1, 'q3 retry: sub-second -> min 1');
+  eq(retryAfterSeconds(Date.UTC(2027, 0, 1, 23, 59, 58, 1)), 2, 'q3 retry: ceil seconds');
+  eq(retryAfterSeconds(Date.UTC(2027, 0, 1, 12, 0, 0)), 43200, 'q3 retry: noon -> 12h');
+  eq(retryAfterSeconds(Date.UTC(2027, 0, 1, 0, 0, 0)), 86400, 'q3 retry: midnight -> 24h max');
+  eq(retryAfterSeconds(Date.UTC(2027, 0, 1, 0, 0, 0, 500)), 86400, 'q3 retry: capped at 86400');
+  eq(retryAfterSeconds(Date.UTC(2027, 0, 1, 23, 30, 0)), 1800, 'q3 retry: half hour');
+
+  ok(isValidFastestWin(1, 'sunk', 'host'), 'q3 fastest: 1ms sunk host valid');
+  ok(isValidFastestWin(100000, 'sunk', 'guest'), 'q3 fastest: upper bound valid');
+  ok(!isValidFastestWin(0, 'sunk', 'host'), 'q3 fastest: zero invalid');
+  ok(!isValidFastestWin(-1, 'sunk', 'host'), 'q3 fastest: negative invalid');
+  ok(!isValidFastestWin(100001, 'sunk', 'host'), 'q3 fastest: over max invalid');
+  ok(!isValidFastestWin(Number.NaN, 'sunk', 'host'), 'q3 fastest: NaN invalid');
+  ok(!isValidFastestWin(Number.POSITIVE_INFINITY, 'sunk', 'host'), 'q3 fastest: infinity invalid');
+  ok(!isValidFastestWin(5000, 'sunk', 'draw'), 'q3 fastest: draw invalid');
+  ok(!isValidFastestWin(5000, 'timeout', 'host'), 'q3 fastest: timeout invalid');
+  ok(!isValidFastestWin(5000, 'surrender', 'host'), 'q3 fastest: surrender invalid');
+  ok(!isValidFastestWin(5000, 'disconnect', 'host'), 'q3 fastest: disconnect invalid');
+  ok(!isValidFastestWin(5000, 'idle', 'host'), 'q3 fastest: idle invalid');
+  ok(!isValidFastestWin(5000, 'sunk', 'nobody'), 'q3 fastest: unknown winner invalid');
+  eq(nextFastestWin(null, 14230, 'sunk', 'host'), 14230, 'q3 fastest: first win sets');
+  eq(nextFastestWin(null, 5000, 'timeout', 'host'), null, 'q3 fastest: non-sunk keeps null');
+  eq(nextFastestWin(14230, 9000, 'sunk', 'guest'), 9000, 'q3 fastest: faster win replaces');
+  eq(nextFastestWin(9000, 12000, 'sunk', 'host'), 9000, 'q3 fastest: slower win ignored');
+  eq(nextFastestWin(9000, 9000, 'sunk', 'host'), 9000, 'q3 fastest: equal keeps');
+  eq(nextFastestWin(9000, 0, 'sunk', 'host'), 9000, 'q3 fastest: invalid keeps current');
+  eq(nextFastestWin(null, 100.4, 'sunk', 'host'), 100, 'q3 fastest: rounded integer ms');
+  eq(nextFastestWin(null, 0.2, 'sunk', 'host'), 1, 'q3 fastest: positive sub-ms rounds to 1');
+  eq(nextFastestWin(0, 8000, 'sunk', 'host'), 8000, 'q3 fastest: invalid current 0 replaced');
+  eq(nextFastestWin(Number.NaN, 8000, 'sunk', 'host'), 8000, 'q3 fastest: NaN current replaced');
+  eq(nextFastestWin(-5, 8000, 'sunk', 'host'), 8000, 'q3 fastest: negative current replaced');
+  eq(nextFastestWin(200000, 8000, 'sunk', 'host'), 8000, 'q3 fastest: over-max current replaced');
+  eq(nextFastestWin(0, 5000, 'timeout', 'host'), null, 'q3 fastest: invalid current sanitized even on ignored win');
+  eq(remainingToday(100, 99), 1, 'q3 cap boundary: cap-1 leaves 1');
+  eq(remainingToday(100, 100), 0, 'q3 cap boundary: cap leaves 0');
+  eq(remainingToday(100, 101), 0, 'q3 cap boundary: cap+1 clamps 0');
+
+  eq(activeCutoff(200000), 50000, 'q3 active: cutoff now - TTL');
+  eq(activeCutoff(ACTIVE_TTL_MS), 0, 'q3 active: exact boundary cutoff 0');
+
+  const snap = buildStatsSnapshot({ day: '2027-01-01', dailyCap: 100, matchesToday: 37, activeRooms: 2, waitingPlayers: 1, fastestWinMs: 14230 });
+  eq(snap, { v: 1, day: '2027-01-01', dailyCap: 100, matchesToday: 37, remainingToday: 63, activePlayers: 4, waitingPlayers: 1, fastestWinMs: 14230 }, 'q3 snapshot: shape');
+  const clamped = buildStatsSnapshot({ day: '2027-01-01', dailyCap: 100, matchesToday: 150, activeRooms: -2, waitingPlayers: -1, fastestWinMs: -5 });
+  eq(clamped, { v: 1, day: '2027-01-01', dailyCap: 100, matchesToday: 150, remainingToday: 0, activePlayers: 0, waitingPlayers: 0, fastestWinMs: null }, 'q3 snapshot: clamp negatives/remaining/remaining fastest');
+  eq(buildStatsSnapshot({ day: '2027-01-01', dailyCap: 5000, matchesToday: 0, activeRooms: 0, waitingPlayers: 0, fastestWinMs: 0 }).dailyCap, 900, 'q3 snapshot: cap clamp upper');
+  eq(buildStatsSnapshot({ day: '2027-01-01', dailyCap: 0, matchesToday: 0, activeRooms: 0, waitingPlayers: 0, fastestWinMs: 0 }).dailyCap, 1, 'q3 snapshot: cap clamp lower');
+  eq(buildStatsSnapshot({ day: '2027-01-01', dailyCap: 100, matchesToday: 0, activeRooms: 0, waitingPlayers: 0, fastestWinMs: 200000 }).fastestWinMs, null, 'q3 snapshot: invalid fastest dropped');
+
+  const goodBody: StatsSnapshot = { v: 1, day: '2027-01-01', dailyCap: 100, matchesToday: 37, remainingToday: 63, activePlayers: 4, waitingPlayers: 1, fastestWinMs: 14230 };
+  eq(parseStatsBody(goodBody), goodBody, 'q3 parse: valid body');
+  eq(parseStatsBody({ ...goodBody, fastestWinMs: null })?.fastestWinMs, null, 'q3 parse: null fastest accepted');
+  eq(parseStatsBody({ ...goodBody, extra: 'ignored' }), goodBody, 'q3 parse: extra fields dropped');
+  eq(parseStatsBody(null), null, 'q3 parse: null rejected');
+  eq(parseStatsBody([]), null, 'q3 parse: array rejected');
+  eq(parseStatsBody({ ...goodBody, v: 2 }), null, 'q3 parse: bad version rejected');
+  eq(parseStatsBody({ ...goodBody, day: '2027-1-1' }), null, 'q3 parse: bad day format rejected');
+  eq(parseStatsBody({ ...goodBody, day: '2027-02-30' }), null, 'q3 parse: impossible day rejected');
+  eq(parseStatsBody({ ...goodBody, dailyCap: 0 }), null, 'q3 parse: cap 0 rejected');
+  eq(parseStatsBody({ ...goodBody, dailyCap: 901 }), null, 'q3 parse: cap >900 rejected');
+  eq(parseStatsBody({ ...goodBody, matchesToday: -1 }), null, 'q3 parse: negative matches rejected');
+  eq(parseStatsBody({ ...goodBody, remainingToday: 64 }), null, 'q3 parse: inconsistent remaining rejected');
+  eq(parseStatsBody({ ...goodBody, remainingToday: 0, matchesToday: 100 }), { ...goodBody, remainingToday: 0, matchesToday: 100 }, 'q3 parse: exhausted remaining 0 valid');
+  eq(parseStatsBody({ ...goodBody, activePlayers: -2 }), null, 'q3 parse: negative active rejected');
+  eq(parseStatsBody({ ...goodBody, waitingPlayers: 1.5 }), null, 'q3 parse: fractional waiting rejected');
+  eq(parseStatsBody({ ...goodBody, fastestWinMs: 0 }), null, 'q3 parse: fastest 0 rejected');
+  eq(parseStatsBody({ ...goodBody, fastestWinMs: 100001 }), null, 'q3 parse: fastest over max rejected');
+  eq(parseStatsBody({ ...goodBody, fastestWinMs: '14230' }), null, 'q3 parse: fastest string rejected');
+  eq(parseStatsBody({ ...goodBody, dailyCap: '100' }), null, 'q3 parse: cap string rejected');
+
+  eq(formatFastestWin(14230), '14.23', 'q3 format: 2 decimals');
+  eq(formatFastestWin(30000), '30.00', 'q3 format: whole seconds 2 decimals');
+  eq(formatFastestWin(999), '1.00', 'q3 format: rounds to 2 decimals');
+  const copyMid = statsPanelCopy(snap);
+  eq(copyMid.remainingLine, '63 / 100 1v1 plays left today', 'q3 copy: remaining line');
+  eq(copyMid.matchesLine, '37 duels today', 'q3 copy: matches line');
+  eq(copyMid.activeLine, '4 sailing now', 'q3 copy: active line');
+  eq(copyMid.waitingLine, '1 waiting to match', 'q3 copy: waiting line');
+  eq(copyMid.fastestLine, 'Fastest 1v1 win today: 14.23s', 'q3 copy: fastest line');
+  eq(copyMid.footnote, 'Resets 00:00 UTC · anonymous totals', 'q3 copy: footnote');
+  ok(copyMid.limitReached === false, 'q3 copy: not limit reached');
+  const copyLimit = statsPanelCopy({ ...snap, matchesToday: 100, remainingToday: 0, fastestWinMs: null });
+  eq(copyLimit.remainingLine, 'Daily 1v1 limit reached · resets 00:00 UTC', 'q3 copy: limit line');
+  eq(copyLimit.fastestLine, null, 'q3 copy: no fastest line when null');
+  ok(copyLimit.limitReached === true, 'q3 copy: limit reached flag');
+
+  eq(resolveHttpBase(undefined), null, 'q3 base: undefined -> null');
+  eq(resolveHttpBase(''), null, 'q3 base: empty -> null');
+  eq(resolveHttpBase('  '), null, 'q3 base: blank -> null');
+  eq(resolveHttpBase('not a url'), null, 'q3 base: invalid -> null');
+  eq(resolveHttpBase('http://example.com'), null, 'q3 base: remote http rejected');
+  eq(resolveHttpBase('https://galetide-net.felixpham-ai.workers.dev/'), 'https://galetide-net.felixpham-ai.workers.dev', 'q3 base: https normalized');
+  eq(resolveHttpBase('http://127.0.0.1:8787'), 'http://127.0.0.1:8787', 'q3 base: local http allowed');
+  eq(resolveHttpBase('http://localhost:8787'), 'http://localhost:8787', 'q3 base: localhost allowed');
+  eq(resolveHttpBase('https://user:pass@example.com'), null, 'q3 base: credentials rejected');
+}
+
 console.log(`netcheck: ${assertions} assertions passed`);

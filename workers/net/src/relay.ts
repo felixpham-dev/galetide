@@ -1,4 +1,5 @@
 import { DEFAULT_CONFIG, parseMode, validateConfig } from '../../../src/net/config.ts';
+import { dayKey } from '../../../src/net/statsCore.ts';
 import type { RoomRole } from '../../../src/net/protocol.ts';
 import { BASE_PROTOCOL, randomId } from '../../../src/net/tokens.ts';
 import {
@@ -10,6 +11,7 @@ import {
 } from '../../../src/net/roomCore.ts';
 import { jsonResponse, modeOf, ROOM_ID_RE, safeClose, safeSend, socketUsable, type Env } from './http.ts';
 import { logEvent } from './obs.ts';
+import { finishMatch } from './stats.ts';
 
 interface RelayAttachment {
   v: 2;
@@ -17,6 +19,7 @@ interface RelayAttachment {
   role: RoomRole;
   room: string;
   state: RoomState;
+  startedAt?: number;
 }
 
 interface MemberSocket {
@@ -76,6 +79,7 @@ function readAttachment(ws: WebSocket): RelayAttachment | null {
     if (o.role !== 'host' && o.role !== 'guest') return null;
     if (typeof o.room !== 'string' || !ROOM_ID_RE.test(o.room)) return null;
     if (!isRoomState(o.state)) return null;
+    if (o.startedAt !== undefined && (typeof o.startedAt !== 'number' || !Number.isFinite(o.startedAt) || o.startedAt < 0)) return null;
     const own = o.state.members[o.role];
     const other = o.state.members[o.role === 'host' ? 'guest' : 'host'];
     if (!own || own.connId !== o.connId) return null;
@@ -156,6 +160,9 @@ export class Relay {
       }
       sockets.set(att.connId, ws);
       members.push({ connId: att.connId, role: att.role, ws });
+      if (typeof att.startedAt === 'number' && att.startedAt > 0 && this.matchStartedAt === 0) {
+        this.matchStartedAt = att.startedAt;
+      }
     }
     return { state: state ?? emptyRoomState(), sockets, members };
   }
@@ -164,7 +171,14 @@ export class Relay {
     const failed: string[] = [];
     for (const m of members) {
       if (!socketUsable(m.ws)) continue;
-      const att: RelayAttachment = { v: 2, connId: m.connId, role: m.role, room, state };
+      const att: RelayAttachment = {
+        v: 2,
+        connId: m.connId,
+        role: m.role,
+        room,
+        state,
+        ...(this.matchStartedAt > 0 ? { startedAt: this.matchStartedAt } : {}),
+      };
       try {
         m.ws.serializeAttachment(att);
       } catch {
@@ -222,6 +236,7 @@ export class Relay {
       if (seen.has(connId)) continue;
       seen.add(connId);
       const cur = this.load(room);
+      const leavingRole = state.members.host?.connId === connId ? 'host' : state.members.guest?.connId === connId ? 'guest' : null;
       const res = reduceRoom(state, { t: 'leave', connId }, ctx);
       state = res.state;
       const nextFailed = this.applyEffects(res.effects, cur.sockets, cur.members);
@@ -229,6 +244,10 @@ export class Relay {
       if (w) safeClose(w, 1011, 'internal');
       for (const f of nextFailed) if (!seen.has(f)) queue.push(f);
       this.sweepStop(cur, ctx.mode);
+      if (leavingRole && !state.finished && ctx.mode !== 'stop') {
+        const durationMs = this.matchStartedAt > 0 ? Math.max(0, ctx.now - this.matchStartedAt) : 0;
+        this.reportFinish(room, durationMs, 'disconnect', leavingRole === 'host' ? 'guest' : 'host', ctx.now);
+      }
       const pfailed = this.persist(state, cur.members, room);
       for (const f of pfailed) if (!seen.has(f)) queue.push(f);
     }
@@ -243,6 +262,12 @@ export class Relay {
   ): RoomState {
     const closed: string[] = [];
     for (const e of res.effects) if (e.t === 'close') closed.push(e.connId);
+    const preState = cur.state;
+    const closedRoles = new Map<string, RoomRole>();
+    for (const connId of closed) {
+      const role = preState.members.host?.connId === connId ? 'host' : preState.members.guest?.connId === connId ? 'guest' : null;
+      if (role) closedRoles.set(connId, role);
+    }
     const failed = this.applyEffects(res.effects, cur.sockets, cur.members);
     let state = res.state;
     if (failed.length > 0) {
@@ -254,22 +279,28 @@ export class Relay {
       state = fresh.state;
     }
     for (const connId of closed) {
-      const role = state.members.host?.connId === connId ? 'host' : state.members.guest?.connId === connId ? 'guest' : null;
+      const role = closedRoles.get(connId);
       if (!role) continue;
       if (ctx.mode === 'stop') {
         state = emptyRoomState();
         break;
       }
-      const leaveRes = reduceRoom(state, { t: 'leave', connId }, ctx);
-      state = leaveRes.state;
-      const failedLeave = this.applyEffects(leaveRes.effects, cur.sockets, cur.members);
-      if (failedLeave.length > 0) {
-        this.cleanupFailedSends(failedLeave, room, ctx, state);
-        const fresh = this.load(room);
-        cur.state = fresh.state;
-        cur.sockets = fresh.sockets;
-        cur.members = fresh.members;
-        state = fresh.state;
+      if (state.members[role]?.connId === connId) {
+        const leaveRes = reduceRoom(state, { t: 'leave', connId }, ctx);
+        state = leaveRes.state;
+        const failedLeave = this.applyEffects(leaveRes.effects, cur.sockets, cur.members);
+        if (failedLeave.length > 0) {
+          this.cleanupFailedSends(failedLeave, room, ctx, state);
+          const fresh = this.load(room);
+          cur.state = fresh.state;
+          cur.sockets = fresh.sockets;
+          cur.members = fresh.members;
+          state = fresh.state;
+        }
+      }
+      if (!preState.finished) {
+        const durationMs = this.matchStartedAt > 0 ? Math.max(0, ctx.now - this.matchStartedAt) : 0;
+        this.reportFinish(room, durationMs, 'disconnect', role === 'host' ? 'guest' : 'host', ctx.now);
       }
     }
     this.sweepStop(cur, ctx.mode);
@@ -278,25 +309,40 @@ export class Relay {
     return state;
   }
 
+  private reportFinish(room: string, durationMs: number, reason: string, winner: string, now: number): void {
+    if (!this.env.STATS) return;
+    const task = finishMatch(this.env, dayKey(now), room, durationMs, reason, winner, now).catch(() => false);
+    try {
+      this.ctx.waitUntil?.(task);
+    } catch {
+      // Best-effort only; an unawaited finish never affects the match.
+    }
+  }
+
   private handleLeave(room: string, connId: string): void {
     const cur = this.load(room);
     const now = Date.now();
     const ctx = this.ctxOf(now);
     const role = cur.state.members.host?.connId === connId ? 'host' : cur.state.members.guest?.connId === connId ? 'guest' : null;
     if (role === null) return;
-    if (cur.state.started && !cur.state.finished && ctx.mode === 'on') {
+    // Clear the reserved active row even if the room dies before start; only a started match logs finish.
+    const disconnectFinish = !cur.state.finished && ctx.mode !== 'stop';
+    const startedLeave = cur.state.started && disconnectFinish;
+    const durationMs = this.matchStartedAt > 0 ? Math.max(0, now - this.matchStartedAt) : 0;
+    if (startedLeave) {
       logEvent('finish', {
         matchId: this.matchId,
         role,
         outcome: 'defeat',
         reason: 'disconnect',
         msgIn: this.msgIn + 1,
-        durationMs: this.matchStartedAt > 0 ? Math.max(0, now - this.matchStartedAt) : 0,
+        durationMs,
       });
     }
     this.msgIn += 1;
     const res = reduceRoom(cur.state, { t: 'leave', connId }, ctx);
     this.finishReduction(room, cur, ctx, res);
+    if (disconnectFinish) this.reportFinish(room, durationMs, 'disconnect', role === 'host' ? 'guest' : 'host', now);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -373,16 +419,18 @@ export class Relay {
       const wasFinished = cur.state.finished;
       this.msgIn += 1;
       const res = reduceRoom(cur.state, { t: 'message', connId: att.connId, raw }, ctx);
-      if (!wasStarted && res.state.started) this.matchStartedAt = now;
+      if ((!wasStarted || this.matchStartedAt === 0) && res.state.started) this.matchStartedAt = now;
       const durationMs = this.matchStartedAt > 0 ? Math.max(0, now - this.matchStartedAt) : 0;
       for (const e of res.effects) {
         if (e.t === 'close' && e.connId === att.connId && e.code !== 1000 && ctx.mode === 'on') {
           logEvent('error', { matchId: this.matchId, role: att.role, reason: e.reason, msgIn: this.msgIn, durationMs });
         }
       }
-      if (!wasFinished && res.state.finished && res.state.outcome && ctx.mode === 'on') {
+      let finishInfo: { durationMs: number; reason: string; winner: string } | null = null;
+      if (!wasFinished && res.state.finished && res.state.outcome && ctx.mode !== 'stop') {
         const w = res.state.outcome.winner;
         const outcome = w === 'draw' ? 'draw' : w === att.role ? 'victory' : 'defeat';
+        finishInfo = { durationMs, reason: res.state.outcome.reason, winner: w };
         logEvent('finish', {
           matchId: this.matchId,
           role: att.role,
@@ -393,6 +441,7 @@ export class Relay {
         });
       }
       this.finishReduction(room, cur, ctx, res);
+      if (finishInfo) this.reportFinish(room, finishInfo.durationMs, finishInfo.reason, finishInfo.winner, now);
     } catch {
       safeClose(ws, 1011, 'internal');
     }

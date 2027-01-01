@@ -351,6 +351,17 @@ async function main(): Promise<void> {
       p.on('error', fail);
     });
     check('build: quick test dist emitted', existsSync(join(outDir, 'quick.html')));
+    // Q3 menu stats bundle pointed at the mock Worker origin (/api/stats lanes).
+    const menuTestDir = join(tmp, 'menu-test');
+    {
+      const menuEnv = { ...process.env, VITE_NET_BASE: `http://127.0.0.1:${mockDownPort}` };
+      await new Promise<void>((ok, fail) => {
+        const p = spawn('npx', ['--no-install', 'vite', 'build', '--config', 'vite.config.ts', '--outDir', menuTestDir], { cwd: ROOT, env: menuEnv, stdio: 'ignore' });
+        p.on('exit', (code) => (code === 0 ? ok() : fail(new Error('menu test build failed: ' + code))));
+        p.on('error', fail);
+      });
+      check('build: menu test dist emitted with /api/stats base', existsSync(join(menuTestDir, 'index.html')));
+    }
     // unavailable-lane bundle pointed at a mock relay that reports mode stop
     const outDirDown = join(tmp, 'dist-down');
     const downEnv = { ...process.env, VITE_NET_BASE: `http://127.0.0.1:${mockDownPort}` };
@@ -370,6 +381,8 @@ async function main(): Promise<void> {
         '--config',
         'workers/net/wrangler.toml',
         '--local',
+        '--persist-to',
+        join(tmp, 'wrangler-state'),
         '--port',
         String(workerPort),
         '--var',
@@ -403,7 +416,7 @@ async function main(): Promise<void> {
     const headersTemplate = readFileSync(join(ROOT, 'public/_headers'), 'utf8');
     const testHeaders = parseHeadersFile(buildHeadersText(headersTemplate, `http://127.0.0.1:${workerPort}`));
     const downTestHeaders = parseHeadersFile(buildHeadersText(headersTemplate, `http://127.0.0.1:${mockDownPort}`));
-    const makeHandler = (dir: string, origin: string, headersMap: Map<string, Record<string, string>>) => (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): void => {
+    const makeHandler = (dir: string, origin: string, headersMap: Map<string, Record<string, string>>, menuDir: string = menuDistDir) => (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): void => {
       try {
         const url = new URL(req.url || '/', origin);
         if (url.pathname === '/favicon.ico') {
@@ -425,8 +438,8 @@ async function main(): Promise<void> {
           return;
         }
         if (!existsSync(file) || !statSync(file).isFile()) {
-          const alt = join(menuDistDir, p);
-          if (!p.includes('..') && alt.startsWith(menuDistDir + '/') && existsSync(alt) && statSync(alt).isFile()) file = alt;
+          const alt = join(menuDir, p);
+          if (!p.includes('..') && alt.startsWith(menuDir + '/') && existsSync(alt) && statSync(alt).isFile()) file = alt;
           else {
             res.writeHead(404, { 'content-type': 'text/plain', ...ruleHeaders });
             res.end('not found');
@@ -445,14 +458,19 @@ async function main(): Promise<void> {
       srv.on('request', handler);
     };
     wireStatic(server!, makeHandler(outDir, staticOrigin, testHeaders));
-    wireStatic(downServer!, makeHandler(outDirDown, downStaticOrigin, downTestHeaders));
+    wireStatic(downServer!, makeHandler(outDirDown, downStaticOrigin, downTestHeaders, menuTestDir));
 
     // Controllable mock relay: HTTP geo + minimal Node WebSocket handshake/frame relay for kill lanes.
     let mockMode = 'stop' as 'stop' | 'on';
     let mockGeoCountry = 'VN';
+    let mockStatsMode = 'ok' as 'ok' | 'error' | 'invalid' | 'timeout';
+    let mockFreshLimit = false;
+    let mockStatsRequests = 0;
+    const defaultMockStats = { v: 1, day: '2027-01-01', dailyCap: 100, matchesToday: 37, remainingToday: 63, activePlayers: 4, waitingPlayers: 1, fastestWinMs: 14230 };
+    let mockStats: { v: number; day: string; dailyCap: number; matchesToday: number; remainingToday: number; activePlayers: number; waitingPlayers: number; fastestWinMs: number | null } = { ...defaultMockStats };
     let mockPeerHost = 'US';
     let mockPeerGuest = 'VN';
-    let killBehavior = 'drain-race' as 'stop-queue' | 'drain-queue' | 'stop-race' | 'drain-race';
+    let killBehavior = 'drain-race' as 'stop-queue' | 'drain-queue' | 'stop-race' | 'drain-race' | 'daily-limit-close';
     const lobbyMockWs: MockWs[] = [];
     const mockRooms: Map<string, { sockets: MockWs[]; peers: Map<MockWs, MockWs> }> = new Map();
     const wsSendFrame = (socket: Socket, opcode: number, payload: Buffer): void => {
@@ -523,7 +541,9 @@ async function main(): Promise<void> {
         if (url.pathname === '/ws/lobby') {
           if (msg.t === 'hello') {
             ws.sendText(JSON.stringify({ v: 1, t: 'queued', region: mockGeoCountry, relaxAfterMs: 15000, maxWaitMs: 45000 }));
-            if (killBehavior === 'stop-queue' || killBehavior === 'drain-queue') {
+            if (killBehavior === 'daily-limit-close') {
+              setTimeout(() => ws.sendClose(1012, 'daily_limit'), 350);
+            } else if (killBehavior === 'stop-queue' || killBehavior === 'drain-queue') {
               setTimeout(() => {
                 if (killBehavior === 'drain-queue') ws.sendText(JSON.stringify({ v: 1, t: 'error', code: 'unavailable', msg: 'unavailable' }));
                 setTimeout(() => ws.sendClose(1012, 'unavailable'), killBehavior === 'drain-queue' ? 30 : 0);
@@ -603,6 +623,22 @@ async function main(): Promise<void> {
     mockServer!.on('upgrade', mockUpgrade);
     mockServer!.on('request', (req, res) => {
       const headers = { 'access-control-allow-origin': downStaticOrigin, 'cache-control': 'no-store' };
+      const reqUrl = req.url || '';
+      if (reqUrl.startsWith('/api/stats')) {
+        mockStatsRequests += 1;
+        if (mockStatsMode === 'timeout') return;
+        if (mockStatsMode === 'error') {
+          res.writeHead(503, { ...headers, 'content-type': 'text/plain' });
+          res.end('unavailable');
+          return;
+        }
+        const body = reqUrl.includes('fresh=1') && mockFreshLimit
+          ? { ...mockStats, matchesToday: 100, remainingToday: 0 }
+          : mockStatsMode === 'invalid' ? { v: 2 } : mockStats;
+        res.writeHead(200, { ...headers, 'content-type': 'application/json' });
+        res.end(JSON.stringify(body));
+        return;
+      }
       if ((req.url || '').startsWith('/api/geo')) {
         res.writeHead(200, { ...headers, 'content-type': 'application/json' });
         res.end(JSON.stringify({ v: 1, country: mockGeoCountry, mode: mockMode === 'on' ? 'on' : 'stop', quick: mockMode === 'on' }));
@@ -1514,8 +1550,62 @@ async function main(): Promise<void> {
     check('quick nav: error MAIN MENU anchor visible/target >= 44 + hit + in viewport + no link in leave confirm', errMenu.href === '/' && errMenu.text === 'MAIN MENU' && errMenu.leaveClear && errMenu.visible && errMenu.hit && errMenu.inView && errMenu.sw <= errMenu.cw, JSON.stringify(errMenu));
     check('quick nav: error MAIN MENU anchor focusable', errMenu.focusable === true, JSON.stringify(errMenu));
 
-    // 9b. Kill-switch + lifecycle lanes against the controllable mock relay.
+    // 9a2 (Q3): daily limit copy from /api/stats remainingToday=0 before opening the lobby.
     mockMode = 'on';
+    mockStats = { ...defaultMockStats, matchesToday: 100, remainingToday: 0 };
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+    await waitFor(host.cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'daily limit preflight');
+    await waitFor(host.cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay ready' && !document.getElementById('qmFind').disabled`, 12000, 'daily limit relay ready');
+    await host.cdp.eval(`document.getElementById('qmFind').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmError').hidden && document.getElementById('qmErrorTitle').textContent === 'DAILY 1V1 LIMIT REACHED'`, 8000, 'daily limit error panel');
+    const dailyUi = await host.cdp.eval<{ title: string; text: string; retry: string; queueHidden: boolean; main: boolean; solo: boolean; phase: string; sr: string }>(`(() => {
+      const e = document.getElementById('qmError');
+      const link = (label) => Array.from(e.querySelectorAll('a')).some((a) => a.textContent === label && a.getAttribute('href') === '/');
+      const solo = Array.from(e.querySelectorAll('a')).some((a) => a.textContent === 'SAIL SOLO' && a.getAttribute('href') === '/duel');
+      return {
+        title: document.getElementById('qmErrorTitle').textContent,
+        text: document.getElementById('qmErrorText').textContent,
+        retry: document.getElementById('qmErrorRetry').textContent,
+        queueHidden: document.getElementById('qmQueue').hidden,
+        main: link('MAIN MENU'),
+        solo,
+        phase: window.__quickDebug ? window.__quickDebug.snapshot().phase : '',
+        sr: document.getElementById('qmSrStatus').textContent,
+      };
+    })()`);
+    check('daily_limit: clear title/copy + TRY AGAIN + MAIN MENU/SAIL SOLO, no queue', dailyUi.title === 'DAILY 1V1 LIMIT REACHED' && dailyUi.text === 'Free daily 1v1 plays are used up. Resets 00:00 UTC.' && dailyUi.retry === 'TRY AGAIN' && dailyUi.queueHidden === true && dailyUi.main && dailyUi.solo && dailyUi.phase === 'preflight' && dailyUi.sr === dailyUi.text, JSON.stringify(dailyUi));
+    mockStats = { ...defaultMockStats };
+
+    // 9a3 (Q3): queued race refine — preflight sees a slot left, lobby fails, fresh stats shows cap.
+    killBehavior = 'drain-queue';
+    mockFreshLimit = true;
+    mockStats = { ...defaultMockStats };
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+    await waitFor(host.cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'refine preflight');
+    await waitFor(host.cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay ready' && !document.getElementById('qmFind').disabled`, 12000, 'refine relay ready');
+    const freshResponsesBefore = netResponses.filter((r) => r.tab === 'host' && r.url.includes('/api/stats?fresh=1')).length;
+    await host.cdp.eval(`document.getElementById('qmFind').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmQueue').hidden`, 8000, 'refine queued');
+    await waitFor(host.cdp, `!document.getElementById('qmError').hidden && document.getElementById('qmErrorTitle').textContent === 'DAILY 1V1 LIMIT REACHED'`, 8000, 'refine daily limit');
+    const refineUi = await host.cdp.eval<{ title: string; text: string; retry: string; phase: string }>(`(() => ({ title: document.getElementById('qmErrorTitle').textContent, text: document.getElementById('qmErrorText').textContent, retry: document.getElementById('qmErrorRetry').textContent, phase: window.__quickDebug ? window.__quickDebug.snapshot().phase : '' }))()`);
+    const freshResponsesAfter = netResponses.filter((r) => r.tab === 'host' && r.url.includes('/api/stats?fresh=1') && r.status === 200).length;
+    check('daily_limit refine: lobby failure + fresh /api/stats -> DAILY 1V1 LIMIT REACHED', refineUi.title === 'DAILY 1V1 LIMIT REACHED' && refineUi.text === 'Free daily 1v1 plays are used up. Resets 00:00 UTC.' && refineUi.retry === 'TRY AGAIN' && refineUi.phase === 'preflight' && freshResponsesAfter > freshResponsesBefore, JSON.stringify({ refineUi, freshResponsesBefore, freshResponsesAfter }));
+    killBehavior = 'drain-race';
+    mockFreshLimit = false;
+    mockStats = { ...defaultMockStats };
+
+    // 9a4 (Q3): pair-time rejection close reason daily_limit maps directly without a stats probe.
+    killBehavior = 'daily-limit-close';
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+    await waitFor(host.cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'close-limit preflight');
+    await waitFor(host.cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay ready' && !document.getElementById('qmFind').disabled`, 12000, 'close-limit relay ready');
+    await host.cdp.eval(`document.getElementById('qmFind').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmError').hidden && document.getElementById('qmErrorTitle').textContent === 'DAILY 1V1 LIMIT REACHED'`, 8000, 'close-limit error panel');
+    const closeLimitUi = await host.cdp.eval<{ title: string; text: string; retry: string; phase: string; queueHidden: boolean }>(`(() => ({ title: document.getElementById('qmErrorTitle').textContent, text: document.getElementById('qmErrorText').textContent, retry: document.getElementById('qmErrorRetry').textContent, phase: window.__quickDebug ? window.__quickDebug.snapshot().phase : '', queueHidden: document.getElementById('qmQueue').hidden }))()`);
+    check('daily_limit close reason: pair-time 1012 daily_limit -> clear panel', closeLimitUi.title === 'DAILY 1V1 LIMIT REACHED' && closeLimitUi.text === 'Free daily 1v1 plays are used up. Resets 00:00 UTC.' && closeLimitUi.retry === 'TRY AGAIN' && closeLimitUi.phase === 'preflight' && closeLimitUi.queueHidden === true, JSON.stringify(closeLimitUi));
+    killBehavior = 'drain-race';
+
+    // 9b. Kill-switch + lifecycle lanes against the controllable mock relay.
     const navFresh = async (cdp: Cdp, label: string): Promise<void> => {
       await cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
       await waitFor(cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, label + ' preflight');
@@ -1989,7 +2079,98 @@ async function main(): Promise<void> {
     const fbRetry = await fb.cdp.eval<string>(`new URLSearchParams(location.search).get('retry') || ''`);
     check('fallback: no WebGL2 redirects to /mobile?reason=webgl2&retry=/quick', fbUrl === '/mobile?reason=webgl2&retry=%2Fquick' && fbRetry === '/quick', fbUrl);
 
-    check('console: no uncaught exceptions or console errors', browserErrors.length === 0, browserErrors.slice(0, 3).map((e) => `${e.tab}:${e.msg}`).join(' | '));
+    // 11 (Q3): Main Menu live stats panel — render, refresh, hidden-tab stop, request whitelist, limit, fallback.
+    mockStatsMode = 'ok';
+    mockStats = { ...defaultMockStats };
+    await setViewport(host.cdp, 1280, 720, false, 'menu stats viewport');
+    await host.cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: "window.__menuIntervals = []; (function(){ const si = window.setInterval.bind(window); window.setInterval = (fn, ms, ...a) => { if (ms === 30000) window.__menuIntervals.push(fn); return si(fn, ms, ...a); }; })();",
+    });
+    const menuStatsReqBefore = mockStatsRequests;
+    const menuNetBefore = netResponses.length;
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/` });
+    await waitFor(host.cdp, `document.readyState === 'complete' && document.getElementById('menu-stats') && !document.getElementById('menu-stats').hidden && document.getElementById('menu-stats-remaining').textContent === '63 / 100 1v1 plays left today'`, 15000, 'menu stats render');
+    const menuStatsUi = await host.cdp.eval<{ remaining: string; matches: string; active: string; waiting: string; fastest: string; fastestHidden: boolean; footnote: string; title: string; sw: number; cw: number }>(`(() => {
+      const q = (id) => document.getElementById(id);
+      return {
+        remaining: q('menu-stats-remaining').textContent,
+        matches: q('menu-stats-matches').textContent,
+        active: q('menu-stats-active').textContent,
+        waiting: q('menu-stats-waiting').textContent,
+        fastest: q('menu-stats-fastest').textContent,
+        fastestHidden: q('menu-stats-fastest').hidden,
+        footnote: q('menu-stats').querySelector('.menu-stats-note').textContent,
+        title: q('menu-stats-title').textContent,
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+      };
+    })()`);
+    check('menu stats: Today on the water renders all anonymous fields + footnote', menuStatsUi.title === 'Today on the water' && menuStatsUi.remaining === '63 / 100 1v1 plays left today' && menuStatsUi.matches === '37 duels today' && menuStatsUi.active === '4 sailing now' && menuStatsUi.waiting === '1 waiting to match' && menuStatsUi.fastest === 'Fastest 1v1 win today: 14.23s' && menuStatsUi.fastestHidden === false && menuStatsUi.footnote === 'Resets 00:00 UTC · anonymous totals' && menuStatsUi.sw <= menuStatsUi.cw + 1, JSON.stringify(menuStatsUi));
+    const menuNet = netResponses.slice(menuNetBefore);
+    check('menu stats: exactly one GET /api/stats to Worker on load', mockStatsRequests - menuStatsReqBefore === 1 && menuNet.filter((r) => r.url === `http://127.0.0.1:${mockDownPort}/api/stats` && r.status === 200).length === 1, JSON.stringify({ reqs: mockStatsRequests - menuStatsReqBefore, menuNet }));
+    mockStats = { ...defaultMockStats, matchesToday: 38, remainingToday: 62 };
+    const refreshReqBefore = mockStatsRequests;
+    await host.cdp.eval(`(() => { const f = (window.__menuIntervals || [])[window.__menuIntervals.length - 1]; if (f) f(); })()`);
+    await waitFor(host.cdp, `document.getElementById('menu-stats-remaining').textContent === '62 / 100 1v1 plays left today' && document.getElementById('menu-stats-matches').textContent === '38 duels today'`, 8000, 'menu stats refresh');
+    check('menu stats: 30s refresh callback refreshes visible panel', mockStatsRequests - refreshReqBefore === 1, JSON.stringify({ reqs: mockStatsRequests - refreshReqBefore }));
+    await host.cdp.eval(`(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); const f = (window.__menuIntervals || [])[window.__menuIntervals.length - 1]; if (f) f(); })()`);
+    await sleep(500);
+    const hiddenReqs = mockStatsRequests - refreshReqBefore;
+    await host.cdp.eval(`delete document.visibilityState`);
+    check('menu stats: refresh skips while tab hidden', hiddenReqs === 1, JSON.stringify({ hiddenReqs }));
+    mockStats = { ...defaultMockStats };
+    check('menu stats: no quick/duel/three/flag assets requested by menu', menuNet.every((r) => r.url.startsWith(downStaticOrigin) || r.url === `http://127.0.0.1:${mockDownPort}/api/stats`) && menuNet.every((r) => !/quickMain|duelMain|\/quick\b|\/flags\//.test(r.url)), JSON.stringify(menuNet.map((r) => r.url)));
+    for (const [vw, vh] of [[1280, 720], [844, 390], [568, 320], [390, 844]] as const) {
+      await setViewport(host.cdp, vw, vh, false, `menu stats layout ${vw}x${vh}`);
+      const lay = await host.cdp.eval<{ sw: number; cw: number; vw: number; vh: number; left: number; right: number; bottom: number; moreTop: number; footerTop: number; items: number }>(`(() => {
+        const s = document.getElementById('menu-stats').getBoundingClientRect();
+        const more = document.getElementById('menu-more').getBoundingClientRect();
+        const footer = document.querySelector('.menu-footer').getBoundingClientRect();
+        const items = ['menu-stats-remaining','menu-stats-matches','menu-stats-active','menu-stats-waiting','menu-stats-fastest'].filter((id) => { const r = document.getElementById(id).getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.right <= window.innerWidth + 1; }).length;
+        return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, vw: window.innerWidth, vh: window.innerHeight, left: s.left, right: s.right, bottom: s.bottom, moreTop: more.top, footerTop: footer.top, items };
+      })()`);
+      check(`menu stats layout ${vw}x${vh}: no horizontal overflow, card/footer not overlapped, all lines visible`, lay.sw <= lay.cw + 1 && lay.vw === vw && lay.vh === vh && lay.left >= -1 && lay.right <= vw + 1 && lay.moreTop >= lay.bottom - 1 && lay.footerTop >= lay.moreTop && lay.items === 5, JSON.stringify(lay));
+    }
+    await setViewport(host.cdp, 1280, 720, false, 'menu stats restore');
+    mockStats = { ...defaultMockStats, matchesToday: 100, remainingToday: 0, fastestWinMs: null };
+    const limitReqBefore = mockStatsRequests;
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/` });
+    await waitFor(host.cdp, `document.readyState === 'complete' && document.getElementById('menu-stats') && !document.getElementById('menu-stats').hidden && document.getElementById('menu-stats-remaining').textContent === 'Daily 1v1 limit reached · resets 00:00 UTC'`, 15000, 'menu stats limit');
+    const menuLimit = await host.cdp.eval<{ remaining: string; fastestHidden: boolean; limitClass: boolean }>(`(() => ({ remaining: document.getElementById('menu-stats-remaining').textContent, fastestHidden: document.getElementById('menu-stats-fastest').hidden, limitClass: document.getElementById('menu-stats-remaining').classList.contains('menu-stats-limit') }))()`);
+    check('menu stats: limit reached copy + hides fastest when null', menuLimit.remaining === 'Daily 1v1 limit reached · resets 00:00 UTC' && menuLimit.fastestHidden === true && menuLimit.limitClass === true && mockStatsRequests - limitReqBefore === 1, JSON.stringify(menuLimit));
+    const errorLaneStart = browserErrors.length;
+    mockStatsMode = 'error';
+    const errorReqBefore = mockStatsRequests;
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/` });
+    for (let i = 0; i < 60 && mockStatsRequests === errorReqBefore; i++) await sleep(100);
+    await waitFor(host.cdp, `document.readyState === 'complete' && !!document.getElementById('menu-settings-btn')`, 10000, 'menu error ready');
+    await sleep(500);
+    const errorState = await host.cdp.eval<{ hidden: boolean; slotHidden: boolean; slotH: number }>(`(() => { const s = document.getElementById('menu-stats-slot'); const r = s.getBoundingClientRect(); return { hidden: document.getElementById('menu-stats').hidden === true, slotHidden: s.hidden, slotH: r.height }; })()`);
+    check('menu stats: HTTP 503 hides panel, reserves slot height, no crash', errorState.hidden === true && errorState.slotHidden === false && errorState.slotH >= 150 && mockStatsRequests - errorReqBefore === 1, JSON.stringify({ errorState, reqs: mockStatsRequests - errorReqBefore }));
+    mockStatsMode = 'invalid';
+    const invalidReqBefore = mockStatsRequests;
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/` });
+    for (let i = 0; i < 60 && mockStatsRequests === invalidReqBefore; i++) await sleep(100);
+    await waitFor(host.cdp, `document.readyState === 'complete' && !!document.getElementById('menu-settings-btn')`, 10000, 'menu invalid ready');
+    await sleep(500);
+    const invalidHidden = await host.cdp.eval<boolean>(`document.getElementById('menu-stats').hidden === true`);
+    check('menu stats: invalid JSON shape hides panel, no crash', invalidHidden === true && mockStatsRequests - invalidReqBefore === 1, JSON.stringify({ hidden: invalidHidden, reqs: mockStatsRequests - invalidReqBefore }));
+    mockStatsMode = 'timeout';
+    const timeoutReqBefore = mockStatsRequests;
+    await host.cdp.send('Page.navigate', { url: `${downStaticOrigin}/` });
+    for (let i = 0; i < 60 && mockStatsRequests === timeoutReqBefore; i++) await sleep(100);
+    await waitFor(host.cdp, `document.readyState === 'complete' && !!document.getElementById('menu-settings-btn')`, 10000, 'menu timeout ready');
+    await sleep(5500);
+    const timeoutHidden = await host.cdp.eval<boolean>(`document.getElementById('menu-stats').hidden === true`);
+    check('menu stats: 5s timeout hides panel, no crash', timeoutHidden === true && mockStatsRequests - timeoutReqBefore === 1, JSON.stringify({ hidden: timeoutHidden, reqs: mockStatsRequests - timeoutReqBefore }));
+    mockStatsMode = 'ok';
+    mockStats = { ...defaultMockStats };
+
+    await sleep(200);
+    const preLaneErrors = browserErrors.slice(0, errorLaneStart);
+    const laneErrors = browserErrors.slice(errorLaneStart);
+    const nonStatsLaneErrors = laneErrors.filter((e) => !(e.msg.startsWith('log:') && e.msg.includes('/api/stats')));
+    check('console: no uncaught exceptions or console errors outside expected stats fallback log', preLaneErrors.length === 0 && nonStatsLaneErrors.length === 0, [...preLaneErrors, ...nonStatsLaneErrors].slice(0, 3).map((e) => `${e.tab}:${e.msg}`).join(' | '));
 
     results.status = 'pass';
   } catch (err) {

@@ -27,7 +27,8 @@ export type QuickErrorCode =
   | 'token_expired'
   | 'network'
   | 'busy'
-  | 'cooldown';
+  | 'cooldown'
+  | 'daily_limit';
 
 export type TimerId =
   | 'connect'

@@ -1,6 +1,7 @@
 // Browser-only transport: geo preflight, WebSocket lobby/room, build-time base URL.
 import { encodeTokenProtocols } from '../net/tokens.ts';
 import { normalizeRegion } from '../net/config.ts';
+import { parseStatsBody, type StatsSnapshot } from '../net/statsCore.ts';
 import type { MatchedMsg } from '../net/protocol.ts';
 
 export interface GeoInfo {
@@ -53,6 +54,20 @@ export async function probeGeo(): Promise<GeoInfo> {
     return parseGeoBody(await res.json());
   } catch {
     return { healthy: false, country: 'XX', mode: 'stop' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function probeStats(fresh = false, timeoutMs = 5000): Promise<StatsSnapshot | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(netBase() + '/api/stats' + (fresh ? '?fresh=1' : ''), { method: 'GET', cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
+    if (!res.ok) return null;
+    return parseStatsBody(await res.json());
+  } catch {
+    return null;
   } finally {
     clearTimeout(timer);
   }

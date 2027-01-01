@@ -15,6 +15,7 @@ head_sampling_rate = 0.1
 
 [vars]
 QUICK_MATCH_MODE = "stop"
+DAILY_MATCH_CAP = "100"
 
 [[durable_objects.bindings]]
 name = "LOBBY"
@@ -24,6 +25,14 @@ class_name = "Lobby"
 name = "RELAY"
 class_name = "Relay"
 
+[[durable_objects.bindings]]
+name = "STATS"
+class_name = "Stats"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Lobby", "Relay"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Stats"]
