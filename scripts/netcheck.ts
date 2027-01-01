@@ -65,11 +65,13 @@ import {
   reefsFromSeed,
   replayPrediction,
   type InputRecord,
+  type WireEvent,
 } from '../src/net/client.ts';
 import { computeClock, emptySnapBuffer, pushSnapshot, sampleTimeline, TICK_MS } from '../src/net/timeline.ts';
 import { makePvp, stepPvp } from '../src/sim/pvp.ts';
 import { ERROR_COPY, PEER_IDLE_TEXT, errorPanelTitle, errorRetryLabel, resultCopyLocal } from '../src/quick/copy.ts';
 import { parseGeoBody } from '../src/quick/transport.ts';
+import { enqueueFx, takeDueFx } from '../src/quick/fxQueue.ts';
 import {
   ACTIVE_TTL_MS,
   DEFAULT_DAILY_MATCH_CAP,
@@ -1779,7 +1781,7 @@ function resultSnapshot(): SessionState {
   const base = encodeSnapshot(makePvp(555), createInputTracker());
   const shipAt = (tick: number, x: number) => ({ ...base, tick, ships: [{ ...base.ships[0], x }, { ...base.ships[1], x: -x }] as [typeof base.ships[0], typeof base.ships[1]] });
   const shellAt = (tick: number, shells: typeof base.shells) => ({ ...base, tick, shells });
-  const shell = (x: number, owner: 0 | 1 = 0) => ({ x, y: 0, z: 0, vx: 0, vy: 0, vz: 0, owner, damage: 6, age: 0 });
+  const shell = (x: number, owner: 0 | 1 = 0, vx = 0) => ({ x, y: 0, z: 0, vx, vy: 0, vz: 0, owner, damage: 6, age: 0 });
 
   // ship interpolation mid-tick + extrapolation cap + outcome clamp
   let tb = emptySnapBuffer();
@@ -1797,15 +1799,15 @@ function resultSnapshot(): SessionState {
   tbAfter = pushSnapshot(tbAfter, shipAt(108, 8), 0);
   ok(computeClock(tbAfter, 1000, { winner: 'host', reason: 'surrender', tick: 102 }).renderTick <= 102, 'o4c: clock clamped when oldest snapshot is after outcome');
 
-  // shell interpolation, deterministic matching, unmatched new shell at its own position
+  // shell interpolation, deterministic matching; Q4 contract: unmatched new shell is back-extrapolated to the sample tick.
   let sb = emptySnapBuffer();
   sb = pushSnapshot(sb, shellAt(100, [shell(0), shell(0, 1)]), 0);
-  sb = pushSnapshot(sb, shellAt(104, [shell(4), shell(8, 1), shell(50, 1)]), 0);
+  sb = pushSnapshot(sb, shellAt(104, [shell(4), shell(8, 1), shell(50, 1, 60)]), 0);
   const sMid = sampleTimeline(sb, 102).shells;
   eq(sMid.length, 3, 'o4c: shells include matched + new unmatched');
   ok(sMid.some((sh) => Math.abs(sh.x - 2) < 1e-9 && sh.owner === 0), 'o4c: matched shell interpolated mid-tick');
   ok(sMid.some((sh) => Math.abs(sh.x - 4) < 1e-9 && sh.owner === 1), 'o4c: unmatched old shell interpolated to b position');
-  ok(sMid.some((sh) => sh.x === 50), 'o4c: brand-new shell starts at its own position (no backward extrapolation)');
+  ok(sMid.some((sh) => Math.abs(sh.x - 48) < 1e-9 && sh.vx === 60), 'o4c: brand-new moving shell back-extrapolated to current tick (Q4 contract)');
   eq(sampleTimeline(sb, 102).shells, sampleTimeline(sb, 102).shells, 'o4c: shell sampling deterministic');
   eq(sampleShellsDeterministic(sb), true, 'o4c: repeated shell matching stable');
 
@@ -1840,6 +1842,113 @@ function resultSnapshot(): SessionState {
   const rB = gs.onSnapshot({ ...base, tick: 104 }, 67);
   ok(rA.accepted && rB.accepted && rB.reconcile !== null && rB.reconcile.error < 0.05, 'o4c: steady prediction reconcile error below small threshold');
   eq(rB.reconcile?.action, 'none', 'o4c: steady prediction does not trigger blend');
+}
+
+// ---------- Q4: shell sampling order/velocity/back-extrap + guest FX queue ----------
+{
+  const sampleBase = encodeSnapshot(makePvp(777), createInputTracker());
+  const snapTick = (tick: number, shells: typeof sampleBase.shells) => ({ ...sampleBase, tick, shells });
+  const sh = (x: number, vx: number, owner: 0 | 1 = 0) => ({ x, y: 0, z: 0, vx, vy: 0, vz: 0, owner, damage: 6, age: 0 });
+  const sh3 = (x: number, y: number, z: number, vx: number, vy: number, vz: number, owner: 0 | 1 = 1, age = 2) => ({ x, y, z, vx, vy, vz, owner, damage: 6, age });
+
+  // Crossing shells meet at the same predicted position at b; only velocity separates them.
+  let cross = emptySnapBuffer();
+  cross = pushSnapshot(cross, snapTick(100, [sh(40, 150), sh(60, -150)]), 0);
+  cross = pushSnapshot(cross, snapTick(104, [sh(50, -150), sh(50, 150)]), 0);
+  const crossMid = sampleTimeline(cross, 102).shells;
+  eq(crossMid.length, 2, 'q4 timeline: crossing shells both matched');
+  eq(crossMid.map((s) => s.vx), [150, -150], 'q4 timeline: velocity-aware crossing pairing preserves a order');
+  eq(sampleTimeline(cross, 102).shells.map((s) => s.vx), [150, -150], 'q4 timeline: crossing shell matching deterministic');
+
+  // Match output order follows a (not match distance), matched count unchanged.
+  let order = emptySnapBuffer();
+  order = pushSnapshot(order, snapTick(100, [sh(0, 0), sh(100, 0)]), 0);
+  order = pushSnapshot(order, snapTick(104, [sh(10, 0), sh(100, 0)]), 0);
+  const orderMid = sampleTimeline(order, 102).shells;
+  eq(orderMid.map((s) => s.x), [5, 100], 'q4 timeline: matches returned in a order independent of distance');
+
+  // New unmatched shell at b is back-extrapolated on x/y/z to the current alpha tick, appended after matched shells.
+  let fresh = emptySnapBuffer();
+  fresh = pushSnapshot(fresh, snapTick(100, [sh(0, 0)]), 0);
+  fresh = pushSnapshot(fresh, snapTick(104, [sh(4, 0), sh3(50, 20, 10, 60, -30, 12)]), 0);
+  const beforeRaw = JSON.stringify(fresh.snaps);
+  const freshMid = sampleTimeline(fresh, 102).shells;
+  eq(freshMid.length, 2, 'q4 timeline: matched then unmatched output length');
+  eq(freshMid.map((s) => s.owner), [0, 1], 'q4 timeline: unmatched b appended after matched shells');
+  ok(Math.abs(freshMid[0]!.x - 2) < 1e-9, 'q4 timeline: matched shell interpolated before unmatched');
+  const newShellMid = freshMid[1]!;
+  ok(Math.abs(newShellMid.x - 48) < 1e-9 && Math.abs(newShellMid.y - 21) < 1e-9 && Math.abs(newShellMid.z - 9.6) < 1e-9, 'q4 timeline: unmatched b shell back-extrapolated on x/y/z at alpha (x - v*back)');
+  ok(newShellMid.vx === 60 && newShellMid.vy === -30 && newShellMid.vz === 12, 'q4 timeline: unmatched shell keeps velocity');
+  ok(Math.abs(newShellMid.age - (2 - 1 / 30)) < 1e-9, 'q4 timeline: unmatched shell age back-extrapolated');
+  ok(newShellMid.x < 50, 'q4 timeline: new shell appears before its future b position (no future jump)');
+  const freshEnd = sampleTimeline(fresh, 104).shells.find((s) => s.owner === 1);
+  ok(!!freshEnd && Math.abs(freshEnd.x - 50) < 1e-9 && Math.abs(freshEnd.y - 20) < 1e-9 && Math.abs(freshEnd.z - 10) < 1e-9, 'q4 timeline: latest-tick unmatched shell equals b');
+  eq(JSON.stringify(fresh.snaps), beforeRaw, 'q4 timeline: sampling does not mutate snapshots');
+  eq(sampleTimeline(fresh, 102).shells, freshMid, 'q4 timeline: back-extrap sampling deterministic');
+
+  // Interior alpha=1 branch (three snapshots, sample on the middle pair's b tick).
+  let interior = emptySnapBuffer();
+  interior = pushSnapshot(interior, snapTick(100, [sh(0, 0)]), 0);
+  interior = pushSnapshot(interior, snapTick(104, [sh(4, 0), sh3(50, 20, 10, 60, -30, 12)]), 0);
+  interior = pushSnapshot(interior, snapTick(108, [sh(8, 0)]), 0);
+  const atAlphaOne = sampleTimeline(interior, 104).shells;
+  const alphaOneNew = atAlphaOne.find((s) => s.owner === 1);
+  ok(!!alphaOneNew && alphaOneNew.x === 50 && alphaOneNew.y === 20 && alphaOneNew.z === 10, 'q4 timeline: interior alpha=1 back-extrap equals b exactly');
+  eq(atAlphaOne.filter((s) => s.owner === 0).map((s) => s.x), [4], 'q4 timeline: interior alpha=1 matched shell equals b');
+
+  // Active pair span + 3-snapshot eviction.
+  let roll = emptySnapBuffer();
+  roll = pushSnapshot(roll, snapTick(100, [sh(0, 10)]), 0);
+  roll = pushSnapshot(roll, snapTick(104, [sh(4, 10)]), 0);
+  roll = pushSnapshot(roll, snapTick(108, [sh(8, 10), sh(80, 20, 1)]), 0);
+  const rollMid = sampleTimeline(roll, 106).shells;
+  eq(rollMid.length, 2, 'q4 timeline: roll buffer keeps matched + unmatched shells');
+  ok(rollMid.some((s) => Math.abs(s.x - 6) < 1e-9) && rollMid.some((s) => Math.abs(s.x - (80 - 20 * 0.5 * (4 / 60))) < 1e-9), 'q4 timeline: back-extrap uses active snapshot pair span');
+  const evict = pushSnapshot(roll, snapTick(112, [sh(12, 10)]), 0);
+  eq(evict.snaps.length, 3, 'q4 timeline: buffer keeps max 3 snapshots');
+  eq(evict.snaps.map((s) => s.tick), [104, 108, 112], 'q4 timeline: buffer evicts oldest snapshot');
+  eq(sampleTimeline(evict, 102).shells.map((s) => s.x), [4], 'q4 timeline: sampling before evicted oldest holds oldest remaining snapshot');
+}
+
+// ---------- Q4: guest FX queue pure helper ----------
+{
+  const mkEv = (tick: number): WireEvent => ({ k: 'fired', tick, slot: 1, side: 1, x: 0, y: 30, z: 0, double: false });
+  let q = enqueueFx([], mkEv(100), 1000);
+  q = enqueueFx(q, mkEv(104), 1010);
+  eq(q.map((i) => i.tick), [100, 104], 'q4 fxQueue: enqueue keeps order + tick');
+  eq(q.map((i) => i.at), [1000, 1010], 'q4 fxQueue: enqueue stores wall-clock at');
+  eq(takeDueFx(q, 99, 1020).due.map((e) => e.tick), [], 'q4 fxQueue: future tick not due before maxWait');
+  const tickDue = takeDueFx(q, 100, 1020);
+  eq(tickDue.due.map((e) => e.tick), [100], 'q4 fxQueue: tick <= renderTick due released');
+  eq(tickDue.rest.map((i) => i.tick), [104], 'q4 fxQueue: future tick kept in rest');
+  eq(q.map((i) => i.tick), [100, 104], 'q4 fxQueue: takeDueFx does not mutate input queue');
+
+  const stalled = enqueueFx([], mkEv(10000), 2000);
+  eq(takeDueFx(stalled, 50, 2749).due.length, 0, 'q4 fxQueue: wall-clock not due before 750ms');
+  const expired = takeDueFx(stalled, 50, 2750);
+  eq(expired.due.map((e) => e.tick), [10000], 'q4 fxQueue: wall-clock fallback releases at 750ms');
+  eq(expired.rest.length, 0, 'q4 fxQueue: expired entry removed from rest');
+
+  let cap: ReturnType<typeof enqueueFx> = [];
+  for (let i = 0; i <= 130; i++) cap = enqueueFx(cap, mkEv(i), i);
+  eq(cap.length, 128, 'q4 fxQueue: cap defaults to 128 entries');
+  eq([cap[0]!.tick, cap[cap.length - 1]!.tick], [3, 130], 'q4 fxQueue: overflow drops oldest, keeps newest');
+  let small: ReturnType<typeof enqueueFx> = [];
+  for (let i = 1; i <= 3; i++) small = enqueueFx(small, mkEv(i), 0, 2);
+  eq(small.map((i) => i.tick), [2, 3], 'q4 fxQueue: custom maxLen drops oldest');
+
+  const mixed = enqueueFx(enqueueFx(enqueueFx([], mkEv(10), 0), mkEv(100), 500), mkEv(20), 100);
+  const mixDue = takeDueFx(mixed, 20, 800);
+  eq(mixDue.due.map((e) => e.tick), [10, 20], 'q4 fxQueue: mixed tick + wall-clock due in order');
+  eq(mixDue.rest.map((i) => i.tick), [100], 'q4 fxQueue: unexpired future entry stays in rest');
+
+  let nanCap: ReturnType<typeof enqueueFx> = [];
+  for (let i = 0; i < 130; i++) nanCap = enqueueFx(nanCap, mkEv(i), 0, NaN);
+  eq(nanCap.length, 128, 'q4 fxQueue: NaN maxLen falls back to 128 cap');
+  eq([nanCap[0]!.tick, nanCap[nanCap.length - 1]!.tick], [2, 129], 'q4 fxQueue: NaN maxLen keeps newest entries');
+  const nanWait = enqueueFx([], mkEv(100), 0);
+  eq(takeDueFx(nanWait, 0, 749, NaN).due.length, 0, 'q4 fxQueue: NaN maxWait falls back to 750ms (not due at 749)');
+  eq(takeDueFx(nanWait, 0, 750, NaN).due.map((e) => e.tick), [100], 'q4 fxQueue: NaN maxWait expires at 750ms');
 }
 
 

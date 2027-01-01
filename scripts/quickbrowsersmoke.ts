@@ -298,6 +298,48 @@ async function waitStableFraming(cdp: Cdp, prevResize: number, label: string): P
   await cdp.eval(`(() => { clearInterval(window.__framingSampler); window.__framingSampler = 0; })()`);
 }
 
+interface HudLayoutProbe {
+  hidden: boolean; justify: string; vw: number; vh: number;
+  topBottom: number; shipsTop: number; shipsBottom: number; shipsLeft: number; shipsRight: number; shipsCenterY: number;
+  bottomTop: number; touchTop: number | null; touchH: number; hintTop: number | null; sw: number; cw: number;
+}
+async function hudLayoutProbe(cdp: Cdp): Promise<HudLayoutProbe> {
+  return cdp.eval<HudLayoutProbe>(`(() => {
+    const rect = (el) => el.getBoundingClientRect();
+    const hud = document.getElementById('quickHud');
+    const top = rect(document.querySelector('.qm-hud-top'));
+    const ships = rect(document.querySelector('.qm-hud-ships'));
+    const bottom = rect(document.querySelector('.qm-hud-bottom'));
+    const touch = document.getElementById('qmTouch');
+    const touchRect = touch && !touch.hidden && getComputedStyle(touch).display !== 'none' ? rect(touch) : null;
+    const hint = document.getElementById('qmHint');
+    const hintRect = hint && !hint.hidden && getComputedStyle(hint).display !== 'none' ? rect(hint) : null;
+    return {
+      hidden: hud.hidden,
+      justify: getComputedStyle(hud).justifyContent,
+      vw: innerWidth, vh: innerHeight,
+      topBottom: top.bottom,
+      shipsTop: ships.top, shipsBottom: ships.bottom, shipsLeft: ships.left, shipsRight: ships.right,
+      shipsCenterY: (ships.top + ships.bottom) / 2,
+      bottomTop: bottom.top,
+      touchTop: touchRect ? touchRect.top : null,
+      touchH: touchRect ? touchRect.height : 0,
+      hintTop: hintRect ? hintRect.top : null,
+      sw: document.documentElement.scrollWidth,
+      cw: document.documentElement.clientWidth,
+    };
+  })()`);
+}
+function checkHudLayout(label: string, p: HudLayoutProbe, touchExpected: boolean): void {
+  const upper = p.shipsCenterY < p.vh / 2 - 8;
+  const gapOk = p.shipsTop >= p.topBottom - 0.5 && p.shipsTop - p.topBottom <= 16;
+  const inView = p.shipsLeft >= 0 && p.shipsRight <= p.vw + 0.5 && p.shipsTop >= 0 && p.shipsBottom < p.bottomTop;
+  const lowerTop = touchExpected ? p.touchTop : p.hintTop;
+  const belowOk = lowerTop === null || lowerTop >= p.shipsBottom - 0.5;
+  const touchOk = !touchExpected || (p.touchTop !== null && p.touchH >= 44);
+  check(`Q4 HUD ${label}: ships bar top-aligned under top bar, center band free, bottom anchored, no overflow`, !p.hidden && upper && gapOk && inView && belowOk && touchOk && p.sw <= p.cw && p.justify !== 'space-between', JSON.stringify(p));
+}
+
 async function main(): Promise<void> {
   mkdirSync(OUT_DIR, { recursive: true });
   mkdirSync(MN1_OUT_DIR, { recursive: true });
@@ -471,8 +513,10 @@ async function main(): Promise<void> {
     let mockPeerHost = 'US';
     let mockPeerGuest = 'VN';
     let killBehavior = 'drain-race' as 'stop-queue' | 'drain-queue' | 'stop-race' | 'drain-race' | 'daily-limit-close';
+    let dropHostSnaps = false;
+    let mockGuestInputLog: Record<string, unknown>[] | null = null;
     const lobbyMockWs: MockWs[] = [];
-    const mockRooms: Map<string, { sockets: MockWs[]; peers: Map<MockWs, MockWs> }> = new Map();
+    const mockRooms: Map<string, { sockets: MockWs[]; peers: Map<MockWs, MockWs>; guest?: MockWs; host?: MockWs; lastHostSnap?: string }> = new Map();
     const wsSendFrame = (socket: Socket, opcode: number, payload: Buffer): void => {
       if (socket.destroyed) return;
       const len = payload.length;
@@ -563,6 +607,16 @@ async function main(): Promise<void> {
         } else if (url.pathname === '/ws/room') {
           const roomId = url.searchParams.get('room') ?? '';
           const room = mockRooms.get(roomId);
+          if (room) {
+            if (msg.t === 'in') {
+              room.guest = ws;
+              if (mockGuestInputLog) mockGuestInputLog.push({ seq: msg.seq, fire: msg.fire, fireSeq: msg.fireSeq });
+            } else if (msg.t === 'snap') {
+              room.host = ws;
+              room.lastHostSnap = text;
+              if (dropHostSnaps) return;
+            }
+          }
           const peer = room?.peers.get(ws);
           if (peer && !peer.closed) peer.sendText(text);
         }
@@ -599,7 +653,7 @@ async function main(): Promise<void> {
       if (url.pathname === '/ws/lobby') lobbyMockWs.push(ws);
       if (url.pathname === '/ws/room') {
         const roomId = url.searchParams.get('room') ?? '';
-        const room = mockRooms.get(roomId) ?? { sockets: [] as MockWs[], peers: new Map<MockWs, MockWs>() };
+        const room = mockRooms.get(roomId) ?? { sockets: [] as MockWs[], peers: new Map<MockWs, MockWs>(), guest: undefined, host: undefined, lastHostSnap: undefined };
         mockRooms.set(roomId, room);
         if (room.sockets.length < 2) {
           room.sockets.push(ws);
@@ -843,6 +897,7 @@ async function main(): Promise<void> {
     // Q1: pill hidden before a match; observer captures matched label + announce copy.
     const q1PrePill = await host.cdp.eval<{ hidden: boolean; debugPill: boolean }>(`(() => { const p = document.getElementById('qmRivalPill'); return { hidden: p.hidden, debugPill: window.__quickDebug.snapshot().identity.pillVisible }; })()`);
     check('Q1 pill: hidden at preflight', q1PrePill.hidden === true && q1PrePill.debugPill === false, JSON.stringify(q1PrePill));
+    const relayPillPreflight = await host.cdp.eval<boolean>(`document.getElementById('qmPill').hidden === true`);
     await host.cdp.eval(`(() => {
       window.__q1Seen = { matched: [], sr: [] };
       const m = document.getElementById('qmMatched');
@@ -866,18 +921,25 @@ async function main(): Promise<void> {
       return !document.getElementById('quickHud').hidden && ids.every((id) => document.getElementById(id).hidden);
     })()`;
     await waitFor(host.cdp, `!document.getElementById('qmCountdown').hidden || (${racingExpr})`, 30000, 'host countdown or racing');
-    const countdownInert = await host.cdp.eval<{ count: boolean; inert: boolean; canvasInert: boolean; active: string | null; pillHidden: boolean }>(`(() => ({
+    const countdownInert = await host.cdp.eval<{ count: boolean; inert: boolean; canvasInert: boolean; active: string | null; pillHidden: boolean; relayPillHidden: boolean }>(`(() => ({
       count: !document.getElementById('qmCountdown').hidden,
       inert: document.getElementById('quickHud').inert === true,
       canvasInert: document.getElementById('quickCanvas').inert === true,
       active: document.activeElement ? document.activeElement.id : null,
       pillHidden: document.getElementById('qmRivalPill').hidden,
+      relayPillHidden: document.getElementById('qmPill').hidden,
     }))()`);
     if (countdownInert.count) check('a11y: countdown makes HUD/canvas inert + focuses dialog title', countdownInert.inert && countdownInert.canvasInert && countdownInert.active === 'qmCountdownTitle', JSON.stringify(countdownInert));
     if (countdownInert.count) check('Q1 pill: hidden during countdown', countdownInert.pillHidden === true, JSON.stringify(countdownInert));
+    if (countdownInert.count) check('Q4 pill: relay status pill hidden during countdown', countdownInert.relayPillHidden === true, JSON.stringify(countdownInert));
     await waitFor(host.cdp, racingExpr, 30000, 'host racing');
     await waitFor(guest.cdp, racingExpr, 12000, 'guest racing');
     check('flow: both clients reached racing through local Worker relay', true);
+    check('Q4 pill: relay status pill hidden at preflight', relayPillPreflight === true);
+    const hudHost720 = await hudLayoutProbe(host.cdp);
+    checkHudLayout('desktop 1280x720', hudHost720, false);
+    const hudGuest390 = await hudLayoutProbe(guest.cdp);
+    checkHudLayout('mobile 844x390', hudGuest390, true);
 
     // Racing debug: audio/quality/reduced-motion/input/framing wiring visible read-only.
     const raceDebug = await host.cdp.eval<{ audio: string; audioVolume: number; audioMuted: boolean; quality: string | null; reducedMotion: boolean; pill: string; away: boolean; visible: boolean; input: { throttle: number; rudder: number; slow: boolean }; framing: { aspect: number; fov: number; maxDuelAspect: number | null; horizontalSpanFactor: number; verticalSpanFactor: number; resizeCount: number; ships: { visible: boolean }[]; layout: { canvas: { clientWidth: number; clientHeight: number } } } | null }>(`(() => {
@@ -1059,6 +1121,16 @@ async function main(): Promise<void> {
     await keyTap(host.cdp, ' ', 'Space', 32);
     await waitFor(host.cdp, `window.__quickDebug.snapshot().input.fireEdges === ${fireBeforeSpace + 1} && window.__quickDebug.snapshot().input.lastFire === 'tap'`, 2000, 'Space on body fires');
     check('keyboard guard: Space on body fires (no Leave confirm)', (await host.cdp.eval<boolean>(`document.getElementById('qmLeaveConfirm').hidden`)) === true);
+    // Q4: F/G auto-repeat ignored (one edge per key press).
+    const rep = await host.cdp.eval<{ before: number; after: number }>(`(() => {
+      const before = window.__quickDebug.snapshot().input.fireEdges;
+      const kd = (code, key, repeat) => window.dispatchEvent(new KeyboardEvent('keydown', { code, key, repeat, bubbles: true, cancelable: true }));
+      const ku = (code, key) => window.dispatchEvent(new KeyboardEvent('keyup', { code, key, bubbles: true }));
+      kd('KeyF', 'f', false); kd('KeyF', 'f', true); ku('KeyF', 'f');
+      kd('KeyG', 'g', false); kd('KeyG', 'g', true); ku('KeyG', 'g');
+      return { before, after: window.__quickDebug.snapshot().input.fireEdges };
+    })()`);
+    check('Q4 input: F/G auto-repeat ignored (one edge each)', rep.after === rep.before + 2, JSON.stringify(rep));
     // Text entry guard: typing W/Space/F/G in an input must not drive/fire.
     const textGuard = await host.cdp.eval<{ fireEdges: number; ok: boolean; detail: string }>(`(() => {
       const inp = document.createElement('input');
@@ -1120,12 +1192,50 @@ async function main(): Promise<void> {
     check('input: guest input accepted by host', hostInputs > 0, String(hostInputs));
     await host.cdp.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW', bubbles: true }))`);
     await guest.cdp.eval(`window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 11, pointerType: 'touch', isPrimary: true, buttons: 0, bubbles: true }))`);
-    const liveHud = await host.cdp.eval<string>(`document.getElementById('qmPill').textContent`);
-    check('racing: host pill Live via relay', liveHud === 'Live via relay', liveHud);
+    const liveHud = await host.cdp.eval<{ text: string; hidden: boolean }>(`(() => { const p = document.getElementById('qmPill'); return { text: p.textContent, hidden: p.hidden }; })()`);
+    check('racing: host pill Live via relay', liveHud.text === 'Live via relay' && liveHud.hidden === false, JSON.stringify(liveHud));
 
     // fire via keyboard/AT click (detail 0) is queued without throwing
     const fireClicks = await guest.cdp.eval<number>(`(() => { const b = document.querySelector('[data-qc="fire"]'); b.click(); return b.getAttribute('aria-pressed') === null ? 1 : 0; })()`);
     check('input: AT click on fire control accepted', fireClicks === 1, String(fireClicks));
+    // Q4 input dedupe: pointerdown + detail-0 click on the same button = 1 edge; programmatic click on another button = 1.
+    const fireDedupe = await guest.cdp.eval<{ before: number; afterPointerClick: number; afterAtDbl: number }>(`(() => {
+      const fire = document.querySelector('[data-qc="fire"]');
+      const dbl = document.querySelector('[data-qc="dbl"]');
+      const before = window.__quickDebug.snapshot().input.fireEdges;
+      fire.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 301, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 301, pointerType: 'touch', bubbles: true }));
+      fire.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true, cancelable: true }));
+      const afterPointerClick = window.__quickDebug.snapshot().input.fireEdges;
+      dbl.click();
+      return { before, afterPointerClick, afterAtDbl: window.__quickDebug.snapshot().input.fireEdges };
+    })()`);
+    check('Q4 input: pointerdown + click(detail 0) queues one edge; AT click on fresh button queues one', fireDedupe.afterPointerClick === fireDedupe.before + 1 && fireDedupe.afterAtDbl === fireDedupe.before + 2, JSON.stringify(fireDedupe));
+    // Held Enter / Space on focused FIRE queues exactly one edge (key repeat + native click suppressed).
+    const keyFireBefore = fireDedupe.afterAtDbl;
+    await guest.cdp.eval(`document.querySelector('[data-qc="fire"]').focus()`);
+    await keyEvent(guest.cdp, 'keyDown', 'Enter', 'Enter', 13, { text: '\r', unmodifiedText: '\r' });
+    await guest.cdp.eval(`document.querySelector('[data-qc="fire"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', repeat: true, bubbles: true, cancelable: true }))`);
+    await keyEvent(guest.cdp, 'keyUp', 'Enter', 'Enter', 13, { text: '\r', unmodifiedText: '\r' });
+    await sleep(80);
+    const keyFireAfterEnter = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
+    await keyEvent(guest.cdp, 'keyDown', ' ', 'Space', 32);
+    await guest.cdp.eval(`document.querySelector('[data-qc="fire"]').dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', repeat: true, bubbles: true, cancelable: true }))`);
+    await keyEvent(guest.cdp, 'keyUp', ' ', 'Space', 32);
+    await sleep(80);
+    const keyFireAfterSpace = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
+    await guest.cdp.eval(`document.activeElement && document.activeElement.blur()`);
+    check('Q4 input: held Enter/Space on focused FIRE queue once each (repeat/native click suppressed)', keyFireAfterEnter === keyFireBefore + 1 && keyFireAfterSpace === keyFireBefore + 2, JSON.stringify({ keyFireBefore, keyFireAfterEnter, keyFireAfterSpace }));
+    const modFire = await guest.cdp.eval<{ before: number; after: number }>(`(() => {
+      const b = document.querySelector('[data-qc="fire"]');
+      const before = window.__quickDebug.snapshot().input.fireEdges;
+      b.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+      b.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', metaKey: true, bubbles: true, cancelable: true }));
+      b.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', altKey: true, bubbles: true, cancelable: true }));
+      document.querySelector('[data-qc="dbl"]').dispatchEvent(new MouseEvent('click', { detail: 0, ctrlKey: true, bubbles: true, cancelable: true }));
+      return { before, after: window.__quickDebug.snapshot().input.fireEdges };
+    })()`);
+    check('Q4 input: Ctrl/Meta/Alt + Enter/Space on focused FIRE do not queue fire', modFire.after === modFire.before, JSON.stringify(modFire));
 
     // mobile racing geometry (settled by waitFor on resize + elementFromPoint hit test)
     await waitFor(guest.cdp, `(() => { const b = document.querySelector('[data-qc="fire"]').getBoundingClientRect(); const el = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return b.width >= 44 && el === document.querySelector('[data-qc="fire"]'); })()`, 4000, 'guest touch target visible');
@@ -1374,6 +1484,32 @@ async function main(): Promise<void> {
       const q1CompactIdentity = await guest.cdp.eval<{ rivalCallsign: string }>(`window.__quickDebug.snapshot().identity`);
       check(`touch layout ${vw}x${vh}: six targets >=44, gap>=8, in view, hit-testable, no HUD overlap/overflow`, compact.btns.length === 6 && compact.btns.every((b) => b.minDim >= 44 && b.inView && b.hit && !b.overlapLeave && !b.overlapTop && !b.overlapShips) && !compact.pairOverlap && compact.gapsOk && compact.sw <= compact.cw && compact.touchInView, JSON.stringify(compact));
       check(`Q1 pill ${vw}x${vh}: visible/in-view/no HUD/touch overlap/pointer-none + flag + callsign + touch visible`, !compact.pill.hidden && compact.pill.inView && !compact.pill.overlapLeave && !compact.pill.overlapTop && !compact.pill.overlapShips && !compact.pill.overlapTouch && !compact.pill.overlapHint && compact.pill.touchVisible && compact.pill.pointer === 'none' && !compact.pill.flagHidden && compact.pill.flagPainted > 20 && compact.pill.text.includes(q1CompactIdentity.rivalCallsign) && compact.pill.text.includes('approx.'), JSON.stringify(compact.pill));
+      const hudCompact = await hudLayoutProbe(guest.cdp);
+      checkHudLayout(`mobile ${vw}x${vh}`, hudCompact, true);
+      const pillStable = await guest.cdp.eval<{ hidden: boolean; inView: boolean; overlap: boolean; flagW: number; h: number }[]>(`new Promise((resolve) => {
+        const out = [];
+        const rect = (el) => el.getBoundingClientRect();
+        const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+        const tick = () => {
+          const p = document.getElementById('qmRivalPill');
+          const r = rect(p);
+          const s = rect(document.querySelector('.qm-hud-ships'));
+          const t = rect(document.getElementById('qmTouch'));
+          const top = rect(document.querySelector('.qm-hud-top'));
+          const flag = document.getElementById('qmRivalPillFlag');
+          out.push({
+            hidden: p.hidden,
+            inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+            overlap: inter(r, s) || inter(r, t) || inter(r, top),
+            flagW: flag.offsetWidth,
+            h: Math.round(r.height),
+          });
+          if (out.length >= 20) resolve(out);
+          else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      })`);
+      check(`Q4 rival pill ${vw}x${vh}: visible/stable across 20 frames (no hide/show flicker, no overlap, size cache refreshed)`, pillStable.length === 20 && pillStable.every((x) => !x.hidden && x.inView && !x.overlap && x.flagW === 13 && x.h > 0), JSON.stringify(pillStable.slice(0, 3)));
       if (vw === 640 && vh === 280) {
         await guest.cdp.eval(`(() => { const sheet = Array.from(document.styleSheets).find((s) => { try { return Array.from(s.cssRules).some((r) => r.selectorText === '#quickHud'); } catch { return false; } }); if (!sheet) return false; const idx = sheet.cssRules.length; sheet.insertRule('#quickHud{padding-bottom:21px !important}', idx); window.__q1SafeRule = { sheet, idx }; window.dispatchEvent(new Event('resize')); return true; })()`);
         await waitFor(guest.cdp, `(() => { const p = document.getElementById('qmRivalPill'); if (p.hidden) return false; const r = p.getBoundingClientRect(); const s = document.querySelector('.qm-hud-ships').getBoundingClientRect(); const t = document.getElementById('qmTouch').getBoundingClientRect(); const top = document.querySelector('.qm-hud-top').getBoundingClientRect(); const leave = document.getElementById('qmLeave').getBoundingClientRect(); const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && !inter(r, s) && !inter(r, t) && !inter(r, top) && !inter(r, leave); })()`, 2500, 'Q1 pill safe-area 21px layout 640x280');
@@ -1436,6 +1572,8 @@ async function main(): Promise<void> {
     check('result: rival callsign + approx region label (stored before creds clear)', rv.text.includes(idHost.rivalCallsign) && /^Rival · [A-Z][a-z]+ [A-Z][a-z]+ \d{2} · approx\. /.test(rv.text), rv.text);
     const guestPillHidden = await guest.cdp.eval<boolean>(`document.getElementById('qmRivalPill').hidden`);
     check('Q1 pill: hidden on result both clients', rv.pillHidden === true && guestPillHidden === true, JSON.stringify({ h: rv.pillHidden, g: guestPillHidden }));
+    const resultHud = await guest.cdp.eval<{ hudHidden: boolean; touchW: number; touchH: number; relayPillHidden: boolean }>(`(() => { const hud = document.getElementById('quickHud'); const tr = document.getElementById('qmTouch').getBoundingClientRect(); return { hudHidden: hud.hidden, touchW: tr.width, touchH: tr.height, relayPillHidden: document.getElementById('qmPill').hidden }; })()`);
+    check('Q4 result: HUD hidden, touch cluster not rendered under result overlay, relay pill hidden', resultHud.hudHidden === true && resultHud.touchW === 0 && resultHud.touchH === 0 && resultHud.relayPillHidden === true, JSON.stringify(resultHud));
     const seedTxt = await host.cdp.eval<string>(`document.getElementById('qmResultSeed').textContent`);
     const resultMenu = await host.cdp.eval<{ href: string | null; text: string; visible: boolean; hit: boolean; inView: boolean; sw: number; cw: number; focusable: boolean }>(`(() => {
       const a = Array.from(document.querySelectorAll('#qmResult a')).find((x) => x.textContent === 'MAIN MENU');
@@ -1558,7 +1696,8 @@ async function main(): Promise<void> {
     await waitFor(host.cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay ready' && !document.getElementById('qmFind').disabled`, 12000, 'daily limit relay ready');
     await host.cdp.eval(`document.getElementById('qmFind').click()`);
     await waitFor(host.cdp, `!document.getElementById('qmError').hidden && document.getElementById('qmErrorTitle').textContent === 'DAILY 1V1 LIMIT REACHED'`, 8000, 'daily limit error panel');
-    const dailyUi = await host.cdp.eval<{ title: string; text: string; retry: string; queueHidden: boolean; main: boolean; solo: boolean; phase: string; sr: string }>(`(() => {
+    await waitFor(host.cdp, `document.getElementById('qmSrStatus').textContent === 'Free daily 1v1 plays are used up. Resets 00:00 UTC.'`, 2000, 'daily limit announce');
+    const dailyUi = await host.cdp.eval<{ title: string; text: string; retry: string; queueHidden: boolean; main: boolean; solo: boolean; phase: string; sr: string; toastHidden: boolean }>(`(() => {
       const e = document.getElementById('qmError');
       const link = (label) => Array.from(e.querySelectorAll('a')).some((a) => a.textContent === label && a.getAttribute('href') === '/');
       const solo = Array.from(e.querySelectorAll('a')).some((a) => a.textContent === 'SAIL SOLO' && a.getAttribute('href') === '/duel');
@@ -1571,9 +1710,10 @@ async function main(): Promise<void> {
         solo,
         phase: window.__quickDebug ? window.__quickDebug.snapshot().phase : '',
         sr: document.getElementById('qmSrStatus').textContent,
+        toastHidden: document.getElementById('qmToast').hidden,
       };
     })()`);
-    check('daily_limit: clear title/copy + TRY AGAIN + MAIN MENU/SAIL SOLO, no queue', dailyUi.title === 'DAILY 1V1 LIMIT REACHED' && dailyUi.text === 'Free daily 1v1 plays are used up. Resets 00:00 UTC.' && dailyUi.retry === 'TRY AGAIN' && dailyUi.queueHidden === true && dailyUi.main && dailyUi.solo && dailyUi.phase === 'preflight' && dailyUi.sr === dailyUi.text, JSON.stringify(dailyUi));
+    check('daily_limit: clear title/copy + TRY AGAIN + MAIN MENU/SAIL SOLO, no queue, no duplicate toast', dailyUi.title === 'DAILY 1V1 LIMIT REACHED' && dailyUi.text === 'Free daily 1v1 plays are used up. Resets 00:00 UTC.' && dailyUi.retry === 'TRY AGAIN' && dailyUi.queueHidden === true && dailyUi.main && dailyUi.solo && dailyUi.phase === 'preflight' && dailyUi.sr === dailyUi.text && dailyUi.toastHidden === true, JSON.stringify(dailyUi));
     mockStats = { ...defaultMockStats };
 
     // 9a3 (Q3): queued race refine — preflight sees a slot left, lobby fails, fresh stats shows cap.
@@ -1614,6 +1754,8 @@ async function main(): Promise<void> {
     const startPair = async (): Promise<void> => {
       lobbyMockWs.length = 0;
       mockRooms.clear();
+      dropHostSnaps = false;
+      mockGuestInputLog = null;
       await host.cdp.eval(`document.getElementById('qmFind').click()`);
       await guest.cdp.eval(`document.getElementById('qmFind').click()`);
       await waitFor(host.cdp, `!document.getElementById('qmQueue').hidden`, 8000, 'mock host queued');
@@ -1694,6 +1836,28 @@ async function main(): Promise<void> {
     await guest.cdp.eval(`window.dispatchEvent(new Event('blur'))`);
     const warnT0 = Date.now();
     await waitFor(guest.cdp, `!document.getElementById('qmToast').hidden && document.getElementById('qmToast').textContent.includes('Focus lost')`, 2500, 'blur warning toast');
+    const toastProbe = async (): Promise<{ role: string | null; live: string | null; ariaHidden: string | null; z: number; overlapTouch: boolean; inView: boolean; visible: boolean; text: string; sr: string }> => guest.cdp.eval(`(() => {
+      const t = document.getElementById('qmToast');
+      const r = t.getBoundingClientRect();
+      const touch = document.getElementById('qmTouch');
+      const tr = touch && !touch.hidden ? touch.getBoundingClientRect() : null;
+      const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+      const cs = getComputedStyle(t);
+      return {
+        role: t.getAttribute('role'), live: t.getAttribute('aria-live'), ariaHidden: t.getAttribute('aria-hidden'),
+        z: Number(cs.zIndex), overlapTouch: !!tr && inter(r, tr), inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+        visible: !t.hidden && r.width > 0 && r.height > 0, text: t.textContent, sr: document.getElementById('qmSrStatus').textContent,
+      };
+    })()`);
+    const toast844 = await toastProbe();
+    check('Q4 toast 844x390: role=status aria-live=polite, z-index 26 above overlay, above touch cluster, not double announced', toast844.role === 'status' && toast844.live === 'polite' && toast844.ariaHidden === null && toast844.z === 26 && toast844.visible && toast844.inView && !toast844.overlapTouch && toast844.sr !== toast844.text, JSON.stringify(toast844));
+    for (const [tvw, tvh] of [[568, 320], [640, 280]] as const) {
+      await setViewport(guest.cdp, tvw, tvh, true, `q4 toast ${tvw}x${tvh}`);
+      await guest.cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
+      const tp = await toastProbe();
+      check(`Q4 toast ${tvw}x${tvh}: visible/in-view/no touch overlap above controls`, tp.visible && tp.inView && !tp.overlapTouch && tp.z === 26, JSON.stringify(tp));
+    }
+    await setViewport(guest.cdp, 844, 390, true, 'q4 toast restore 844x390');
     await sleep(600);
     const stillRacing = await guest.cdp.eval<boolean>(`window.__quickDebug.snapshot().phase === 'racing'`);
     check('lifecycle: blur warns without auto-pause and waits for grace', stillRacing === true);
@@ -1742,6 +1906,62 @@ async function main(): Promise<void> {
     await host.cdp.eval(`window.dispatchEvent(new Event('pageshow'))`);
     await waitFor(host.cdp, `!document.getElementById('qmResult').hidden && document.getElementById('qmResultTitle').textContent.length > 0`, 3000, 'pageshow keeps result panel');
     check('lifecycle: offline host + guest reach clear result once; pageshow keeps panel', offH === 'DEFEAT|YOU DISCONNECTED' && offG === 'VICTORY|RIVAL DISCONNECTED', JSON.stringify({ host: offH, guest: offG }));
+
+    // Lane 7b (Q4): pre-fire countdown guard, guest fire spam no phantom FX, authoritative fired + shell, fxQueue wall-clock expiry.
+    killBehavior = 'drain-race';
+    await setViewport(host.cdp, 1280, 720, false, 'q4 fire host desktop');
+    await setViewport(guest.cdp, 844, 390, true, 'q4 fire guest landscape');
+    await navFresh(host.cdp, 'q4 fire host');
+    await navFresh(guest.cdp, 'q4 fire guest');
+    await startPair();
+    mockGuestInputLog = [];
+    await waitFor(guest.cdp, `!document.getElementById('qmCountdown').hidden && window.__quickDebug.snapshot().phase === 'countdown'`, 8000, 'q4 countdown');
+    const preFireClick = await guest.cdp.eval<number>(`(() => { const b = document.querySelector('[data-qc="fire"]'); const before = window.__quickDebug.snapshot().input.fireEdges; b.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 401, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true, cancelable: true })); window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 401, pointerType: 'touch', bubbles: true })); return window.__quickDebug.snapshot().input.fireEdges - before; })()`);
+    await waitRacing('q4 fire');
+    await sleep(350);
+    const preFireInputs = (mockGuestInputLog || []).filter((m) => m.fire !== undefined).length;
+    check('Q4 countdown pre-fire: queued tap during countdown is cleared and never sent as a racing shot', preFireClick === 1 && preFireInputs === 0, JSON.stringify({ preFireClick, preFireInputs, log: (mockGuestInputLog || []).slice(0, 4) }));
+
+    const spamBase = await guest.cdp.eval<{ edges: number; fx: { firedApplied: number; muzzleCues: number; shells: number; queuedFx: number } }>(`(() => { const s = window.__quickDebug.snapshot(); return { edges: s.input.fireEdges, fx: s.fx }; })()`);
+    const spam = await guest.cdp.eval<{ edges: number; fx: { firedApplied: number; muzzleCues: number; shells: number; queuedFx: number } }>(`(async () => {
+      const b = document.querySelector('[data-qc="fire"]');
+      for (let i = 0; i < 10; i++) {
+        b.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 410 + i, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true, cancelable: true }));
+        window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 410 + i, pointerType: 'touch', bubbles: true }));
+      }
+      await new Promise((r) => setTimeout(r, 400));
+      const s = window.__quickDebug.snapshot();
+      return { edges: s.input.fireEdges, fx: s.fx };
+    })()`);
+    const spamLogFires = (mockGuestInputLog || []).filter((m) => m.fire !== undefined).length;
+    check('Q4 guest spam (no bearing): 10 FIRE taps recorded/sent, zero firedApplied/muzzleCues phantom FX',
+      spam.edges === spamBase.edges + 10 && spamLogFires > 0 && !!spamBase.fx && !!spam.fx && spam.fx.firedApplied === spamBase.fx.firedApplied && spam.fx.muzzleCues === spamBase.fx.muzzleCues,
+      JSON.stringify({ spamBase, spam, spamLogFires }));
+
+    const q4Room = Array.from(mockRooms.values()).find((r) => !!r.guest && !!r.lastHostSnap);
+    if (!q4Room || !q4Room.guest || !q4Room.lastHostSnap) throw new Error('q4 mock room/guest/snap missing');
+    dropHostSnaps = true;
+    const authBase = await guest.cdp.eval<{ firedApplied: number; muzzleCues: number; shells: number; queuedFx: number }>(`window.__quickDebug.snapshot().fx`);
+    const gTick0 = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().tick`);
+    const baseSnap = JSON.parse(q4Room.lastHostSnap) as { tick: number; ackIn: number };
+    const authTick = Math.max(baseSnap.tick, gTick0) + 20;
+    const craftedSnap = { ...baseSnap, tick: authTick, shells: [{ x: 10, y: 30, z: 15, vx: 0, vy: 0, vz: 0, owner: 1, damage: 6, age: 0 }] };
+    q4Room.guest.sendText(JSON.stringify(craftedSnap));
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().tick === ${authTick}`, 3000, 'q4 crafted snapshot accepted');
+    q4Room.guest.sendText(JSON.stringify({ v: 1, t: 'ev', evSeq: 9001, tick: authTick, events: [{ k: 'fired', tick: authTick, slot: 1, side: 1, x: 0, y: 30, z: 15, double: false }] }));
+    await waitFor(guest.cdp, `(() => { const f = window.__quickDebug.snapshot().fx; return !!f && f.firedApplied === ${authBase.firedApplied + 1} && f.muzzleCues === ${authBase.muzzleCues + 1} && f.shells >= 1 && f.queuedFx === 0; })()`, 3000, 'q4 authoritative fired applied');
+    const authFx = await guest.cdp.eval<{ firedApplied: number; muzzleCues: number; shells: number; queuedFx: number; frozen: boolean }>(`(() => { const f = window.__quickDebug.snapshot().fx; return { ...f, frozen: Object.isFrozen(f) }; })()`);
+    check('Q4 guest authoritative fired: +1 firedApplied/muzzleCues, shell visible, queue clear, frozen debug', authFx.firedApplied === authBase.firedApplied + 1 && authFx.muzzleCues === authBase.muzzleCues + 1 && authFx.shells >= 1 && authFx.queuedFx === 0 && authFx.frozen === true, JSON.stringify({ authBase, authFx }));
+
+    const aheadTick = authTick + 5000;
+    q4Room.guest.sendText(JSON.stringify({ v: 1, t: 'ev', evSeq: 9002, tick: aheadTick, events: [{ k: 'fired', tick: aheadTick, slot: 1, side: 1, x: 0, y: 30, z: 15, double: false }] }));
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().fx.queuedFx === 1`, 2000, 'q4 fx queued ahead');
+    const expiryT0 = Date.now();
+    await waitFor(guest.cdp, `(() => { const f = window.__quickDebug.snapshot().fx; return f.queuedFx === 0 && f.firedApplied === ${authFx.firedApplied + 1} && f.muzzleCues === ${authFx.muzzleCues + 1}; })()`, 2000, 'q4 fx wall-clock expiry');
+    const expiryMs = Date.now() - expiryT0;
+    check('Q4 fxQueue: stalled future-tick event flushes via wall-clock <=750ms (+debug queuedFx 0, counters +1)', expiryMs >= 350 && expiryMs <= 1300, String(expiryMs));
+    dropHostSnaps = false;
+    mockGuestInputLog = null;
 
     // Lane 8 (MN1): portrait while queued cancels to gated preflight; portrait error panel stays readable/navigable.
     killBehavior = 'drain-race';

@@ -44,6 +44,8 @@ export class LocalInput {
     slow: new Set(),
   };
   private fireQueue: PvpFire[] = [];
+  private pointerAt = new WeakMap<HTMLElement, number>();
+  private keyAt = new WeakMap<HTMLElement, number>();
   private pointers = new Map<number, { control: Control; button: HTMLElement }>();
   private buttons: HTMLElement[] = [];
   private buttonAbort: AbortController | null = null;
@@ -88,12 +90,16 @@ export class LocalInput {
         } catch {
           // best-effort
         }
+        if (!isHold) this.pointerAt.set(button, performance.now());
         if (control === 'fire') this.queueFire('tap');
         else if (control === 'dbl') this.queueFire('double');
       }, { signal });
       button.addEventListener('click', (e) => {
         // Keyboard/AT activation produces a detail-0 click; pointer taps already fired on pointerdown.
-        if ((e as MouseEvent).detail !== 0) return;
+        const me = e as MouseEvent;
+        if (me.detail !== 0 || me.ctrlKey || me.metaKey || me.altKey) return;
+        const now = performance.now();
+        if (now - (this.pointerAt.get(button) ?? -Infinity) <= 800 || now - (this.keyAt.get(button) ?? -Infinity) <= 800) return;
         if (control === 'fire') this.queueFire('tap');
         else if (control === 'dbl') this.queueFire('double');
       }, { signal });
@@ -111,6 +117,32 @@ export class LocalInput {
           if (ke.key !== ' ' && ke.key !== 'Enter') return;
           ke.preventDefault();
           this.endKeyHold(control as HoldControl);
+        }, { signal });
+      }
+      if (!isHold) {
+        button.addEventListener('keydown', (e) => {
+          const ke = e as KeyboardEvent;
+          if (ke.ctrlKey || ke.metaKey || ke.altKey) {
+            ke.preventDefault();
+            this.keyAt.set(button, performance.now());
+            return;
+          }
+          if (ke.key !== ' ' && ke.key !== 'Enter') return;
+          ke.preventDefault();
+          if (ke.repeat) return;
+          this.keyAt.set(button, performance.now());
+          this.queueFire(control === 'fire' ? 'tap' : 'double');
+        }, { signal });
+        button.addEventListener('keyup', (e) => {
+          const ke = e as KeyboardEvent;
+          if (ke.ctrlKey || ke.metaKey || ke.altKey) {
+            ke.preventDefault();
+            this.keyAt.set(button, performance.now());
+            return;
+          }
+          if (ke.key !== ' ' && ke.key !== 'Enter') return;
+          ke.preventDefault();
+          this.keyAt.set(button, performance.now());
         }, { signal });
       }
       const release = (e: Event) => this.releasePointer((e as PointerEvent).pointerId);
@@ -167,6 +199,7 @@ export class LocalInput {
       this.syncPressed(entry.control);
       return;
     }
+    this.pointerAt.set(entry.button, performance.now());
     let stillDown = false;
     for (const other of this.pointers.values()) if (other.button === entry.button) stillDown = true;
     if (!stillDown) entry.button.removeAttribute('aria-pressed');
@@ -213,12 +246,17 @@ export class LocalInput {
   clear = (): void => {
     this.keys.clear();
     for (const control of ['left', 'right', 'thr', 'slow'] as HoldControl[]) this.held[control].clear();
-    this.fireQueue = [];
-    this.lastQueuedFire = null;
+    this.clearFire();
     for (const button of this.buttons) button.removeAttribute('aria-pressed');
     this.pointers.clear();
     this.hooks.onNeutral?.();
   };
+
+  /** Drop queued fire edges without touching held movement keys. */
+  clearFire(): void {
+    this.fireQueue = [];
+    this.lastQueuedFire = null;
+  }
 
   /** Consume pending fire edge for this send/tick. */
   takeFire(): PvpFire {

@@ -140,7 +140,8 @@ function matchShells(aSnaps: SnapShell[], bSnaps: SnapShell[], dtTicks: number):
     for (let j = 0; j < bSnaps.length; j++) {
       const b = bSnaps[j]!;
       if (b.owner !== a.owner) continue;
-      const d = Math.hypot(b.x - px, b.y - py, b.z - pz);
+      // Small velocity term separates crossing shells that land on the same predicted point.
+      const d = Math.hypot(b.x - px, b.y - py, b.z - pz) + 0.05 * Math.hypot(b.vx - a.vx, b.vy - a.vy, b.vz - a.vz);
       pairs.push({ a: i, b: j, d });
     }
   }
@@ -155,6 +156,7 @@ function matchShells(aSnaps: SnapShell[], bSnaps: SnapShell[], dtTicks: number):
     usedB.add(p.b);
     out.push({ a: p.a, b: p.b });
   }
+  out.sort((x, y) => x.a - y.a || x.b - y.b);
   return out;
 }
 
@@ -199,8 +201,17 @@ export function sampleShells(buf: SnapBuffer, tick: number): SnapShell[] {
       seenB.add(m.b);
       out.push(interpolateShell(a.shells[m.a]!, b.shells[m.b]!, alpha));
     }
+    const back = (1 - alpha) * (span / 60);
     for (let j = 0; j < b.shells.length; j++) {
-      if (!seenB.has(j)) out.push({ ...b.shells[j]! });
+      if (seenB.has(j)) continue;
+      const s = b.shells[j]!;
+      out.push({
+        ...s,
+        x: s.x - s.vx * back,
+        y: s.y - s.vy * back,
+        z: s.z - s.vz * back,
+        age: Math.max(0, s.age - back),
+      });
     }
     return out;
   }

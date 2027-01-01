@@ -14,7 +14,7 @@
 
       <div id="quickHud" hidden>
         <div class="qm-hud-top">
-          <span id="qmPill" class="qm-pill" aria-live="off">Live via relay</span>
+          <span id="qmPill" class="qm-pill" aria-live="off" hidden>Live via relay</span>
           <span id="qmTimer" class="qm-timer" aria-live="off">—</span>
           <button id="qmLeave" class="qm-btn qm-btn-quiet" type="button">LEAVE</button>
         </div>
@@ -162,7 +162,7 @@
         </section>
       </div>
 
-      <div id="qmToast" class="qm-toast" aria-hidden="true" hidden></div>
+      <div id="qmToast" class="qm-toast" role="status" aria-live="polite" hidden></div>
       <div id="qmSrStatus" class="qm-sr" role="status" aria-atomic="true"></div>
       <div id="qmDebug" class="qm-debug" hidden></div>
     </div>
