@@ -1,10 +1,18 @@
-// Single local ship input: keyboard + touch, neutral on blur/pointercancel.
+// Quick ship input: solo Broadside Duel controls (touch + keyboard + mouse hold-to-fire).
 import type { PvpFire, PvpInput } from '../sim/pvp.ts';
-
-type Control = 'left' | 'right' | 'thr' | 'slow' | 'fire' | 'dbl';
-type HoldControl = 'left' | 'right' | 'thr' | 'slow';
+import {
+  TOUCH_DOUBLE_HOLD_MS,
+  TouchControls,
+  type TouchControl,
+  type TouchScheme,
+} from '../sim/touchControls.ts';
+import { DUEL_CASUAL_KEY, parseCasualMode } from '../sim/duelSettings.ts';
 
 const NON_TEXT_INPUT_TYPES = new Set(['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit']);
+const TOUCH_DOUBLE_TIME = TOUCH_DOUBLE_HOLD_MS / 1000;
+const FIRE_KEYS = new Set(['Space', 'KeyF']);
+const MOVE_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+const CAMERA_KEYS = new Set(['KeyQ', 'KeyE', 'KeyZ', 'KeyX']);
 
 export function isTextEntryTarget(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -32,184 +40,273 @@ export function isControlTarget(target: EventTarget | null): boolean {
 
 export interface LocalInputHooks {
   onNeutral?: () => void;
+  isRacing?: () => boolean;
+  onCameraCycle?: () => void;
+  onCameraReset?: () => void;
+}
+
+function readSoloCasualPref(): boolean {
+  try {
+    return parseCasualMode(localStorage.getItem(DUEL_CASUAL_KEY));
+  } catch {
+    return true;
+  }
+}
+
+function isTouchControl(value: string | undefined): value is TouchControl {
+  return (
+    value === 'steer-left' ||
+    value === 'steer-right' ||
+    value === 'throttle' ||
+    value === 'boost' ||
+    value === 'brake' ||
+    value === 'fire'
+  );
 }
 
 export class LocalInput {
   private keys = new Set<string>();
-  // Hold sources are tracked per input (pointer id / keyboard) so releasing one never clears another.
-  private held: Record<HoldControl, Set<string>> = {
-    left: new Set(),
-    right: new Set(),
-    thr: new Set(),
-    slow: new Set(),
-  };
+  private touch = new TouchControls();
+  private scheme: TouchScheme = 'casual';
+  private throttleTarget = 0.5;
   private fireQueue: PvpFire[] = [];
-  private pointerAt = new WeakMap<HTMLElement, number>();
-  private keyAt = new WeakMap<HTMLElement, number>();
-  private pointers = new Map<number, { control: Control; button: HTMLElement }>();
-  private buttons: HTMLElement[] = [];
-  private buttonAbort: AbortController | null = null;
+  private touchAbort: AbortController | null = null;
+  private touchRoot: HTMLElement | null = null;
   private hooks: LocalInputHooks;
+  private mousePointerId: number | null = null;
   fireEdges = 0;
   lastQueuedFire: PvpFire = null;
 
   constructor(hooks: LocalInputHooks = {}) {
     this.hooks = hooks;
+    this.setScheme(readSoloCasualPref() ? 'casual' : 'standard');
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.clear);
+    window.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
-    window.addEventListener('pointercancel', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerCancel);
+    window.addEventListener('lostpointercapture', this.onLostCapture);
     document.addEventListener('visibilitychange', this.onVisibility);
+  }
+
+  /** Solo standard/casual control mapping, read-only from `galetide.duel.casual.v1`. */
+  setScheme(scheme: TouchScheme): void {
+    this.scheme = scheme;
+    this.touch.setScheme(scheme);
+    try {
+      document.body.classList.toggle('casual-mode', scheme === 'casual');
+    } catch {
+      // best-effort UI hint
+    }
+    this.syncTouchUi();
+  }
+
+  getScheme(): TouchScheme {
+    return this.scheme;
+  }
+
+  currentThrottle(): number {
+    return this.throttleTarget;
+  }
+
+  refreshUi(): void {
+    this.syncTouchUi();
   }
 
   bindButtons(root: ParentNode): void {
     // Rebind aborts the previous listeners so a second bind can never double-fire.
-    this.buttonAbort?.abort();
+    this.touchAbort?.abort();
     const controller = new AbortController();
-    this.buttonAbort = controller;
+    this.touchAbort = controller;
     const signal = controller.signal;
-    this.buttons = Array.from(root.querySelectorAll<HTMLElement>('[data-qc]'));
-    for (const button of this.buttons) {
-      const control = button.dataset.qc as Control;
-      if (!['left', 'right', 'thr', 'slow', 'fire', 'dbl'].includes(control)) continue;
-      const isHold = control === 'left' || control === 'right' || control === 'thr' || control === 'slow';
-      button.addEventListener('pointerdown', (e) => {
-        const pe = e as PointerEvent;
-        pe.preventDefault();
-        if (this.pointers.has(pe.pointerId)) return;
-        this.pointers.set(pe.pointerId, { control, button });
-        if (isHold) {
-          this.held[control as HoldControl].add('p' + pe.pointerId);
-          this.syncPressed(control as HoldControl);
-        } else {
-          button.setAttribute('aria-pressed', 'true');
+    const touchRoot = root.querySelector<HTMLElement>('#touch-controls');
+    this.touchRoot = touchRoot;
+    const preventCtx = (e: Event): void => e.preventDefault();
+    touchRoot?.addEventListener('contextmenu', preventCtx, { signal });
+    root.querySelector<HTMLElement>('#quickCanvas')?.addEventListener('contextmenu', preventCtx, { signal });
+    if (touchRoot) {
+      touchRoot.addEventListener('click', (e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('.touch-btn, .touch-throttle-slider')) {
+          e.preventDefault();
+          e.stopPropagation();
         }
+      }, { signal });
+      touchRoot.addEventListener('pointerdown', (e) => {
+        const pe = e as PointerEvent;
+        const target = pe.target as HTMLElement | null;
+        if (!target) return;
+        if (pe.pointerType === 'mouse' && pe.button !== 0) return;
+        if (pe.target instanceof Element && pe.target.closest('.touch-throttle-slider')) {
+          pe.preventDefault();
+          pe.stopPropagation();
+          if (!this.touch.claim(pe.pointerId, 'throttle', performance.now())) return;
+          try {
+            (pe.target as Element).setPointerCapture?.(pe.pointerId);
+          } catch {
+            // best-effort
+          }
+          this.updateTouchThrottleFromX(pe.clientX);
+          return;
+        }
+        const controlEl = pe.target instanceof Element ? pe.target.closest<HTMLElement>('[data-touch-control]') : null;
+        const control = controlEl?.dataset.touchControl;
+        if (!controlEl || !isTouchControl(control) || control === 'throttle') return;
+        pe.preventDefault();
+        pe.stopPropagation();
+        if (control === 'fire') {
+          if (!this.isRacing()) return;
+          if (!this.touch.claim(pe.pointerId, 'fire', performance.now())) return;
+          try {
+            controlEl.setPointerCapture?.(pe.pointerId);
+          } catch {
+            // best-effort
+          }
+          this.syncTouchUi();
+          return;
+        }
+        if (!this.touch.claim(pe.pointerId, control, performance.now())) return;
         try {
-          button.setPointerCapture(pe.pointerId);
+          controlEl.setPointerCapture?.(pe.pointerId);
         } catch {
           // best-effort
         }
-        if (!isHold) this.pointerAt.set(button, performance.now());
-        if (control === 'fire') this.queueFire('tap');
-        else if (control === 'dbl') this.queueFire('double');
+        this.syncTouchUi();
       }, { signal });
-      button.addEventListener('click', (e) => {
-        // Keyboard/AT activation produces a detail-0 click; pointer taps already fired on pointerdown.
-        const me = e as MouseEvent;
-        if (me.detail !== 0 || me.ctrlKey || me.metaKey || me.altKey) return;
-        const now = performance.now();
-        if (now - (this.pointerAt.get(button) ?? -Infinity) <= 800 || now - (this.keyAt.get(button) ?? -Infinity) <= 800) return;
-        if (control === 'fire') this.queueFire('tap');
-        else if (control === 'dbl') this.queueFire('double');
+      touchRoot.addEventListener('pointermove', (e) => {
+        const pe = e as PointerEvent;
+        if (this.touch.controlOf(pe.pointerId) !== 'throttle') return;
+        pe.preventDefault();
+        pe.stopPropagation();
+        this.updateTouchThrottleFromX(pe.clientX);
       }, { signal });
-      if (isHold) {
-        button.addEventListener('keydown', (e) => {
-          const ke = e as KeyboardEvent;
-          if (ke.key !== ' ' && ke.key !== 'Enter') return;
-          ke.preventDefault();
-          if (ke.repeat) return;
-          this.held[control as HoldControl].add('key');
-          this.syncPressed(control as HoldControl);
-        }, { signal });
-        button.addEventListener('keyup', (e) => {
-          const ke = e as KeyboardEvent;
-          if (ke.key !== ' ' && ke.key !== 'Enter') return;
-          ke.preventDefault();
-          this.endKeyHold(control as HoldControl);
-        }, { signal });
-      }
-      if (!isHold) {
-        button.addEventListener('keydown', (e) => {
-          const ke = e as KeyboardEvent;
-          if (ke.ctrlKey || ke.metaKey || ke.altKey) {
-            ke.preventDefault();
-            this.keyAt.set(button, performance.now());
-            return;
-          }
-          if (ke.key !== ' ' && ke.key !== 'Enter') return;
-          ke.preventDefault();
-          if (ke.repeat) return;
-          this.keyAt.set(button, performance.now());
-          this.queueFire(control === 'fire' ? 'tap' : 'double');
-        }, { signal });
-        button.addEventListener('keyup', (e) => {
-          const ke = e as KeyboardEvent;
-          if (ke.ctrlKey || ke.metaKey || ke.altKey) {
-            ke.preventDefault();
-            this.keyAt.set(button, performance.now());
-            return;
-          }
-          if (ke.key !== ' ' && ke.key !== 'Enter') return;
-          ke.preventDefault();
-          this.keyAt.set(button, performance.now());
-        }, { signal });
-      }
-      const release = (e: Event) => this.releasePointer((e as PointerEvent).pointerId);
-      button.addEventListener('pointerup', release, { signal });
-      button.addEventListener('pointercancel', release, { signal });
-      button.addEventListener('lostpointercapture', release, { signal });
+      touchRoot.addEventListener('pointerup', (e) => {
+        const pe = e as PointerEvent;
+        const control = this.touch.controlOf(pe.pointerId);
+        if (control === null) return;
+        pe.preventDefault();
+        pe.stopPropagation();
+        const released = this.touch.release(pe.pointerId, performance.now());
+        if (released?.control === 'fire') this.queueShot(released.durationMs);
+        this.syncTouchUi();
+      }, { signal });
+      const cancelPointer = (e: PointerEvent): void => {
+        const control = this.touch.controlOf(e.pointerId);
+        if (control === null) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.touch.cancel(e.pointerId);
+        this.syncTouchUi();
+      };
+      touchRoot.addEventListener('pointercancel', cancelPointer, { signal });
+      touchRoot.addEventListener('lostpointercapture', cancelPointer, { signal });
     }
-    // Long-press anywhere in the touch cluster (including gaps) must not open the context menu.
-    document.addEventListener('contextmenu', (e) => {
-      const t = e.target as Element | null;
-      if (t && typeof t.closest === 'function' && t.closest('#qmTouch')) e.preventDefault();
-    }, { signal });
+    this.syncTouchUi();
   }
 
   destroy(): void {
-    this.buttonAbort?.abort();
-    this.buttonAbort = null;
+    this.touchAbort?.abort();
+    this.touchAbort = null;
+    this.touchRoot = null;
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.clear);
+    window.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
-    window.removeEventListener('pointercancel', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerCancel);
+    window.removeEventListener('lostpointercapture', this.onLostCapture);
     document.removeEventListener('visibilitychange', this.onVisibility);
     this.clear();
-    this.buttons = [];
+  }
+
+  /** Reset for a fresh match: neutral cruise throttle, default scheme, no holds/queue. */
+  resetInputState(): void {
+    this.touch.reset();
+    this.keys.clear();
+    this.throttleTarget = 0.5;
+    this.mousePointerId = null;
+    this.clearFire();
+    this.setScheme(readSoloCasualPref() ? 'casual' : 'standard');
+    this.syncTouchUi();
+  }
+
+  private isRacing(): boolean {
+    return this.hooks.isRacing ? this.hooks.isRacing() : true;
+  }
+
+  private updateTouchThrottleFromX(clientX: number): void {
+    const slider = document.getElementById('touch-throttle');
+    if (!slider) return;
+    const rect = slider.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const value = this.touch.setThrottle((clientX - rect.left) / rect.width);
+    if (value !== null) this.throttleTarget = value;
+    this.syncTouchUi();
+  }
+
+  private syncTouchUi(): void {
+    const root = this.touchRoot;
+    if (!root) return;
+    const snap = this.touch.snapshot();
+    const held = new Set(snap.controls);
+    const toggle = (id: string, control: TouchControl): void => {
+      const node = document.getElementById(id);
+      node?.classList.toggle('active', held.has(control));
+    };
+    toggle('touch-steer-left', 'steer-left');
+    toggle('touch-steer-right', 'steer-right');
+    toggle('touch-boost', 'boost');
+    toggle('touch-brake', 'brake');
+    toggle('touch-fire', 'fire');
+    const standard = this.scheme === 'standard';
+    const throttle = document.getElementById('touch-throttle');
+    const casual = document.getElementById('touch-casual-controls');
+    if (throttle) throttle.hidden = !standard;
+    if (casual) casual.hidden = standard;
+    const pct = Math.round(Math.max(0, Math.min(1, this.throttleTarget)) * 100);
+    const fill = document.getElementById('touch-throttle-fill');
+    const label = document.getElementById('touch-throttle-label');
+    if (fill) fill.style.width = `${pct}%`;
+    if (label) label.textContent = `${pct}%`;
   }
 
   private onVisibility = (): void => {
     if (document.hidden) this.clear();
   };
 
-  private onPointerUp = (e: PointerEvent): void => this.releasePointer(e.pointerId);
-
-  private syncPressed(control: HoldControl): void {
-    const pressed = this.held[control].size > 0;
-    for (const button of this.buttons) {
-      if (button.dataset.qc !== control) continue;
-      if (pressed) button.setAttribute('aria-pressed', 'true');
-      else button.removeAttribute('aria-pressed');
+  private updateThrottle(dtSeconds: number): void {
+    const dt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? Math.min(0.05, dtSeconds) : 1 / 60;
+    const keyUp = this.keys.has('KeyW') || this.keys.has('ArrowUp');
+    const keyDown = this.keys.has('KeyS') || this.keys.has('ArrowDown');
+    const touchThrottle = this.touch.throttle();
+    if (this.scheme === 'casual') {
+      const up = keyUp || touchThrottle === 1;
+      const down = keyDown || touchThrottle === 0;
+      const goal = down ? 0 : up ? 1 : 0.5;
+      const rate = goal > this.throttleTarget ? 4.0 : 5.0;
+      const delta = goal - this.throttleTarget;
+      const step = rate * dt;
+      this.throttleTarget += Math.abs(delta) <= step ? delta : Math.sign(delta) * step;
+    } else if (touchThrottle !== null && !keyUp && !keyDown) {
+      this.throttleTarget = Math.max(0, Math.min(1, touchThrottle));
+    } else {
+      if (keyUp) this.throttleTarget = Math.min(1, this.throttleTarget + 1.4 * dt);
+      if (keyDown) this.throttleTarget = Math.max(0, this.throttleTarget - 1.8 * dt);
     }
+    this.throttleTarget = Math.max(0, Math.min(1, this.throttleTarget));
   }
 
-  private endKeyHold(control: HoldControl): void {
-    this.held[control].delete('key');
-    this.syncPressed(control);
-  }
-
-  private releasePointer(id: number): void {
-    const entry = this.pointers.get(id);
-    if (!entry) return;
-    this.pointers.delete(id);
-    if (entry.control === 'left' || entry.control === 'right' || entry.control === 'thr' || entry.control === 'slow') {
-      this.held[entry.control].delete('p' + id);
-      this.syncPressed(entry.control);
-      return;
-    }
-    this.pointerAt.set(entry.button, performance.now());
-    let stillDown = false;
-    for (const other of this.pointers.values()) if (other.button === entry.button) stillDown = true;
-    if (!stillDown) entry.button.removeAttribute('aria-pressed');
-  }
-
-  private queueFire(kind: PvpFire): void {
-    if (!kind) return;
+  private queueShot(durationMs: number): void {
+    const kind: PvpFire = durationMs >= TOUCH_DOUBLE_HOLD_MS ? 'double' : 'tap';
     if (this.fireQueue.length < 4) this.fireQueue.push(kind);
     this.lastQueuedFire = kind;
     this.fireEdges++;
+  }
+
+  private queueFireShot(shot: 'single' | 'double' | 'none'): void {
+    if (shot === 'none') return;
+    this.queueShot(shot === 'double' ? TOUCH_DOUBLE_HOLD_MS : 0);
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
@@ -219,46 +316,97 @@ export class LocalInput {
     const activation = e.code === 'Space' || e.code === 'Enter' || e.key === ' ' || e.key === 'Enter';
     if (isControlTarget(target)) {
       if (activation) return;
-      // Range/number inputs own arrow keys; every other gameplay key still drives the ship.
       if (e.code.startsWith('Arrow') && typeof target?.closest === 'function' && target.closest('input[type="range"], input[type="number"]')) return;
     }
     if (document.querySelector('.qm-overlay:not([hidden])')) return;
-    const move = e.code === 'KeyW' || e.code === 'ArrowUp' || e.code === 'KeyS' || e.code === 'ArrowDown' || e.code === 'KeyA' || e.code === 'ArrowLeft' || e.code === 'KeyD' || e.code === 'ArrowRight';
-    const fire = e.code === 'KeyF' || e.code === 'Space' || e.code === 'KeyG';
-    if (!move && !fire) return;
-    e.preventDefault();
-    if (e.repeat) return;
-    if (fire) {
-      this.queueFire(e.code === 'KeyG' ? 'double' : 'tap');
+    if (e.code === 'KeyC' || e.code === 'KeyV') {
+      if (isControlTarget(target) || !this.isRacing()) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (e.code === 'KeyC') this.hooks.onCameraCycle?.();
+      else this.hooks.onCameraReset?.();
       return;
     }
+    if (FIRE_KEYS.has(e.code) || e.key === ' ' || e.key === 'Space') {
+      if (!this.isRacing()) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      this.touch.startExternalFire('key', performance.now());
+      return;
+    }
+    if (!MOVE_KEYS.has(e.code) && !CAMERA_KEYS.has(e.code)) return;
+    e.preventDefault();
+    if (e.repeat) return;
     this.keys.add(e.code);
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
-    this.keys.delete(e.code);
-    // Release per-button holds at window level too: focus may have moved before keyup.
-    if (e.key === ' ' || e.key === 'Enter' || e.code === 'Space' || e.code === 'Enter') {
-      for (const control of ['left', 'right', 'thr', 'slow'] as HoldControl[]) this.endKeyHold(control);
+    if (FIRE_KEYS.has(e.code) || e.key === ' ' || e.key === 'Space') {
+      const released = this.touch.releaseExternalFire('key', performance.now());
+      if (released) {
+        e.preventDefault();
+        this.queueFireShot(released.fireShot);
+      }
     }
+    this.keys.delete(e.code);
+  };
+
+  private onPointerDown = (e: PointerEvent): void => {
+    if (e.button !== 0) return;
+    if (e.pointerType !== 'mouse') return;
+    const target = e.target as HTMLElement | null;
+    if (target && typeof target.closest === 'function' && target.closest('button, a, .overlay, input, select, textarea, label, #touch-controls, #qmOnlineTop')) return;
+    if (document.querySelector('.qm-overlay:not([hidden])')) return;
+    if (!this.isRacing()) return;
+    const now = performance.now();
+    if (!this.touch.startExternalFire('mouse', now)) return;
+    this.mousePointerId = e.pointerId;
+    try {
+      (target as Element | null)?.setPointerCapture?.(e.pointerId);
+    } catch {
+      // best-effort
+    }
+    e.preventDefault();
+  };
+
+  private onPointerUp = (e: PointerEvent): void => {
+    if (e.pointerType !== 'mouse') return;
+    if (e.button !== 0) return;
+    if (this.mousePointerId !== null && e.pointerId !== this.mousePointerId) return;
+    this.mousePointerId = null;
+    const released = this.touch.releaseExternalFire('mouse', performance.now());
+    if (released) this.queueFireShot(released.fireShot);
+  };
+
+  private onPointerCancel = (e: PointerEvent): void => {
+    if (e.pointerType !== 'mouse') return;
+    if (this.mousePointerId !== null && e.pointerId !== this.mousePointerId) return;
+    this.mousePointerId = null;
+    this.touch.cancelExternalFire('mouse');
+  };
+
+  private onLostCapture = (e: PointerEvent): void => {
+    if (e.pointerType !== 'mouse') return;
+    if (this.mousePointerId !== null && e.pointerId !== this.mousePointerId) return;
+    this.mousePointerId = null;
+    this.touch.cancelExternalFire('mouse');
   };
 
   clear = (): void => {
     this.keys.clear();
-    for (const control of ['left', 'right', 'thr', 'slow'] as HoldControl[]) this.held[control].clear();
+    this.touch.cancelAll('clear');
+    this.mousePointerId = null;
     this.clearFire();
-    for (const button of this.buttons) button.removeAttribute('aria-pressed');
-    this.pointers.clear();
+    this.syncTouchUi();
     this.hooks.onNeutral?.();
   };
 
-  /** Drop queued fire edges without touching held movement keys. */
+  /** Drop queued fire edges without touching held movement keys (Q4 pre-fire guard). */
   clearFire(): void {
     this.fireQueue = [];
     this.lastQueuedFire = null;
   }
 
-  /** Consume pending fire edge for this send/tick. */
   takeFire(): PvpFire {
     return this.fireQueue.shift() ?? null;
   }
@@ -267,18 +415,52 @@ export class LocalInput {
     return this.fireQueue[0] ?? null;
   }
 
-  debugState(): { throttle: number; rudder: number; slow: boolean; fireEdges: number; lastFire: PvpFire } {
-    const axes = this.read(false);
-    return { throttle: axes.throttle, rudder: axes.rudder, slow: this.held.slow.size > 0, fireEdges: this.fireEdges, lastFire: this.lastQueuedFire };
+  fireHoldState(): { held: boolean; owner: 'key' | 'mouse' | 'touch' | null; startedAt: number | null } {
+    const snap = this.touch.snapshot();
+    return { held: snap.fireHeld, owner: snap.fireOwner, startedAt: snap.holdStartedAt };
   }
 
-  read(consumeFire = true): PvpInput {
-    const up = this.held.thr.size > 0 || this.keys.has('KeyW') || this.keys.has('ArrowUp');
-    const down = this.held.slow.size > 0 || this.keys.has('KeyS') || this.keys.has('ArrowDown');
-    const throttle = up && !down ? 1 : 0;
-    let rudder = 0;
-    if (this.held.left.size > 0 || this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rudder += 1;
-    if (this.held.right.size > 0 || this.keys.has('KeyD') || this.keys.has('ArrowRight')) rudder -= 1;
-    return { throttle, rudder: Math.max(-1, Math.min(1, rudder)), fire: consumeFire ? this.takeFire() : null };
+  cameraAxes(): { look: number; zoom: number } {
+    const look = (this.keys.has('KeyQ') ? -1 : 0) + (this.keys.has('KeyE') ? 1 : 0);
+    const zoom = (this.keys.has('KeyZ') ? -1 : 0) + (this.keys.has('KeyX') ? 1 : 0);
+    return { look, zoom };
+  }
+
+  debugState(): {
+    scheme: TouchScheme;
+    throttle: number;
+    rudder: number;
+    fireHeld: boolean;
+    fireEdges: number;
+    lastFire: PvpFire;
+  } {
+    return {
+      scheme: this.scheme,
+      throttle: Math.round(this.throttleTarget * 1000) / 1000,
+      rudder: this.readRudder(),
+      fireHeld: this.touch.snapshot().fireHeld,
+      fireEdges: this.fireEdges,
+      lastFire: this.lastQueuedFire,
+    };
+  }
+
+  private readRudder(): number {
+    let rudder: number = this.touch.steer();
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rudder += 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) rudder -= 1;
+    return Math.max(-1, Math.min(1, rudder));
+  }
+
+  /** Consume axes/fire for one 60 Hz host/guest tick. */
+  read(consumeFire = true, active = true, dtSeconds = 1 / 60): PvpInput {
+    if (active) this.updateThrottle(dtSeconds);
+    return {
+      throttle: this.throttleTarget,
+      rudder: this.readRudder(),
+      fire: consumeFire ? this.takeFire() : null,
+    };
   }
 }
+
+// keep constant exported for selfcheck/docs parity with solo hold threshold
+export const QUICK_DOUBLE_HOLD_SECONDS = TOUCH_DOUBLE_TIME;
