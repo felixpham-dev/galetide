@@ -1389,6 +1389,147 @@ function resultSnapshot(): SessionState {
   ok(idleWin.state.phase === 'sinking' && idleWin.state.outcome?.result === 'victory' && idleWin.state.outcome?.reason === 'idle', 'q6 host idleConcede still victory idle');
 }
 
+// ---------- Q7: FSM edge coverage ----------
+{
+  const mkPreQ7 = (phase: 'connecting' | 'queued' | 'matched' | 'roomConnecting' | 'countdown', role: 'host' | 'guest' = 'host'): SessionState => {
+    let s = initialSessionState();
+    s = reduceSession(s, { t: 'enter' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'startSearch' }, 10, CFG).state;
+    if (phase === 'connecting') return s;
+    s = reduceSession(s, { t: 'lobbyConnected' }, 20, CFG).state;
+    if (phase === 'queued') return s;
+    s = reduceSession(s, { t: 'matched', role }, 30, CFG).state;
+    if (phase === 'matched') return s;
+    s = reduceSession(s, { t: 'openRoom' }, 40, CFG).state;
+    s = reduceSession(s, { t: 'peerJoined' }, 50, CFG).state;
+    if (phase === 'roomConnecting') return s;
+    return reduceSession(s, role === 'host' ? { t: 'guestReady', startMsg: {} } : { t: 'startReceived' }, 60, CFG).state;
+  };
+  const mkRaceQ7 = (role: 'host' | 'guest'): SessionState => {
+    let s = mkPreQ7('countdown', role);
+    return reduceSession(s, { t: 'timerFired', id: 'countdown' }, 60 + CFG.countdownMs, CFG).state;
+  };
+  const armDeadline = (effects: { t: string }[], id: string): number | undefined =>
+    arm(effects as { t: string; id?: string; deadlineAt?: number }[], id);
+
+  // Host racing uses the same neutral close/error policy as guest.
+  const hostRace = mkRaceQ7('host');
+  eq(hostRace.phase, 'racing', 'q7 host: race state ready');
+  for (const [code, expected] of [[1006, 'network'], [1001, 'network'], [1012, 'relay_unavailable'], [503, 'relay_unavailable']] as const) {
+    const r = reduceSession(hostRace, { t: 'socketClosed', closeCode: code }, 3000, CFG);
+    ok(r.state.phase === 'preflight' && r.state.error === expected && r.state.outcome === null && r.state.resultAt === null && hasEffect(r.effects, 'closeRoom') && !r.effects.some((e) => e.t === 'ui' && (e as { screen?: string }).screen === 'sinking'), `q7 host socketClosed ${code}: neutral preflight ${expected}`);
+    eq(r.state.attemptId, hostRace.attemptId + 1, `q7 host socketClosed ${code}: attempt bumped`);
+  }
+  for (const code of ['network', 'rate_limited', 'busy', 'relay_unavailable'] as const) {
+    const r = reduceSession(hostRace, { t: 'roomError', code }, 3000, CFG);
+    const expected = code === 'relay_unavailable' ? 'relay_unavailable' : code;
+    ok(r.state.phase === 'preflight' && r.state.error === expected && r.state.outcome === null && hasEffect(r.effects, 'closeRoom') && !r.effects.some((e) => e.t === 'ui' && (e as { screen?: string }).screen === 'sinking'), `q7 host roomError ${code}: neutral preflight ${expected}`);
+    eq(r.state.attemptId, hostRace.attemptId + 1, `q7 host roomError ${code}: attempt bumped`);
+  }
+
+  // Pre-race kill-switch close codes keep relay_unavailable terminal with phase-correct close flags.
+  for (const phase of ['connecting', 'queued', 'matched', 'roomConnecting', 'countdown'] as const) {
+    for (const code of [1012, 503]) {
+      const base = mkPreQ7(phase);
+      const r = reduceSession(base, { t: 'socketClosed', closeCode: code }, 500, CFG);
+      const closeLobby = phase === 'connecting' || phase === 'queued' || phase === 'matched';
+      const closeRoom = phase === 'matched' || phase === 'roomConnecting' || phase === 'countdown';
+      ok(r.state.phase === 'preflight' && r.state.error === 'relay_unavailable' && r.state.outcome === null && r.state.attemptId === base.attemptId + 1, `q7 pre-race ${phase} socketClosed ${code}: terminal relay_unavailable attempt+1`);
+      eq(hasEffect(r.effects, 'closeLobby'), closeLobby, `q7 pre-race ${phase} socketClosed ${code}: closeLobby policy`);
+      eq(hasEffect(r.effects, 'closeRoom'), closeRoom, `q7 pre-race ${phase} socketClosed ${code}: closeRoom policy`);
+      ok(r.effects.some((e) => e.t === 'notify' && e.code === 'relay_unavailable'), `q7 pre-race ${phase} socketClosed ${code}: notify relay_unavailable`);
+      ok(r.state.timers && Object.keys(r.state.timers).length === 0, `q7 pre-race ${phase} socketClosed ${code}: timers cleared`);
+    }
+  }
+
+  // Stale events carrying an old attemptId after an attempt bump are ignored with no effects.
+  const guestRaceQ7 = mkRaceQ7('guest');
+  const bumpedPre = reduceSession(guestRaceQ7, { t: 'socketClosed', closeCode: 1006 }, 3000, CFG).state;
+  const staleEvents: SessionEvent[] = [
+    { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 5, attemptId: guestRaceQ7.attemptId },
+    { t: 'peerLeft', attemptId: guestRaceQ7.attemptId },
+    { t: 'roomError', code: 'network', attemptId: guestRaceQ7.attemptId },
+    { t: 'socketClosed', closeCode: 1006, attemptId: guestRaceQ7.attemptId },
+    { t: 'interrupt', attemptId: guestRaceQ7.attemptId },
+  ];
+  for (const ev of staleEvents) {
+    const r = reduceSession(bumpedPre, ev, 3100, CFG);
+    eq(r.state, bumpedPre, `q7 stale ${ev.t}: state unchanged`);
+    eq(r.effects, [], `q7 stale ${ev.t}: no effects`);
+  }
+
+  // Requeue from result bumps attemptId; old-attempt events stay ignored afterwards.
+  let resQ7 = mkRaceQ7('guest');
+  resQ7 = reduceSession(resQ7, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 5 }, 3000, CFG).state;
+  resQ7 = reduceSession(resQ7, { t: 'sinkDone' }, 3500, CFG).state;
+  const rqQ7 = reduceSession(resQ7, { t: 'requeue' }, 3500 + CFG.requeueCooldownMs, CFG);
+  ok(rqQ7.state.phase === 'connecting' && rqQ7.state.attemptId === resQ7.attemptId + 1 && hasEffect(rqQ7.effects, 'closeRoom') && rqQ7.effects.some((e) => e.t === 'connectLobby' && e.attemptId === rqQ7.state.attemptId), 'q7 requeue: connecting + attempt+1 + closeRoom + connectLobby(new attempt)');
+  const staleAfterRequeue = reduceSession(rqQ7.state, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 5, attemptId: resQ7.attemptId }, 9000, CFG);
+  eq(staleAfterRequeue.state, rqQ7.state, 'q7 stale finish after requeue: state unchanged');
+  eq(staleAfterRequeue.effects, [], 'q7 stale finish after requeue: no effects');
+
+  // Non-finite countdownMs falls back to full config countdown; stale start is ignored.
+  const guestPre = mkPreQ7('roomConnecting', 'guest');
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const r = reduceSession(guestPre, { t: 'startReceived', countdownMs: bad }, 1000, CFG);
+    ok(r.state.phase === 'countdown' && armDeadline(r.effects, 'countdown') === 1000 + CFG.countdownMs, `q7 startReceived non-finite ${String(bad)}: full countdown fallback`);
+  }
+  const staleStart = reduceSession(guestPre, { t: 'startReceived', attemptId: guestPre.attemptId - 1 }, 1000, CFG);
+  ok(staleStart.state.phase === 'roomConnecting' && staleStart.effects.length === 0, 'q7 stale startReceived: ignored');
+
+  // FSM finishReceived backstop stays intact pre-race; duplicate/terminal finishes are no-ops.
+  for (const phase of ['matched', 'roomConnecting', 'countdown'] as const) {
+    const base = mkPreQ7(phase);
+    const r = reduceSession(base, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 5 }, 1000, CFG);
+    ok(r.state.phase === 'preflight' && r.state.error === 'network' && r.state.outcome === null && r.state.attemptId === base.attemptId + 1 && hasEffect(r.effects, 'closeRoom'), `q7 finishReceived pre-race ${phase}: FSM network backstop`);
+  }
+  const firstFinish = reduceSession(guestRaceQ7, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 5 }, 3000, CFG);
+  ok(firstFinish.state.phase === 'sinking' && firstFinish.state.outcome?.result === 'defeat' && firstFinish.state.outcome?.reason === 'sunk', 'q7 finishReceived racing: first outcome authoritative');
+  const dupSinking = reduceSession(firstFinish.state, { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 6 }, 3010, CFG);
+  eq(dupSinking.state, firstFinish.state, 'q7 duplicate finish while sinking: state unchanged');
+  eq(dupSinking.effects, [], 'q7 duplicate finish while sinking: no effects');
+  const finishedQ7 = reduceSession(firstFinish.state, { t: 'sinkDone' }, 3500, CFG).state;
+  const dupResult = reduceSession(finishedQ7, { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 6 }, 3600, CFG);
+  eq(dupResult.state, finishedQ7, 'q7 duplicate finish in result: state unchanged');
+  eq(dupResult.effects, [], 'q7 duplicate finish in result: no effects');
+
+  // Deterministic transcript covering racing -> neutral exit -> reconnect -> interrupt.
+  const runQ7FsmTranscript = (): ReturnType<typeof reduceSession>[] => {
+    let s = initialSessionState();
+    const log: ReturnType<typeof reduceSession>[] = [];
+    const steps: [number, SessionEvent][] = [
+      [1000, { t: 'enter' }],
+      [2000, { t: 'startSearch' }],
+      [3000, { t: 'lobbyConnected' }],
+      [4000, { t: 'matched', role: 'guest' }],
+      [5000, { t: 'openRoom' }],
+      [6000, { t: 'peerJoined' }],
+      [7000, { t: 'startReceived' }],
+      [7000 + CFG.countdownMs, { t: 'timerFired', id: 'countdown' }],
+      [9000, { t: 'socketClosed', closeCode: 1006 }],
+      [10000, { t: 'startSearch' }],
+      [11000, { t: 'lobbyConnected' }],
+      [12000, { t: 'interrupt' }],
+    ];
+    for (const [now, ev] of steps) {
+      const r = reduceSession(s, ev, now, CFG);
+      s = r.state;
+      log.push(r);
+    }
+    return log;
+  };
+  const tx1 = runQ7FsmTranscript();
+  const tx2 = runQ7FsmTranscript();
+  eq(tx1, tx2, 'q7 determinism: fsm racing exit + reconnect + interrupt transcript repeatable');
+  eq(tx1[6].state.phase, 'countdown', 'q7 transcript: startReceived enters countdown');
+  eq(tx1[7].state.phase, 'racing', 'q7 transcript: countdown deadline enters racing');
+  ok(tx1[8].state.phase === 'preflight' && tx1[8].state.error === 'network' && tx1[8].state.outcome === null && hasEffect(tx1[8].effects, 'closeRoom') && tx1[8].effects.some((e) => e.t === 'notify' && e.code === 'network'), 'q7 transcript: racing socketClosed 1006 neutral exit');
+  eq(tx1[8].state.attemptId, tx1[7].state.attemptId + 1, 'q7 transcript: neutral exit bumps attempt');
+  eq(tx1[9].state.phase, 'connecting', 'q7 transcript: startSearch after neutral exit reconnects');
+  eq(tx1[10].state.phase, 'queued', 'q7 transcript: lobbyConnected queues');
+  ok(tx1[11].state.phase === 'preflight' && tx1[11].state.error === 'interrupted' && hasEffect(tx1[11].effects, 'closeLobby') && tx1[11].effects.some((e) => e.t === 'notify' && e.code === 'interrupted'), 'q7 transcript: queued interrupt returns preflight interrupted');
+}
+
 // ---------- purity, isolation, determinism, fuzz ----------
 {
   const netDir = new URL('../src/net/', import.meta.url);
