@@ -6523,7 +6523,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/id="quickCanvas"[^>]*role="img"/.test(quickHtml), 'O5 a11y: canvas role img + label');
   ok(/id="qmToast"[^>]*role="status"[^>]*aria-live="polite"/.test(quickHtml) && !/id="qmToast"[^>]*aria-hidden/.test(quickHtml) && /id="qmSrStatus"[^>]*role="status"/.test(quickHtml), 'Q4 a11y: toast live status + sr status for non-toast announces');
   ok(quickHtml.includes('<details id="qmHelp"') && quickHtml.includes('<summary>Help &amp; controls</summary>'), 'O5 help: accessible details reference');
-  ok(quickHtml.includes('Keep screen on — hiding or locking concedes the duel.'), 'O5 help: keep-screen-on warning');
+  ok(quickHtml.includes('Leaving, hiding or locking before the start cancels the match; once racing, leaving, hiding or locking concedes the duel.'), 'O5/Q6 help: pre-match cancel vs racing concede warning');
   ok(quickHtml.includes('W/S or Up/Down throttle') && quickHtml.includes('hold 0.45s, release for double-shot') && quickHtml.includes('tap FIRE, hold 0.45s and release for a double-shot') && quickHtml.includes('Rotate to landscape to play'), 'O5 help: desktop + touch controls reference (solo parity)');
   ok(quickHtml.includes('Rivals still receive your approximate region'), 'O5 region: honest local-only notice');
   ok(quickHtml.includes('No accounts, chat or match history.') && /no analytics or ads/.test(quickHtml) && /no IP, token or payload logs/i.test(quickHtml), 'O5 privacy: notice wording');
@@ -7590,7 +7590,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/id="qmHint"[^>]*class="duel-controls"/.test(quickHtml) && /A\/D steer · W\/S speed · SPACE \/ F \/ click fire · HOLD = double · C camera · LEAVE concede/.test(quickHtml), 'Q5 html: solo desktop footer hint copied');
   {
     const help = quickHtml.match(/<details id="qmHelp"[\s\S]*?<\/details>/)?.[0] ?? '';
-    ok(help.includes('Desktop: W/S or Up/Down throttle, A/D or Left/Right steer, SPACE / F / click fire — hold 0.45s, release for double-shot, C camera (V reset, Q/E look, Z/X zoom), Esc or Leave = concede.') && help.includes('Touch: hold ◀ / ▶ to steer') && help.includes('drag THROTTLE (Standard) or hold BOOST / BRAKE (Casual)') && help.includes('tap FIRE, hold 0.45s and release for a double-shot') && help.includes('CAM cycles camera') && help.includes('⟲ resets') && help.includes('LEAVE = concede') && help.includes('No pause online. Leaving concedes the duel.') && !/G double|double-click|tap DOUBLE|DOUBLE shot|hold SLOW|Slow or cut throttle/i.test(help), 'Q5 help: desktop+touch controls include click/camera/leave/no-pause and no old G/DOUBLE/SLOW wording');
+    ok(help.includes('Desktop: W/S or Up/Down throttle, A/D or Left/Right steer, SPACE / F / click fire — hold 0.45s, release for double-shot, C camera (V reset, Q/E look, Z/X zoom), Esc or Leave = concede.') && help.includes('Touch: hold ◀ / ▶ to steer') && help.includes('drag THROTTLE (Standard) or hold BOOST / BRAKE (Casual)') && help.includes('tap FIRE, hold 0.45s and release for a double-shot') && help.includes('CAM cycles camera') && help.includes('⟲ resets') && help.includes('LEAVE = concede') && help.includes('No pause online. Leaving, hiding or locking before the start cancels the match; once racing, leaving, hiding or locking concedes the duel.') && !/G double|double-click|tap DOUBLE|DOUBLE shot|hold SLOW|Slow or cut throttle/i.test(help), 'Q5/Q6 help: desktop+touch controls include click/camera/leave/no-pause + pre-match cancel wording');
   }
   ok(/id="touch-controls"[^>]*aria-hidden="true"[^>]*hidden/.test(quickHtml) && /id="touch-throttle"/.test(quickHtml) && /id="touch-steer-left"/.test(quickHtml) && /id="touch-steer-right"/.test(quickHtml) && /id="touch-casual-controls"[^>]*hidden/.test(quickHtml) && /id="touch-boost"/.test(quickHtml) && /id="touch-brake"/.test(quickHtml) && /id="touch-fire"/.test(quickHtml), 'Q5 html: solo touch controls copied (casual hidden until scheme applied)');
   ok(!/qm-hud-ships|qmSelfHull|qmFoeHull|qmSelfReload|qmFoeReload|qmTouchLeft|data-qc=|data-touch-control="slow"|data-touch-control="double"|tap DOUBLE|SLOW<\/button>|DOUBLE<\/button>/.test(quickHtml), 'Q5 html: old text HUD + binary SLOW/DOUBLE/THROTTLE touch buttons removed');
@@ -7642,6 +7642,69 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/camera: Object\.freeze\(\{ mode: camMode, lookYaw: camLook, zoom: camZoom \}\)/.test(quickMain) && /function resetCameraState\(\): void \{/.test(quickMain) && /input\.resetInputState\(\);\s*resetCameraState\(\);/.test(quickMain), 'Q5 camera: debug camera state + reset per match');
   ok(/input\.read\(true, racing\)/.test(quickMain) && /input\.read\(false, true\)/.test(quickMain) && /input\.clearFire\(\)/.test(quickMain) && /input\.clear\(\)/.test(quickMain) && /input\.resetInputState\(\)/.test(quickMain), 'Q5 input wiring: host reads fire, guest axes-only, clear/reset lifecycle');
   ok(/quick\.hud|hold 0\.45 s|galetide\.duel\.casual\.v1/.test(readme) && /Quick Match: W\/S throttle · A\/D steer · SPACE \/ F \/ click fire/.test(indexHtml) && indexHtml.includes('tap FIRE, hold 0.45s, release for a double-shot') && !/tap or hold FIRE/.test(indexHtml) && !/Quick Match: W\/S throttle · A\/D steer · F\/Space fire · G double-shot/.test(indexHtml) && !/SLOW|DOUBLE, LEAVE/.test(indexHtml.match(/Quick Match:[^<]*/)?.[0] ?? ''), 'Q5 copy: README + menu Settings reflect solo controls/HUD (tap single, hold release double), no G/DOUBLE/SLOW');
+}
+
+
+// ---------- Q6: session lifecycle & match stability static/copy contracts ----------
+{
+  const q6Root = new URL('../', import.meta.url);
+  const read = (rel: string): string => readFileSync(new URL(rel, q6Root), 'utf8');
+  const quickHtml = read('quick.html');
+  const quickMain = read('src/quickMain.ts');
+  const quickCopy = read('src/quick/copy.ts');
+  const quickFsm = read('src/net/sessionFsm.ts');
+  const readme = read('README.md');
+
+  // FSM neutral lifecycle + interrupt + countdown sync + attempt bump.
+  ok(quickFsm.includes('| \'interrupted\';') && quickFsm.includes("export function guestCountdownMsForRtt("), 'Q6 fsm: interrupted error code + RTT countdown helper');
+  ok(/event\.id === 'peerLost' && next\.role === 'guest'[\s\S]{0,160}toPreflight\('disconnected', \{ closeRoom: true, notify: 'disconnected' \}\)/.test(quickFsm), 'Q6 fsm: guest peerLost exits neutrally instead of conceding');
+  const peerLostBlock = quickFsm.slice(quickFsm.indexOf("if (event.id === 'peerLost'"), quickFsm.indexOf("if (event.id === 'idleWarn'"));
+  ok(peerLostBlock.length > 0 && !/concede\(/.test(peerLostBlock), 'Q6 fsm: peerLost never calls concede');
+  const socketBlock = quickFsm.slice(quickFsm.indexOf("case 'socketClosed'"), quickFsm.indexOf("case 'roomError'"));
+  const roomErrBlock = quickFsm.slice(quickFsm.indexOf("case 'roomError'"), quickFsm.indexOf("case 'finishReceived'"));
+  ok(!/concede\(/.test(socketBlock) && !/concede\(/.test(roomErrBlock) && /toPreflight\(closeErr, \{ closeRoom: true, notify: closeErr \}\)/.test(socketBlock) && /toPreflight\(errCode, \{ closeRoom: true, notify: errCode \}\)/.test(roomErrBlock), 'Q6 fsm: racing socketClosed/roomError exit neutrally (no concede)');
+  ok(/next\.attemptId = state\.attemptId \+ 1;/.test(quickFsm) && /case 'interrupt':[\s\S]{0,320}toPreflight\('interrupted'/.test(quickFsm), 'Q6 fsm: excerpt/interrupt bump attempt + preflight interrupted');
+  ok(/countdownMs\?: number/.test(quickFsm) && /event\.countdownMs/.test(quickFsm) && /Math\.max\(0, Math\.min\(cfg\.countdownMs, rawMs\)\)/.test(quickFsm), 'Q6 fsm: startReceived honors clamped countdownMs');
+  ok(/return Math\.max\(0, Math\.min\(countdownMs, countdownMs - Math\.round\(rttMs \/ 2\)\)\);/.test(quickFsm), 'Q6 fsm: guestCountdownMsForRtt subtracts half RTT');
+
+  // quickMain: leave confirm cleanup, matched guard, ping before ready, frame drop, finish ignore, hidden/away, timers.
+  ok(/if \(fsm\.phase !== before\) \{\s*leaveConfirmOpen = false;/.test(quickMain), 'Q6 leaveConfirm: cleared on every phase transition in dispatch');
+  ok(/if \(msg\.t === 'matched'\) \{\s*if \(fsm\.phase !== 'queued' \|\| fsm\.attemptId !== attempt\) return;/.test(quickMain), 'Q6 lobby: matched guarded by phase+attempt before mutating state/view');
+  ok(/if \(msg\.t === 'queued'\) \{\s*if \(fsm\.phase !== 'queued' \|\| fsm\.attemptId !== attempt\) return;/.test(quickMain), 'Q6 lobby: queued guarded by phase+attempt');
+  ok(/if \(fsm\.role === 'guest' && fsm\.phase === 'roomConnecting'\) sendGuestPingNow\(\);\s*dispatch\(\{ t: 'peerJoined', attemptId: attempt \}\)/.test(quickMain) && /function sendGuestPingNow\(\): void \{[\s\S]{0,300}room\.send\(\{ v: 1, t: 'ctrl', c: 'ping'/.test(quickMain), 'Q6 countdown: guest sends ping before ready on peer join');
+  ok(/guestCountdownMsForRtt\(rtt, DEFAULT_CONFIG\.countdownMs\)/.test(quickMain) && /dispatch\(\{ t: 'startReceived', countdownMs:/.test(quickMain), 'Q6 countdown: guest startReceived uses measured RTT countdownMs');
+  ok(/const badRoomFrame = \(\): void => \{\s*if \(fsm\.phase !== 'racing' && fsm\.phase !== 'sinking'\) dispatch\(\{ t: 'roomError', code: 'network', attemptId: attempt \}\);\s*\};/.test(quickMain) && (quickMain.match(/badRoomFrame\(\);/g) ?? []).length >= 3 && /if \(!v\.ok\) \{\s*if \(fsm\.phase !== 'racing' && fsm\.phase !== 'sinking'\) dispatch\(\{ t: 'roomError', code: 'network', attemptId: attempt \}\);\s*return;\s*\}/.test(quickMain), 'Q6 frames: malformed/invalid room frames drop while racing/sinking but error pre-race');
+  ok(/if \(msg\.c === 'start'\) \{\s*if \(msg\.seed !== [\s\S]{0,220}if \(fsm\.phase !== 'racing' && fsm\.phase !== 'sinking'\) dispatch\(\{ t: 'roomError', code: 'version_mismatch', attemptId: attempt \}\);\s*return;/.test(quickMain), 'Q6 frames: invalid guest start drops while racing/sinking instead of ending the match');
+  ok(/\} else \{\s*if \(fsm\.phase !== 'connecting' && fsm\.phase !== 'queued'\) return;/.test(quickMain), 'Q6 lobby: lobbyError guarded to connecting/queued phases');
+  ok(/errCode !== 'relay_unavailable' && \(fsm\.phase === 'racing' \|\| fsm\.phase === 'sinking'\)\) return;/.test(quickMain), 'Q6 frames: transient error message ignored while racing/sinking');
+  const finishFn = quickMain.slice(quickMain.indexOf('function onGuestFinish('), quickMain.indexOf('// ---------- UI ----------'));
+  ok(finishFn.length > 0 && /if \(fsm\.attemptId !== attempt\) return;/.test(finishFn) && /if \(fsm\.phase !== 'racing'\) return;/.test(finishFn) && /invalidSemantic/.test(finishFn) && /Number\.isSafeInteger\(tick\)/.test(finishFn) && !finishFn.includes("roomError") && !finishFn.includes("room.close(1000, 'protocol')"), 'Q6 finish: early/duplicate/invalid guest finish (semantics/tick/phase/attempt) ignored silently, no protocol roomError');
+  ok(/fsm\.phase === 'connecting' \|\| fsm\.phase === 'queued' \|\| fsm\.phase === 'matched' \|\|\s*fsm\.phase === 'roomConnecting' \|\| fsm\.phase === 'countdown'\s*\) \{\s*dispatch\(\{ t: 'interrupt', attemptId: fsm\.attemptId \}\)/.test(quickMain), 'Q6 hidden: pre-match phases interrupt to preflight');
+  ok(/if \(document\.hidden\) \{\s*if \(fsm\.phase === 'preflight'\) dispatch\(\{ t: 'preflightFail', code: 'interrupted' \}\);/.test(quickMain), 'Q6 hidden: pending relay probe search cancels before startSearch');
+  ok(/window\.addEventListener\('blur'[\s\S]{0,420}if \(fsm\.phase === 'countdown'\) \{\s*dispatch\(\{ t: 'interrupt', attemptId: fsm\.attemptId \}\);\s*return;\s*\}\s*if \(fsm\.phase !== 'racing'\) return;\s*showToast\('Focus lost/.test(quickMain), 'Q6 blur: countdown interrupts immediately; racing keeps 3s grace toast');
+  const awayFn = quickMain.slice(quickMain.indexOf('function awayConcede('), quickMain.indexOf("window.addEventListener('keydown'"));
+  ok(awayFn.length > 0 && !awayFn.includes('socketClosed') && /dispatch\(\{ t: 'surrender', attemptId: fsm\.attemptId \}\)/.test(awayFn), 'Q6 away: host fallback concedes authoritatively instead of neutral socketClosed');
+  ok(/if \(msg\.c === 'ping'\) \{\s*room\.send\(\{ v: 1, t: 'ctrl', c: 'pong', id: msg\.id, ts: msg\.ts \}\);/.test(quickMain), 'Q6 countdown: host replies pong to guest ping during room setup');
+  ok(/Error_COPY|interrupted/.test(quickCopy) === true && quickCopy.includes("network: 'Connection lost. Try again.'") && quickCopy.includes("relay_unavailable: 'Quick Match is unavailable right now'") && quickCopy.includes("version_mismatch: 'Please refresh to update Quick Match.'") && quickCopy.includes("rate_limited: 'Too many attempts — wait a moment and try again.'") && quickCopy.includes("oversize: 'Connection error. Please try again.'") && quickCopy.includes("busy: 'Quick Match is busy right now — try again shortly.'"), 'Q6 copy: neutral close-code error copy mapping present');
+
+  ok(/const inMatch = fsm\.phase === 'racing';[\s\S]{0,140}if \(portrait && fsm\.phase === 'countdown'\)/.test(quickMain) === false && /if \(portrait && fsm\.phase === 'countdown'\) \{\s*input\.clear\(\);\s*dispatch\(\{ t: 'interrupt'/.test(quickMain), 'Q6 portrait: countdown interrupts pre-race before rotate overlay/grace');
+  const armFn = quickMain.slice(quickMain.indexOf('function armAwayGrace('), quickMain.indexOf('function syncOrientation('));
+  ok(!armFn.includes("phase === 'countdown'") && !armFn.includes('shortcut: countdown') && /if \(fsm\.phase !== 'racing'\) return;/.test(armFn), 'Q6 away: grace timer only concedes during racing, no countdown shortcut');
+  ok(!/The match will be cancelled in 3 seconds/.test(quickMain) && /You will concede in 3 seconds if it stays upright\./.test(quickMain) && /if \(rotateActive && phase === 'racing'\)/.test(quickMain), 'Q6 rotate: racing-only rotate overlay with concede copy');
+  ok(/function scheduleRoomClose\([\s\S]{0,520}const attempt = fsm\.attemptId;[\s\S]{0,80}const gen = roomGen;[\s\S]{0,240}if \(fsm\.attemptId !== attempt \|\| roomGen !== gen \|\| !room\.isOpen\) return;[\s\S]{0,260}room\.close\(1000, reason\);/.test(quickMain), 'Q6 timers: scheduleRoomClose guards attemptId + roomGen + isOpen');
+  ok(/if \(runtimeTimers\.get\(id\)\?\.handle !== handle\) return;\s*runtimeTimers\.delete\(id\);\s*if \(fsm\.attemptId !== attempt\) return;/.test(quickMain), 'Q6 timers: stale timer callback cannot delete a newer timer handle for the same id');
+  ok(!/setTimeout\(\(\) => room\.close/.test(quickMain) && !/window\.setTimeout\(\(\) => \{[\s\S]{0,100}room\.close/.test(quickMain), 'Q6 timers: no raw setTimeout room.close left');
+  ok(/scheduleRoomClose\(80, 'surrender'\)/.test(quickMain) && /scheduleRoomClose\(60, source\)/.test(quickMain) && /scheduleRoomClose\(60, 'finish'\)/.test(quickMain), 'Q6 timers: all deferred room closes go through guarded helper');
+  ok(/roomGen\+\+;\s*room\.open\(c,/.test(quickMain) && /room\.close\(1000, 'bye'\);\s*roomGen\+\+;/.test(quickMain), 'Q6 timers: roomGen bumps on room open/close');
+  const offlineFn = quickMain.slice(quickMain.indexOf("window.addEventListener('offline'"), quickMain.indexOf("window.addEventListener('online'"));
+  ok(!/forceOutcome/.test(offlineFn) && /dispatch\(\{ t: 'socketClosed', attemptId: fsm\.attemptId, closeCode: 1006 \}\)/.test(offlineFn), 'Q6 offline: local offline exits neutrally without fabricating finish');
+
+  // Copy + README.
+  ok(quickCopy.includes("interrupted: 'Cancelled — you left before the match started.'"), 'Q6 copy: interrupted error copy');
+  ok(/<section id="qmCountdown"[\s\S]{0,500}Leaving, hiding or locking before the start cancels the match\./.test(quickHtml) && !/id="qmCountdown"[\s\S]{0,500}Leaving concedes the duel/.test(quickHtml), 'Q6 copy: countdown modal explains pre-start cancel');
+  ok(quickHtml.includes('Leaving, hiding or locking before the start cancels the match; once racing, it concedes the duel.') && quickHtml.includes('No pause online. Leaving, hiding or locking before the start cancels the match; once racing, leaving, hiding or locking concedes the duel.'), 'Q6 copy: preflight/help explain pre-start cancel vs racing concede');
+  ok(readme.includes('cancels the match before it starts') && readme.includes('Session lifecycle & connection loss') && readme.includes('Countdown start is synchronized client-only') && readme.includes('neutral “Connection lost”') && /Rotate to landscape/.test(readme), 'Q6 README: lifecycle, countdown sync, neutral loss, countdown cancel documented');
+  ok(!/match will be cancelled in 3 seconds/i.test(quickMain + quickHtml), 'Q6 copy: no stale countdown-cancel-in-3s promise');
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

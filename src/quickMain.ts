@@ -1,6 +1,7 @@
 // Production /quick orchestrator: browser transport + FSM + host/guest netcode + UI.
 import { COUNTDOWN_TICKS, DEFAULT_CONFIG, RULESET_HASH } from './net/config.ts';
 import {
+  guestCountdownMsForRtt,
   initialSessionState,
   reduceSession,
   toNetDebug,
@@ -352,6 +353,7 @@ let guestTick = 0;
 let lastSnapAt = 0;
 let lastTick = 0;
 let lastRttMs = 0;
+let roomGen = 0;
 let pingId = 0;
 let pendingPing: { id: number; at: number } | null = null;
 let lastQueueMs = 0;
@@ -651,6 +653,7 @@ function armRuntime(id: TimerId, delayMs: number, deadlineAt: number, gen?: numb
   const attempt = fsm.attemptId;
   const delay = Math.max(0, Math.ceil(delayMs));
   const handle = window.setTimeout(() => {
+    if (runtimeTimers.get(id)?.handle !== handle) return;
     runtimeTimers.delete(id);
     if (fsm.attemptId !== attempt) return;
     dispatch({ t: 'timerFired', id, attemptId: fsm.attemptId, gen });
@@ -673,6 +676,7 @@ function dispatch(ev: SessionEvent): void {
   const res = reduceSession(fsm, ev, now, DEFAULT_CONFIG);
   fsm = res.state;
   if (fsm.phase !== before) {
+    leaveConfirmOpen = false;
     resetAnnounce();
     if (fsm.phase !== 'countdown' && fsm.phase !== 'racing') {
       rotateActive = false;
@@ -693,10 +697,6 @@ function dispatch(ev: SessionEvent): void {
       } else if (awayReason === 'portrait' || windowFocused) {
         clearBlurTimer();
       }
-    } else if (fsm.phase === 'countdown' && isTouchPortrait()) {
-      rotateActive = true;
-      input.clear();
-      armAwayGrace('portrait');
     }
     if (fsm.phase === 'sinking') {
       sinkDoneDispatched = false;
@@ -747,7 +747,7 @@ function applyEffects(effects: SessionEffect[]): void {
               return;
             }
             dispatch({ t: 'lobbyError', closeCode: code, attemptId: attempt });
-            if (phase === 'connecting' || phase === 'queued') maybeDailyLimit(attempt);
+            if (phase === 'connecting' || phase === 'queued') maybeDailyLimit(fsm.attemptId);
           },
         });
         break;
@@ -772,6 +772,7 @@ function applyEffects(effects: SessionEffect[]): void {
           break;
         }
         const c = creds;
+        roomGen++;
         room.open(c, {
           onOpen: () => {
             if (fsm.attemptId !== attempt) return;
@@ -797,6 +798,7 @@ function applyEffects(effects: SessionEffect[]): void {
       case 'closeRoom': {
         if (room.isOpen && (e.bye === true || fsm.phase !== 'result')) room.send({ v: 1, t: 'ctrl', c: 'bye' });
         room.close(1000, 'bye');
+        roomGen++;
         creds = null;
         pendingPing = null;
         syncPill();
@@ -876,9 +878,11 @@ function handleLobbyFrame(raw: string, attempt: number): void {
   }
   const msg = val.value;
   if (msg.t === 'queued') {
+    if (fsm.phase !== 'queued' || fsm.attemptId !== attempt) return;
     if (!ownRegion || ownRegion === 'XX') ownRegion = msg.region;
     renderUI();
   } else if (msg.t === 'matched') {
+    if (fsm.phase !== 'queued' || fsm.attemptId !== attempt) return;
     seed = (msg.seed & 0x7fffffff) || 1;
     creds = msg;
     rivalRegion = msg.peerRegion;
@@ -919,6 +923,9 @@ function handleLobbyFrame(raw: string, attempt: number): void {
     hostFinishSent = false;
     viewResetDone = false;
     peerWasJoined = false;
+    pendingPing = null;
+    lastRttMs = 0;
+    lastPingSentAt = 0;
     awayConceded = false;
     away = false;
     clearBlurTimer();
@@ -934,9 +941,10 @@ function handleLobbyFrame(raw: string, attempt: number): void {
     dispatch({ t: 'matched', role: msg.role, matched: msg, attemptId: attempt });
     lobby.close(1000, 'matched');
   } else {
+    if (fsm.phase !== 'connecting' && fsm.phase !== 'queued') return;
     const code: QuickErrorCode = msg.code === 'version' ? 'version_mismatch' : msg.code === 'busy' ? 'busy' : msg.code === 'rate' ? 'rate_limited' : msg.code === 'unavailable' ? 'relay_unavailable' : 'network';
     dispatch({ t: 'lobbyError', code, attemptId: attempt });
-    if (code === 'relay_unavailable') maybeDailyLimit(attempt);
+    if (code === 'relay_unavailable') maybeDailyLimit(fsm.attemptId);
   }
 }
 
@@ -970,9 +978,12 @@ function codeFromError(msg: string): QuickErrorCode {
 }
 
 function handleRoomFrame(raw: string, attempt: number, c: MatchedMsg): void {
+  const badRoomFrame = (): void => {
+    if (fsm.phase !== 'racing' && fsm.phase !== 'sinking') dispatch({ t: 'roomError', code: 'network', attemptId: attempt });
+  };
   const parsed = parseJsonFrame(raw, DEFAULT_CONFIG.maxFrameBytes);
   if (!parsed.ok) {
-    dispatch({ t: 'roomError', code: 'network', attemptId: attempt });
+    badRoomFrame();
     return;
   }
   const obj = parsed.value;
@@ -981,19 +992,22 @@ function handleRoomFrame(raw: string, attempt: number, c: MatchedMsg): void {
   if (t === 'peer' || t === 'error' || isCtrl) {
     const srv = validateRoomServerMsg(obj);
     if (!srv.ok) {
-      dispatch({ t: 'roomError', code: 'network', attemptId: attempt });
+      badRoomFrame();
       return;
     }
     const msg = srv.value;
     if (msg.t === 'peer') {
       if (msg.joined) {
         peerWasJoined = true;
+        if (fsm.role === 'guest' && fsm.phase === 'roomConnecting') sendGuestPingNow();
         dispatch({ t: 'peerJoined', attemptId: attempt });
       } else if (peerWasJoined) {
         onPeerLeft();
       }
     } else if (msg.t === 'error') {
-      dispatch({ t: 'roomError', code: codeFromError(msg.code), attemptId: attempt });
+      const errCode = codeFromError(msg.code);
+      if (errCode !== 'relay_unavailable' && (fsm.phase === 'racing' || fsm.phase === 'sinking')) return;
+      dispatch({ t: 'roomError', code: errCode, attemptId: attempt });
     } else {
       dispatch({ t: 'roomError', code: 'relay_unavailable', attemptId: attempt });
     }
@@ -1002,11 +1016,11 @@ function handleRoomFrame(raw: string, attempt: number, c: MatchedMsg): void {
   const peerRole: RoomRole = fsm.role === 'host' ? 'guest' : 'host';
   const val = validateRoomClientMsg(peerRole, obj, DEFAULT_CONFIG);
   if (!val.ok) {
-    dispatch({ t: 'roomError', code: 'network', attemptId: attempt });
+    badRoomFrame();
     return;
   }
   if (fsm.role === 'host') handleHostPeerFrame(val.value, c);
-  else handleGuestPeerFrame(val.value, c);
+  else handleGuestPeerFrame(val.value, c, attempt);
 }
 
 function onPeerLeft(): void {
@@ -1018,10 +1032,12 @@ function onPeerLeft(): void {
     }
     dispatch({ t: 'peerLeft', attemptId: fsm.attemptId });
     room.close(1000, 'peer_left');
+    roomGen++;
     syncPill();
   } else {
     dispatch({ t: 'peerLeft', attemptId: fsm.attemptId });
     room.close(1000, 'peer_left');
+    roomGen++;
     syncPill();
   }
 }
@@ -1049,10 +1065,7 @@ function handleHostPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> exten
           hostFinishSent = true;
           outcomeT = 0;
           dispatch({ t: 'finishReceived', winner: fin.winner, reason: fin.reason, tick: fin.tick });
-          window.setTimeout(() => {
-      room.close(1000, 'finish');
-      creds = null;
-    }, 60);
+          scheduleRoomClose(60, 'finish');
         }
       }
     } else if (msg.c === 'bye') {
@@ -1063,12 +1076,12 @@ function handleHostPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> exten
   }
 }
 
-function handleGuestPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> extends infer R ? R extends { ok: true; value: infer V } ? V : never : never, c: MatchedMsg): void {
+function handleGuestPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> extends infer R ? R extends { ok: true; value: infer V } ? V : never : never, c: MatchedMsg, attempt: number): void {
   if (msg.t === 'snap') {
     if (!guest) return;
     const v = validateSnap(msg, DEFAULT_CONFIG);
     if (!v.ok) {
-      dispatch({ t: 'roomError', code: 'network' });
+      if (fsm.phase !== 'racing' && fsm.phase !== 'sinking') dispatch({ t: 'roomError', code: 'network', attemptId: attempt });
       return;
     }
     const snap = v.value;
@@ -1092,15 +1105,16 @@ function handleGuestPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> exte
   if (msg.t === 'ctrl') {
     if (msg.c === 'start') {
       if (msg.seed !== ((c.seed & 0x7fffffff) || 1) || msg.rulesetHash !== RULESET_HASH || msg.tick !== 0 || msg.countdownTicks !== 90 || msg.hostSlot !== 0) {
-        dispatch({ t: 'roomError', code: 'version_mismatch' });
+        if (fsm.phase !== 'racing' && fsm.phase !== 'sinking') dispatch({ t: 'roomError', code: 'version_mismatch', attemptId: attempt });
         return;
       }
       if (fsm.phase === 'roomConnecting' && fsm.role === 'guest') {
         if (!guest) guest = new GuestSession({ seed, predictSelf: true, cfg: DEFAULT_CONFIG });
-        dispatch({ t: 'startReceived' });
+        const rtt = lastRttMs > 0 ? lastRttMs : pendingPing ? Math.max(0, performance.now() - pendingPing.at) : 0;
+        dispatch({ t: 'startReceived', countdownMs: guestCountdownMsForRtt(rtt, DEFAULT_CONFIG.countdownMs), attemptId: attempt });
       }
     } else if (msg.c === 'finish') {
-      onGuestFinish(msg.winner, msg.reason, msg.tick);
+      onGuestFinish(msg.winner, msg.reason, msg.tick, attempt);
     } else if (msg.c === 'bye') {
       onPeerLeft();
     } else if (msg.c === 'pong') {
@@ -1113,21 +1127,17 @@ function handleGuestPeerFrame(msg: ReturnType<typeof validateRoomClientMsg> exte
   }
 }
 
-function onGuestFinish(winner: OutcomeWinner, reason: OutcomeReason, tick: number): void {
+function onGuestFinish(winner: OutcomeWinner, reason: OutcomeReason, tick: number, attempt: number): void {
+  if (fsm.attemptId !== attempt) return;
   const invalidSemantic = winner === 'draw' && (reason === 'surrender' || reason === 'disconnect' || reason === 'idle');
   if (!Number.isSafeInteger(tick) || tick < 0 || invalidSemantic || fsm.outcome !== null) return;
-  if (fsm.phase === 'sinking' || fsm.phase === 'result') return;
-  if (fsm.phase !== 'racing') {
-    room.close(1000, 'protocol');
-    creds = null;
-    dispatch({ t: 'roomError', code: 'network' });
-    return;
-  }
+  if (fsm.phase !== 'racing') return;
   if (guest) guest.outcome = { winner, reason, tick };
   outcomeT = 0;
   room.close(1000, 'finish');
+  roomGen++;
   creds = null;
-  dispatch({ t: 'finishReceived', winner, reason, tick });
+  dispatch({ t: 'finishReceived', winner, reason, tick, attemptId: attempt });
 }
 
 // ---------- UI ----------
@@ -1208,10 +1218,8 @@ function renderUI(): void {
   const showHud = phase === 'countdown' || phase === 'racing' || phase === 'sinking';
   hud.hidden = !showHud;
 
-  if (rotateActive && (phase === 'countdown' || phase === 'racing')) {
-    rotateText.textContent = phase === 'countdown'
-      ? 'Rotate your device to landscape to continue. The match will be cancelled in 3 seconds if it stays upright.'
-      : 'Rotate your device to landscape to continue. You will concede in 3 seconds if it stays upright.';
+  if (rotateActive && phase === 'racing') {
+    rotateText.textContent = 'Rotate your device to landscape to continue. You will concede in 3 seconds if it stays upright.';
     setPanel('rotate');
     return;
   }
@@ -1508,6 +1516,11 @@ async function startSearchFlow(): Promise<void> {
   healthChecked = true;
   ownRegion = geo.country;
   searching = false;
+  if (document.hidden) {
+    if (fsm.phase === 'preflight') dispatch({ t: 'preflightFail', code: 'interrupted' });
+    renderUI();
+    return;
+  }
   if (isTouchPortrait()) {
     if (fsm.phase === 'preflight') renderUI();
     return;
@@ -1563,7 +1576,7 @@ function concedeNow(): void {
     if (fsm.role === 'guest' && room.isOpen) {
       room.send({ v: 1, t: 'ctrl', c: 'surrender' });
       dispatch({ t: 'surrender' });
-      window.setTimeout(() => room.close(1000, 'surrender'), 80);
+      scheduleRoomClose(80, 'surrender');
     } else if (fsm.role === 'host' && host) {
       const fin = host.forceOutcome(1, 'surrender');
       if (fin && room.isOpen) {
@@ -1571,7 +1584,7 @@ function concedeNow(): void {
         hostFinishSent = true;
       }
       dispatch({ t: 'surrender' });
-      window.setTimeout(() => room.close(1000, 'surrender'), 80);
+      scheduleRoomClose(80, 'surrender');
     } else {
       dispatch({ t: 'surrender' });
     }
@@ -1751,9 +1764,33 @@ function bestEffortBye(): void {
 function closeSockets(reason: string): void {
   lobby.close(1000, reason);
   room.close(1000, reason);
+  roomGen++;
   creds = null;
   pendingPing = null;
   syncPill();
+}
+
+function sendGuestPingNow(): void {
+  if (!room.isOpen) return;
+  const now = performance.now();
+  pingId++;
+  pendingPing = { id: pingId, at: now };
+  lastPingSentAt = now;
+  room.send({ v: 1, t: 'ctrl', c: 'ping', id: pingId, ts: Math.round(now) });
+}
+
+function scheduleRoomClose(delayMs: number, reason: string, opts: { bye?: boolean } = {}): void {
+  const attempt = fsm.attemptId;
+  const gen = roomGen;
+  window.setTimeout(() => {
+    if (fsm.attemptId !== attempt || roomGen !== gen || !room.isOpen) return;
+    if (opts.bye) room.send({ v: 1, t: 'ctrl', c: 'bye' });
+    room.close(1000, reason);
+    roomGen++;
+    creds = null;
+    pendingPing = null;
+    syncPill();
+  }, delayMs);
 }
 
 function reconcileDeadlines(): void {
@@ -1777,20 +1814,10 @@ function awayConcede(source: string): void {
   input.clear();
   releaseWakeLock();
   showToast(source === 'portrait' ? 'Rotated upright — conceding' : 'You left the duel — conceding', 2400);
-  const attempt = fsm.attemptId;
   if (fsm.role === 'guest') {
     if (room.isOpen) room.send({ v: 1, t: 'ctrl', c: 'surrender' });
     dispatch({ t: 'surrender', attemptId: fsm.attemptId });
-    if (room.isOpen) {
-      window.setTimeout(() => {
-        if (fsm.role === 'guest' && fsm.attemptId === attempt) {
-          room.close(1000, 'surrender');
-          creds = null;
-          pendingPing = null;
-          syncPill();
-        }
-      }, 80);
-    }
+    if (room.isOpen) scheduleRoomClose(80, 'surrender');
   } else if (fsm.role === 'host') {
     if (host && !hostFinishSent) {
       const fin = host.forceOutcome(1, 'disconnect');
@@ -1798,21 +1825,12 @@ function awayConcede(source: string): void {
         if (room.isOpen && room.send(fin)) hostFinishSent = true;
         dispatch({ t: 'finishReceived', winner: fin.winner, reason: fin.reason, tick: fin.tick, attemptId: fsm.attemptId });
       } else {
-        dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
+        dispatch({ t: 'surrender', attemptId: fsm.attemptId });
       }
     } else {
-      dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
+      dispatch({ t: 'surrender', attemptId: fsm.attemptId });
     }
-    if (room.isOpen) {
-      window.setTimeout(() => {
-        if (fsm.attemptId === attempt) {
-          room.close(1000, source);
-          creds = null;
-          pendingPing = null;
-          syncPill();
-        }
-      }, 60);
-    }
+    if (room.isOpen) scheduleRoomClose(60, source);
   } else {
     dispatch({ t: 'surrender', attemptId: fsm.attemptId });
   }
@@ -1859,8 +1877,6 @@ window.addEventListener('keydown', (e) => {
 });
 
 function armAwayGrace(reason: 'blur' | 'portrait'): void {
-  // shortcut: countdown (1500ms) < 3s grace, so portrait rotation started in countdown usually expires
-  // after the match already entered racing (concede) instead of pre-race abort; upgrade if pacing changes.
   if (blurTimer !== null) {
     // Portrait takes over an existing blur grace with a fresh full window and the right source;
     // blur never shortens a portrait grace.
@@ -1874,30 +1890,27 @@ function armAwayGrace(reason: 'blur' | 'portrait'): void {
     const why = awayReason;
     awayReason = null;
     if (fsm.attemptId !== attempt || document.hidden) return;
+    if (fsm.phase !== 'racing') return;
     if (why === 'portrait') {
       if (!isTouchPortrait()) return;
-      if (fsm.phase === 'racing') awayConcede('portrait');
-      else if (fsm.phase === 'countdown') {
-        bestEffortBye();
-        closeSockets('portrait');
-        dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
-      }
+      awayConcede('portrait');
       return;
     }
     if (windowFocused) return;
-    if (fsm.phase === 'racing') awayConcede('blur');
-    else if (fsm.phase === 'countdown') {
-      bestEffortBye();
-      closeSockets('blur');
-      dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
-    }
+    awayConcede('blur');
   }, BLUR_AWAY_GRACE_MS);
 }
 
 function syncOrientation(): void {
   syncDeviceUi();
   const portrait = isTouchPortrait();
-  const inMatch = fsm.phase === 'countdown' || fsm.phase === 'racing';
+  if (portrait && fsm.phase === 'countdown') {
+    input.clear();
+    dispatch({ t: 'interrupt', attemptId: fsm.attemptId });
+    renderUI();
+    return;
+  }
+  const inMatch = fsm.phase === 'racing';
   if (portrait && inMatch) {
     if (!rotateActive) {
       rotateActive = true;
@@ -1930,7 +1943,11 @@ function syncOrientation(): void {
 window.addEventListener('blur', () => {
   windowFocused = false;
   if (document.hidden) return;
-  if (fsm.phase !== 'racing' && fsm.phase !== 'countdown') return;
+  if (fsm.phase === 'countdown') {
+    dispatch({ t: 'interrupt', attemptId: fsm.attemptId });
+    return;
+  }
+  if (fsm.phase !== 'racing') return;
   showToast('Focus lost — return within 3 seconds or you concede', BLUR_AWAY_GRACE_MS);
   armAwayGrace('blur');
 });
@@ -1942,7 +1959,7 @@ window.addEventListener('focus', () => {
     away = false;
     announceOnce('resumed', 'Match resumed');
   }
-  if (isTouchPortrait() && (fsm.phase === 'countdown' || fsm.phase === 'racing')) {
+  if (isTouchPortrait() && fsm.phase === 'racing') {
     rotateActive = true;
     input.clear();
     if (!awayConceded) armAwayGrace('portrait');
@@ -1977,6 +1994,7 @@ window.addEventListener('pagehide', () => {
   }
   bestEffortBye();
   room.close(1000, 'pagehide');
+  roomGen++;
   lobby.close(1000, 'pagehide');
   creds = null;
   pendingPing = null;
@@ -2019,10 +2037,14 @@ document.addEventListener('visibilitychange', () => {
     releaseWakeLock();
     if (fsm.phase === 'racing') {
       awayConcede('hidden');
-    } else if (fsm.phase === 'countdown' || fsm.phase === 'sinking') {
+    } else if (
+      fsm.phase === 'connecting' || fsm.phase === 'queued' || fsm.phase === 'matched' ||
+      fsm.phase === 'roomConnecting' || fsm.phase === 'countdown'
+    ) {
+      dispatch({ t: 'interrupt', attemptId: fsm.attemptId });
+    } else if (fsm.phase === 'sinking') {
       bestEffortBye();
       closeSockets('hidden');
-      dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
     }
   } else {
     try {
@@ -2062,13 +2084,6 @@ window.addEventListener('offline', () => {
     fsm.phase === 'racing' || fsm.phase === 'sinking' || fsm.phase === 'countdown' || fsm.phase === 'queued' ||
     fsm.phase === 'connecting' || fsm.phase === 'roomConnecting' || fsm.phase === 'matched';
   if (!active) return;
-  if (fsm.phase === 'racing' && fsm.role === 'host' && host && !hostFinishSent) {
-    const fin = host.forceOutcome(1, 'disconnect');
-    if (fin) {
-      room.send(fin);
-      hostFinishSent = true;
-    }
-  }
   bestEffortBye();
   closeSockets('offline');
   dispatch({ t: 'socketClosed', attemptId: fsm.attemptId, closeCode: 1006 });
@@ -2118,7 +2133,7 @@ function hostTick(): void {
     hostFinishSent = true;
     outcomeT = 0;
     dispatch({ t: 'finishReceived', winner: out.finish.winner, reason: out.finish.reason, tick: out.finish.tick });
-    window.setTimeout(() => room.close(1000, 'finish'), 60);
+    scheduleRoomClose(60, 'finish');
   }
 }
 

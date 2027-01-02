@@ -521,7 +521,14 @@ async function main(): Promise<void> {
     let mockPeerGuest = 'VN';
     let killBehavior = 'drain-race' as 'stop-queue' | 'drain-queue' | 'stop-race' | 'drain-race' | 'daily-limit-close';
     let dropHostSnaps = false;
+    let mockPeerDelayMs = 0;
+    let mockHoldPeerJoined = false;
+    let mockEarlyFinishOnReady = false;
+    let mockDuplicateFinishOnFinish = false;
+    let mockHoldMatched = false;
+    let mockPendingMatch: { a: MockWs; b: MockWs; roomId: string; token: string } | null = null;
     let mockGuestInputLog: Record<string, unknown>[] | null = null;
+    const mockCtrlOrder: { ws: MockWs; c: string; id?: number }[] = [];
     const mockWireFired: { slot: number; double: boolean }[] = [];
     const lobbyMockWs: MockWs[] = [];
     const mockRooms: Map<string, { sockets: MockWs[]; peers: Map<MockWs, MockWs>; guest?: MockWs; host?: MockWs; lastHostSnap?: string }> = new Map();
@@ -562,6 +569,31 @@ async function main(): Promise<void> {
       socket.once('close', () => { ws.closed = true; });
       return ws;
     };
+    const mockForwardDue = new Map<MockWs, number>();
+    const forwardMockPeer = (peer: MockWs, text: string): void => {
+      if (peer.closed) return;
+      if (mockPeerDelayMs <= 0) {
+        peer.sendText(text);
+        return;
+      }
+      const now = Date.now();
+      const due = Math.max(now + mockPeerDelayMs, (mockForwardDue.get(peer) ?? 0) + 1);
+      mockForwardDue.set(peer, due);
+      setTimeout(() => {
+        if (!peer.closed) peer.sendText(text);
+      }, Math.max(0, due - now));
+    };
+    const mockHandshake = (socket: Socket, accept: string, pick: string): void => {
+      if (socket.destroyed) return;
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n` +
+          (pick ? `Sec-WebSocket-Protocol: ${pick}\r\n` : '') +
+          '\r\n',
+      );
+    };
     const mockUpgrade = (req: import('node:http').IncomingMessage, socket: Socket): void => {
       socket.on('error', () => { /* client aborts/reset during kill/rotate lanes */ });
       const url = new URL(req.url || '/', `http://127.0.0.1:${mockDownPort}`);
@@ -577,14 +609,7 @@ async function main(): Promise<void> {
       const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
       const protocols = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((v) => v.trim());
       const pick = protocols.includes('galetide-v1') ? 'galetide-v1' : '';
-      socket.write(
-        'HTTP/1.1 101 Switching Protocols\r\n' +
-          'Upgrade: websocket\r\n' +
-          'Connection: Upgrade\r\n' +
-          `Sec-WebSocket-Accept: ${accept}\r\n` +
-          (pick ? `Sec-WebSocket-Protocol: ${pick}\r\n` : '') +
-          '\r\n',
-      );
+      mockHandshake(socket, accept, pick);
       const ws = makeMockWs(socket);
       let buf = Buffer.alloc(0);
       const onText = (text: string): void => {
@@ -607,6 +632,10 @@ async function main(): Promise<void> {
                 if (!a || !b) return;
                 const roomId = 'ROOM' + randomBytes(10).toString('hex');
                 const token = 'tok_' + randomBytes(8).toString('hex') + '.' + 's'.repeat(43);
+                if (mockHoldMatched) {
+                  mockPendingMatch = { a, b, roomId, token };
+                  return;
+                }
                 a.sendText(JSON.stringify({ v: 1, t: 'matched', roomId, role: 'host', token, relayPath: '/ws/room', peerRegion: mockPeerHost, seed: 12345, rulesetHash: 'quick-v1' }));
                 b.sendText(JSON.stringify({ v: 1, t: 'matched', roomId, role: 'guest', token, relayPath: '/ws/room', peerRegion: mockPeerGuest, seed: 12345, rulesetHash: 'quick-v1' }));
               }, 600);
@@ -615,10 +644,19 @@ async function main(): Promise<void> {
         } else if (url.pathname === '/ws/room') {
           const roomId = url.searchParams.get('room') ?? '';
           const room = mockRooms.get(roomId);
+          if (msg.t === 'ctrl' && typeof msg.c === 'string') mockCtrlOrder.push({ ws, c: msg.c, id: typeof msg.id === 'number' ? msg.id : undefined });
           if (room) {
             if (msg.t === 'in') {
               room.guest = ws;
               if (mockGuestInputLog) mockGuestInputLog.push({ seq: msg.seq, fire: msg.fire, fireSeq: msg.fireSeq });
+            } else if (msg.t === 'ctrl' && msg.c === 'ready') {
+              room.guest = ws;
+              const hostPeer = room.peers.get(ws);
+              if (hostPeer) room.host = hostPeer;
+              if (mockEarlyFinishOnReady) {
+                mockEarlyFinishOnReady = false;
+                ws.sendText(JSON.stringify({ v: 1, t: 'ctrl', c: 'finish', winner: 'host', reason: 'sunk', tick: 5 }));
+              }
             } else if (msg.t === 'ev' && Array.isArray(msg.events)) {
               for (const ev of msg.events as { k?: unknown; slot?: unknown; double?: unknown }[]) {
                 if (ev && ev.k === 'fired') mockWireFired.push({ slot: Number(ev.slot), double: ev.double === true });
@@ -630,7 +668,14 @@ async function main(): Promise<void> {
             }
           }
           const peer = room?.peers.get(ws);
-          if (peer && !peer.closed) peer.sendText(text);
+          if (peer && !peer.closed) {
+            forwardMockPeer(peer, text);
+            if (room && mockDuplicateFinishOnFinish && msg.t === 'ctrl' && msg.c === 'finish') {
+              mockDuplicateFinishOnFinish = false;
+              const dup = JSON.stringify({ ...msg, winner: msg.winner === 'host' ? 'guest' : 'host' });
+              forwardMockPeer(peer, dup);
+            }
+          }
         }
       };
       ws.socket.on('data', (chunk: Buffer) => {
@@ -673,8 +718,10 @@ async function main(): Promise<void> {
             const [h, g] = room.sockets;
             room.peers.set(h, g);
             room.peers.set(g, h);
-            h.sendText(JSON.stringify({ v: 1, t: 'peer', joined: true }));
-            g.sendText(JSON.stringify({ v: 1, t: 'peer', joined: true }));
+            if (!mockHoldPeerJoined) {
+              h.sendText(JSON.stringify({ v: 1, t: 'peer', joined: true }));
+              g.sendText(JSON.stringify({ v: 1, t: 'peer', joined: true }));
+            }
           }
         }
         ws.socket.on('close', () => {
@@ -754,7 +801,7 @@ async function main(): Promise<void> {
     check('preflight: title copy', hostPre.title === 'BROADSIDE QUICK MATCH', hostPre.title);
     check('preflight: notice copy', hostPre.notice.includes('No accounts, chat or match history.'), hostPre.notice);
     check('preflight: region qualifier', /Your region: approx\. .* \(from your connection\)/.test(hostPre.region), hostPre.region);
-    check('preflight: honest rival-region privacy notice', hostPre.notes.includes('Rivals still receive your approximate region') && hostPre.notes.includes('Keep screen on — hiding or locking concedes the duel.'), hostPre.notes);
+    check('preflight: honest rival-region privacy notice', hostPre.notes.includes('Rivals still receive your approximate region') && hostPre.notes.includes('Leaving, hiding or locking before the start cancels the match; once racing, it concedes the duel.'), hostPre.notes);
     check('preflight: help & controls details present (solo hold-to-double, click, camera, no G/DOUBLE)', hostPre.help.includes('Help & controls') && hostPre.help.includes('W/S or Up/Down throttle') && hostPre.help.includes('hold 0.45s, release for double-shot') && hostPre.help.includes('tap FIRE, hold 0.45s and release for a double-shot') && hostPre.help.includes('C camera') && hostPre.help.includes('CAM cycles camera') && hostPre.help.includes('No pause online') && !hostPre.help.includes('double-click') && !hostPre.help.includes('G double') && !hostPre.help.includes('tap DOUBLE') && hostPre.help.includes('Rotate to landscape to play'), hostPre.help.slice(0, 200));
     check('a11y: region toggle fixed accessible name + pressed state', hostPre.toggleLabel === 'Show my region on screen / hide my region on screen' && hostPre.pressed === 'true', JSON.stringify({ label: hostPre.toggleLabel, pressed: hostPre.pressed }));
     check('a11y: preflight focuses dialog heading', hostPre.active === 'qmPreflightTitle', String(hostPre.active));
@@ -1888,6 +1935,7 @@ async function main(): Promise<void> {
     const startPair = async (): Promise<void> => {
       lobbyMockWs.length = 0;
       mockRooms.clear();
+      mockForwardDue.clear();
       dropHostSnaps = false;
       mockGuestInputLog = null;
       mockWireFired.length = 0;
@@ -2034,13 +2082,13 @@ async function main(): Promise<void> {
     await startPair();
     await waitRacing('offline');
     await host.cdp.eval(`window.dispatchEvent(new Event('offline'))`);
-    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden`, 6000, 'offline host result');
+    await waitFor(host.cdp, `!document.getElementById('qmError').hidden && document.getElementById('qmResult').hidden && window.__quickDebug.snapshot().phase === 'preflight'`, 6000, 'offline host neutral error');
     await waitFor(guest.cdp, `!document.getElementById('qmResult').hidden`, 6000, 'offline guest result');
-    const offH = await host.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
+    const offH = await host.cdp.eval<{ text: string; resultHidden: boolean; titleHidden: string }>(`({ text: document.getElementById('qmErrorText').textContent, resultHidden: document.getElementById('qmResult').hidden, titleHidden: document.getElementById('qmResultTitle').textContent })`);
     const offG = await guest.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
     await host.cdp.eval(`window.dispatchEvent(new Event('pageshow'))`);
-    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden && document.getElementById('qmResultTitle').textContent.length > 0`, 3000, 'pageshow keeps result panel');
-    check('lifecycle: offline host + guest reach clear result once; pageshow keeps panel', offH === 'DEFEAT|YOU DISCONNECTED' && offG === 'VICTORY|RIVAL DISCONNECTED', JSON.stringify({ host: offH, guest: offG }));
+    await waitFor(host.cdp, `!document.getElementById('qmError').hidden && document.getElementById('qmErrorText').textContent === 'Connection lost. Try again.'`, 3000, 'pageshow keeps neutral error panel');
+    check('lifecycle: offline host exits neutrally (no false defeat), guest wins disconnect; pageshow keeps panel', offH.text === 'Connection lost. Try again.' && offH.resultHidden === true && offG === 'VICTORY|RIVAL DISCONNECTED', JSON.stringify({ host: offH, guest: offG }));
 
     // Lane 7b (Q4): pre-fire countdown guard, guest fire spam no phantom FX, authoritative fired + shell, fxQueue wall-clock expiry.
     killBehavior = 'drain-race';
@@ -2387,19 +2435,6 @@ async function main(): Promise<void> {
     await navFresh(host.cdp, 'orient host');
     await navFresh(guest.cdp, 'orient guest');
     await startPair();
-    await waitFor(guest.cdp, `!document.getElementById('qmCountdown').hidden || window.__quickDebug.snapshot().phase === 'racing'`, 8000, 'orient countdown');
-    const countdownWasVisible = await guest.cdp.eval<boolean>(`!document.getElementById('qmCountdown').hidden && window.__quickDebug.snapshot().phase === 'countdown'`);
-    if (countdownWasVisible) {
-      await setViewport(guest.cdp, 390, 844, true, 'guest portrait countdown');
-      await waitFor(guest.cdp, `!document.getElementById('qmRotate').hidden && document.getElementById('qmRotateTitle').textContent === 'ROTATE TO LANDSCAPE' && (window.__quickDebug.snapshot().phase === 'countdown' || window.__quickDebug.snapshot().phase === 'racing')`, 2500, 'portrait countdown overlay');
-      await waitFor(guest.cdp, `document.getElementById('qmRivalPill').hidden === true`, 1500, 'Q1 pill hidden on rotate overlay');
-      const cdPortrait = await guest.cdp.eval<{ phase: string; away: boolean; input: { throttle: number; rudder: number }; text: string; hudInert: boolean; pillHidden: boolean }>(`(() => { const f = window.__quickDebug.snapshot(); return { phase: f.phase, away: f.away, input: f.input, text: document.getElementById('qmRotateText').textContent, hudInert: document.getElementById('quickHud').inert === true, pillHidden: document.getElementById('qmRivalPill').hidden }; })()`);
-      check('Q1 pill: hidden on rotate overlay (390x844 portrait)', cdPortrait.pillHidden === true, JSON.stringify(cdPortrait));
-      check('touch portrait countdown: rotate overlay + input cleared + no pause (phase countdown/racing, not away)', (cdPortrait.phase === 'countdown' || cdPortrait.phase === 'racing') && cdPortrait.away === false && Math.abs(cdPortrait.input.throttle - 0.5) < 0.01 && cdPortrait.input.rudder === 0 && cdPortrait.hudInert && cdPortrait.text.includes('3 seconds'), JSON.stringify(cdPortrait));
-      await setViewport(guest.cdp, 844, 390, true, 'guest landscape countdown resume');
-      await waitFor(guest.cdp, `document.getElementById('qmRotate').hidden && window.__quickDebug.snapshot().phase === 'racing' && document.getElementById('qmResult').hidden`, 5000, 'portrait countdown resume to racing');
-      check('touch portrait countdown: landscape within grace continues to racing', true);
-    }
     await waitRacing('orient');
     let prevResize = await host.cdp.eval<number>(`window.__quickDebug.snapshot().framing.resizeCount`);
     const framingViewports: [number, number, string][] = [[1280, 800, 'quick-desktop-1280x800.png'], [844, 390, 'quick-desktop-844x390.png'], [568, 320, 'quick-desktop-568x320.png'], [640, 280, 'quick-desktop-640x280.png']];
@@ -2470,6 +2505,324 @@ async function main(): Promise<void> {
     await waitFor(guest.cdp, `!document.getElementById('qmPreflight').hidden && !document.getElementById('qmRotateNote').hidden && document.getElementById('qmQueue').hidden && window.__quickDebug.snapshot().phase === 'preflight'`, 5000, 'portrait new rival gated');
     const newRivalPortrait = await guest.cdp.eval<{ findDisabled: boolean; queueHidden: boolean; phase: string }>(`(() => ({ findDisabled: document.getElementById('qmFind').disabled, queueHidden: document.getElementById('qmQueue').hidden, phase: window.__quickDebug.snapshot().phase }))()`);
     check('touch portrait result FIND NEW RIVAL: does not queue, returns to gated preflight', newRivalPortrait.findDisabled && newRivalPortrait.queueHidden && newRivalPortrait.phase === 'preflight', JSON.stringify(newRivalPortrait));
+
+    // ---------- Q6 lifecycle & stability lanes (QSB-30..39) ----------
+    killBehavior = 'drain-race';
+    mockPeerDelayMs = 0;
+    mockHoldPeerJoined = false;
+    mockEarlyFinishOnReady = false;
+    mockDuplicateFinishOnFinish = false;
+    mockHoldMatched = false;
+    mockPendingMatch = null;
+    dropHostSnaps = false;
+    const q6ErrText = `document.getElementById('qmErrorText').textContent`;
+    const q6Interrupted = 'Cancelled — you left before the match started.';
+    const q6LatestRoom = () => Array.from(mockRooms.values()).at(-1);
+    const q6WaitRoomRoles = async (label: string): Promise<{ sockets: MockWs[]; peers: Map<MockWs, MockWs>; guest?: MockWs; host?: MockWs }> => {
+      for (let i = 0; i < 100; i++) {
+        const r = q6LatestRoom();
+        if (r?.host && r?.guest) return r;
+        await sleep(50);
+      }
+      throw new Error('q6 mock room roles not ready: ' + label);
+    };
+    const q6Hide = async (cdp: Cdp): Promise<void> => {
+      await cdp.eval(`Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange'));`);
+    };
+    const q6RestoreVisible = async (cdp: Cdp): Promise<void> => {
+      await cdp.eval(`(() => { try { delete document.hidden; } catch { /* ignore */ } document.dispatchEvent(new Event('visibilitychange')); })()`);
+    };
+    await setViewport(host.cdp, 1280, 720, false, 'q6 host desktop');
+    await setViewport(guest.cdp, 844, 390, true, 'q6 guest landscape');
+
+    // Lane Q6-A (QSB-31): hidden while queued cancels search/socket and shows interrupted notice.
+    await navFresh(host.cdp, 'q6 hidden queue host');
+    await navFresh(guest.cdp, 'q6 hidden queue guest');
+    mockRooms.clear();
+    await host.cdp.eval(`document.getElementById('qmFind').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmQueue').hidden && window.__quickDebug.snapshot().phase === 'queued'`, 8000, 'q6 hidden queue queued');
+    await q6Hide(host.cdp);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && document.getElementById('qmQueue').hidden && ${q6ErrText} === ${JSON.stringify(q6Interrupted)} && document.getElementById('qmResult').hidden`, 5000, 'q6 hidden queued cancel');
+    const q6HiddenQueue = await host.cdp.eval<{ phase: string; queueHidden: boolean; errText: string; resultHidden: boolean; leaveHidden: boolean }>(`(() => ({ phase: window.__quickDebug.snapshot().phase, queueHidden: document.getElementById('qmQueue').hidden, errText: ${q6ErrText}, resultHidden: document.getElementById('qmResult').hidden, leaveHidden: document.getElementById('qmLeaveConfirm').hidden }))()`);
+    check('Q6 hidden queued: preflight interrupted notice, queue/socket cancelled, no result', q6HiddenQueue.phase === 'preflight' && q6HiddenQueue.queueHidden && q6HiddenQueue.errText === q6Interrupted && q6HiddenQueue.resultHidden && q6HiddenQueue.leaveHidden && mockRooms.size === 0, JSON.stringify(q6HiddenQueue));
+    await q6RestoreVisible(host.cdp);
+
+    // Lane Q6-B (QSB-31): hidden during roomConnecting cancels pre-race.
+    mockHoldPeerJoined = true;
+    await navFresh(host.cdp, 'q6 hidden roomconnect host');
+    await navFresh(guest.cdp, 'q6 hidden roomconnect guest');
+    await startPair();
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().phase === 'roomConnecting' && !document.getElementById('qmMatched').hidden`, 6000, 'q6 roomConnecting visible');
+    await q6Hide(host.cdp);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && document.getElementById('qmMatched').hidden && ${q6ErrText} === ${JSON.stringify(q6Interrupted)} && document.getElementById('qmResult').hidden`, 4000, 'q6 hidden roomConnecting cancel');
+    const q6HiddenRoom = await host.cdp.eval<{ phase: string; matchedHidden: boolean; errText: string; resultHidden: boolean; rotateHidden: boolean }>(`(() => ({ phase: window.__quickDebug.snapshot().phase, matchedHidden: document.getElementById('qmMatched').hidden, errText: ${q6ErrText}, resultHidden: document.getElementById('qmResult').hidden, rotateHidden: document.getElementById('qmRotate').hidden }))()`);
+    check('Q6 hidden roomConnecting: pre-race cancel interrupted, no room/match/result', q6HiddenRoom.phase === 'preflight' && q6HiddenRoom.matchedHidden && q6HiddenRoom.errText === q6Interrupted && q6HiddenRoom.resultHidden && q6HiddenRoom.rotateHidden, JSON.stringify(q6HiddenRoom));
+    await q6RestoreVisible(host.cdp);
+    mockHoldPeerJoined = false;
+    await navFresh(host.cdp, 'q6 roomconnect host reset');
+    await navFresh(guest.cdp, 'q6 roomconnect guest reset');
+
+    // Lane Q6-B2 (QSB-32): malformed room frame before racing surfaces a network error promptly.
+    mockHoldPeerJoined = true;
+    await navFresh(host.cdp, 'q6 prerace bad frame host');
+    await navFresh(guest.cdp, 'q6 prerace bad frame guest');
+    await startPair();
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().phase === 'roomConnecting'`, 5000, 'q6 prerace bad frame roomConnecting');
+    const q6PreRoom = q6LatestRoom();
+    if (q6PreRoom) for (const sock of q6PreRoom.sockets) sock.sendText('{bad room frame');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === 'Connection lost. Try again.' && document.getElementById('qmMatched').hidden && document.getElementById('qmResult').hidden`, 4000, 'q6 prerace bad frame host error');
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === 'Connection lost. Try again.'`, 4000, 'q6 prerace bad frame guest error');
+    check('Q6 pre-race malformed room frame: prompt neutral network error panel, no match/result', true);
+    mockHoldPeerJoined = false;
+    await navFresh(host.cdp, 'q6 prerace bad host reset');
+    await navFresh(guest.cdp, 'q6 prerace bad guest reset');
+
+    // Lane Q6-C (QSB-31): hidden during countdown cancels pre-race; peer sees pre-race peer_left.
+    await startPair();
+    await waitFor(host.cdp, `!document.getElementById('qmCountdown').hidden && window.__quickDebug.snapshot().phase === 'countdown'`, 8000, 'q6 hidden countdown visible');
+    await q6Hide(host.cdp);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === ${JSON.stringify(q6Interrupted)} && document.getElementById('qmResult').hidden`, 3000, 'q6 hidden countdown cancel');
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === 'Your opponent left.' && document.getElementById('qmResult').hidden`, 5000, 'q6 hidden countdown peer_left');
+    const q6HiddenCd = await host.cdp.eval<{ phase: string; errText: string; resultHidden: boolean }>(`({ phase: window.__quickDebug.snapshot().phase, errText: ${q6ErrText}, resultHidden: document.getElementById('qmResult').hidden })`);
+    check('Q6 hidden countdown: cancels pre-race interrupted (no concede/result); peer pre-race peer_left', q6HiddenCd.phase === 'preflight' && q6HiddenCd.errText === q6Interrupted && q6HiddenCd.resultHidden, JSON.stringify(q6HiddenCd));
+    await q6RestoreVisible(host.cdp);
+
+    // Lane Q6-D (QSB-35): desktop blur during countdown cancels pre-race immediately (no 3s toast/grace/defeat).
+    await navFresh(host.cdp, 'q6 blur countdown host');
+    await navFresh(guest.cdp, 'q6 blur countdown guest');
+    await startPair();
+    await waitFor(host.cdp, `!document.getElementById('qmCountdown').hidden && window.__quickDebug.snapshot().phase === 'countdown'`, 8000, 'q6 blur countdown visible');
+    const q6BlurT0 = Date.now();
+    await host.cdp.eval(`window.dispatchEvent(new Event('blur'))`);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === ${JSON.stringify(q6Interrupted)} && document.getElementById('qmResult').hidden && document.getElementById('qmRotate').hidden`, 1500, 'q6 blur countdown cancel');
+    const q6BlurElapsed = Date.now() - q6BlurT0;
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === 'Your opponent left.' && document.getElementById('qmResult').hidden`, 4000, 'q6 blur countdown peer_left');
+    await host.cdp.eval(`window.dispatchEvent(new Event('focus'))`);
+    const q6BlurUi = await host.cdp.eval<{ phase: string; errText: string; toastHidden: boolean; resultHidden: boolean }>(`({ phase: window.__quickDebug.snapshot().phase, errText: ${q6ErrText}, toastHidden: document.getElementById('qmToast').hidden, resultHidden: document.getElementById('qmResult').hidden })`);
+    check('Q6 blur countdown: immediate pre-race cancel interrupted, no toast/result/defeat; focus keeps error panel', q6BlurElapsed < 1500 && q6BlurUi.phase === 'preflight' && q6BlurUi.errText === q6Interrupted && q6BlurUi.toastHidden && q6BlurUi.resultHidden, JSON.stringify({ q6BlurElapsed, q6BlurUi }));
+
+    // Lane Q6-E (QSB-35): touch portrait during countdown cancels pre-race (no rotate overlay 3s/death).
+    await setViewport(guest.cdp, 844, 390, true, 'q6 portrait countdown landscape');
+    await navFresh(host.cdp, 'q6 portrait countdown host');
+    await navFresh(guest.cdp, 'q6 portrait countdown guest');
+    await startPair();
+    await waitFor(guest.cdp, `!document.getElementById('qmCountdown').hidden && window.__quickDebug.snapshot().phase === 'countdown'`, 8000, 'q6 portrait countdown visible');
+    await setViewport(guest.cdp, 390, 844, true, 'q6 portrait countdown rotate');
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === ${JSON.stringify(q6Interrupted)} && document.getElementById('qmRotate').hidden && document.getElementById('qmResult').hidden`, 3000, 'q6 portrait countdown cancel');
+    const q6PortraitCd = await guest.cdp.eval<{ phase: string; errText: string; rotateHidden: boolean; resultHidden: boolean; rotateNote: string }>(`({ phase: window.__quickDebug.snapshot().phase, errText: ${q6ErrText}, rotateHidden: document.getElementById('qmRotate').hidden, resultHidden: document.getElementById('qmResult').hidden, rotateNote: document.getElementById('qmRotateText').textContent })`);
+    check('Q6 portrait countdown: cancels pre-race interrupted, no rotate 3s overlay, no defeat; racing-only copy', q6PortraitCd.phase === 'preflight' && q6PortraitCd.errText === q6Interrupted && q6PortraitCd.rotateHidden && q6PortraitCd.resultHidden && !q6PortraitCd.rotateNote.includes('cancelled in 3 seconds'), JSON.stringify(q6PortraitCd));
+    await setViewport(guest.cdp, 844, 390, true, 'q6 portrait countdown restore');
+
+    // Lane Q6-F (QSB-36): leave confirm open is cleared when opponent leaves or match errors.
+    await navFresh(host.cdp, 'q6 leave confirm host');
+    await navFresh(guest.cdp, 'q6 leave confirm guest');
+    await startPair();
+    await waitRacing('q6 leave confirm');
+    await host.cdp.eval(`document.getElementById('qmLeave').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmLeaveConfirm').hidden`, 3000, 'q6 leave confirm open');
+    await guest.cdp.eval(`document.getElementById('qmLeave').click()`);
+    await waitFor(guest.cdp, `!document.getElementById('qmLeaveConfirm').hidden`, 3000, 'q6 guest leave confirm open');
+    await guest.cdp.eval(`document.getElementById('qmConcede').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden && document.getElementById('qmLeaveConfirm').hidden`, 9000, 'q6 leave confirm cleared on opponent leave result');
+    await waitFor(guest.cdp, `!document.getElementById('qmResult').hidden && document.getElementById('qmLeaveConfirm').hidden`, 9000, 'q6 guest result hidden leave confirm');
+    const q6LeaveRes = await host.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
+    const q6LeaveResG = await guest.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
+    check('Q6 leave confirm: opponent leave/finish result visible, confirm closed on both', q6LeaveRes === 'VICTORY|SURRENDER' && q6LeaveResG === 'DEFEAT|SURRENDER', JSON.stringify({ host: q6LeaveRes, guest: q6LeaveResG }));
+    await navFresh(host.cdp, 'q6 leave confirm error host');
+    await navFresh(guest.cdp, 'q6 leave confirm error guest');
+    await startPair();
+    await waitRacing('q6 leave confirm error');
+    await host.cdp.eval(`document.getElementById('qmLeave').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmLeaveConfirm').hidden`, 3000, 'q6 leave confirm open for stop');
+    for (const room of mockRooms.values()) for (const ws of room.sockets) { ws.sendText(JSON.stringify({ v: 1, t: 'ctrl', c: 'stop' })); ws.sendClose(1012, 'unavailable'); }
+    await waitFor(host.cdp, `!document.getElementById('qmError').hidden && document.getElementById('qmLeaveConfirm').hidden && document.getElementById('qmResult').hidden`, 5000, 'q6 leave confirm cleared on kill error');
+    check('Q6 leave confirm: kill-switch error panel not covered by leave confirm', true);
+
+    // Lane Q6-G (QSB-32): malformed/rate/busy frames while racing are dropped; match continues to normal result.
+    await navFresh(host.cdp, 'q6 frames host');
+    await navFresh(guest.cdp, 'q6 frames guest');
+    await startPair();
+    await waitRacing('q6 frames');
+    const q6FramesRoom = await q6WaitRoomRoles('frames');
+    const q6BadFrames = [
+      '{bad json',
+      JSON.stringify({ v: 1, t: 'snap', tick: 1 }),
+      JSON.stringify({ v: 1, t: 'ev', evSeq: 1, tick: 1, events: [] }),
+      JSON.stringify({ v: 1, t: 'error', code: 'rate', msg: 'rate' }),
+      JSON.stringify({ v: 1, t: 'error', code: 'busy', msg: 'busy' }),
+      JSON.stringify({ v: 1, t: 'error', code: 'protocol', msg: 'protocol' }),
+      JSON.stringify({ v: 1, t: 'error', code: 'internal', msg: 'internal' }),
+      JSON.stringify({ v: 1, t: 'ctrl', c: 'start', seed: 54321, rulesetHash: 'quick-v1', tick: 0, countdownTicks: 90, hostSlot: 0 }),
+    ];
+    for (const frame of q6BadFrames) q6FramesRoom.guest!.sendText(frame);
+    await sleep(500);
+    const q6FrameUi = await guest.cdp.eval<{ phase: string; tick: number; errHidden: boolean; resultHidden: boolean; leaveHidden: boolean }>(`({ phase: window.__quickDebug.snapshot().phase, tick: window.__quickDebug.snapshot().tick, errHidden: document.getElementById('qmError').hidden, resultHidden: document.getElementById('qmResult').hidden, leaveHidden: document.getElementById('qmLeaveConfirm').hidden })`);
+    const q6FrameHostPhase = await host.cdp.eval<string>(`window.__quickDebug.snapshot().phase`);
+    check('Q6 malformed/rate/busy/protocol/internal/invalid start frames racing: guest stays racing, no error/result; host unaffected', q6FrameUi.phase === 'racing' && q6FrameUi.tick > 0 && q6FrameUi.errHidden && q6FrameUi.resultHidden && q6FrameUi.leaveHidden && q6FrameHostPhase === 'racing', JSON.stringify({ q6FrameUi, q6FrameHostPhase }));
+    await guest.cdp.eval(`document.getElementById('qmLeave').click()`);
+    await waitFor(guest.cdp, `!document.getElementById('qmLeaveConfirm').hidden`, 3000, 'q6 frames leave confirm');
+    await guest.cdp.eval(`document.getElementById('qmConcede').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden`, 9000, 'q6 frames host result');
+    await waitFor(guest.cdp, `!document.getElementById('qmResult').hidden`, 9000, 'q6 frames guest result');
+    const q6AfterFramesH = await host.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
+    check('Q6 frames after bad frames: normal finish result still works', q6AfterFramesH === 'VICTORY|SURRENDER', q6AfterFramesH);
+
+    // Lane Q6-H (QSB-33): racing socket close matrix (1006/1001/1011/4004) -> neutral error panel, peer wins disconnect.
+    const q6CloseCases: { code: number; label: string; copy: string; destroy?: boolean }[] = [
+      { code: 1006, label: '1006', copy: 'Connection lost. Try again.', destroy: true },
+      { code: 1001, label: '1001', copy: 'Connection lost. Try again.' },
+      { code: 1011, label: '1011', copy: 'Connection lost. Try again.' },
+      { code: 4004, label: '4004', copy: 'Too many attempts — wait a moment and try again.' },
+    ];
+    for (let ci = 0; ci < q6CloseCases.length; ci++) {
+      const cc = q6CloseCases[ci]!;
+      await navFresh(host.cdp, `q6 close ${cc.label} host`);
+      await navFresh(guest.cdp, `q6 close ${cc.label} guest`);
+      await startPair();
+      await waitRacing('q6 close ' + cc.label);
+      const room = await q6WaitRoomRoles('close ' + cc.label);
+      if (cc.destroy) room.guest!.socket.destroy();
+      else room.guest!.sendClose(cc.code, 'test_close');
+      await waitFor(guest.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === ${JSON.stringify(cc.copy)} && document.getElementById('qmResult').hidden && document.getElementById('qmLeaveConfirm').hidden`, 6000, 'q6 close guest neutral ' + cc.label);
+      const gClose = await guest.cdp.eval<{ phase: string; text: string; resultHidden: boolean; title: string }>(`({ phase: window.__quickDebug.snapshot().phase, text: ${q6ErrText}, resultHidden: document.getElementById('qmResult').hidden, title: document.getElementById('qmErrorTitle').textContent })`);
+      check(`Q6 close ${cc.label}: guest neutral error panel (no defeat/result)`, gClose.phase === 'preflight' && gClose.text === cc.copy && gClose.resultHidden && gClose.title === 'QUICK MATCH', JSON.stringify(gClose));
+      if (ci === 0) {
+        await waitFor(host.cdp, `!document.getElementById('qmResult').hidden`, 9000, 'q6 close 1006 host wins disconnect');
+        const hClose = await host.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
+        check('Q6 close 1006: surviving host still receives disconnect victory', hClose === 'VICTORY|RIVAL DISCONNECTED', hClose);
+      }
+    }
+
+    // Lane Q6-H2 (QSB-33): guest local offline while racing -> neutral error panel, host wins disconnect.
+    await navFresh(host.cdp, 'q6 guest offline host');
+    await navFresh(guest.cdp, 'q6 guest offline guest');
+    await startPair();
+    await waitRacing('q6 guest offline');
+    await guest.cdp.eval(`window.dispatchEvent(new Event('offline'))`);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === 'Connection lost. Try again.' && document.getElementById('qmResult').hidden && document.getElementById('qmLeaveConfirm').hidden`, 6000, 'q6 guest offline neutral');
+    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden`, 9000, 'q6 guest offline host win');
+    const q6GuestOff = await guest.cdp.eval<{ phase: string; text: string; resultHidden: boolean }>(`({ phase: window.__quickDebug.snapshot().phase, text: ${q6ErrText}, resultHidden: document.getElementById('qmResult').hidden })`);
+    const q6GuestOffHost = await host.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
+    check('Q6 guest offline racing: guest neutral error panel (no defeat/result); host victory disconnect', q6GuestOff.phase === 'preflight' && q6GuestOff.text === 'Connection lost. Try again.' && q6GuestOff.resultHidden && q6GuestOffHost === 'VICTORY|RIVAL DISCONNECTED', JSON.stringify({ q6GuestOff, q6GuestOffHost }));
+
+    // Lane Q6-I (QSB-30): guest peerLost watchdog expires -> neutral connection lost panel, no defeat.
+    await navFresh(host.cdp, 'q6 peerlost host');
+    await navFresh(guest.cdp, 'q6 peerlost guest');
+    await startPair();
+    await waitRacing('q6 peerlost');
+    dropHostSnaps = true;
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmError').hidden && ${q6ErrText} === 'Connection lost. Try again.' && document.getElementById('qmResult').hidden`, 18000, 'q6 guest peerLost neutral');
+    const q6Lost = await guest.cdp.eval<{ phase: string; text: string; resultHidden: boolean; title: string }>(`({ phase: window.__quickDebug.snapshot().phase, text: ${q6ErrText}, resultHidden: document.getElementById('qmResult').hidden, title: document.getElementById('qmErrorTitle').textContent })`);
+    check('Q6 guest peerLost: neutral connection lost error panel, no result/defeat', q6Lost.phase === 'preflight' && q6Lost.text === 'Connection lost. Try again.' && q6Lost.resultHidden && q6Lost.title === 'QUICK MATCH', JSON.stringify(q6Lost));
+    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden`, 9000, 'q6 peerLost host result');
+    const q6LostHost = await host.cdp.eval<string>(`document.getElementById('qmResultTitle').textContent + '|' + document.getElementById('qmResultDetail').textContent`);
+    check('Q6 guest peerLost: host resolves disconnect victory', q6LostHost === 'VICTORY|RIVAL DISCONNECTED', q6LostHost);
+    dropHostSnaps = false;
+
+    // Lane Q6-J (QSB-38): early/duplicate guest finish ignored safely; valid finish still works.
+    await navFresh(host.cdp, 'q6 finish host');
+    await navFresh(guest.cdp, 'q6 finish guest');
+    mockEarlyFinishOnReady = true;
+    mockDuplicateFinishOnFinish = true;
+    await startPair();
+    await waitRacing('q6 early finish');
+    await sleep(300);
+    const q6EarlyUi = await guest.cdp.eval<{ phase: string; errHidden: boolean; resultHidden: boolean }>(`({ phase: window.__quickDebug.snapshot().phase, errHidden: document.getElementById('qmError').hidden, resultHidden: document.getElementById('qmResult').hidden })`);
+    check('Q6 early finish before start: ignored, guest reaches racing with no error/result', q6EarlyUi.phase === 'racing' && q6EarlyUi.errHidden && q6EarlyUi.resultHidden, JSON.stringify(q6EarlyUi));
+    const q6InvalidRoom = await q6WaitRoomRoles('invalid finish');
+    q6InvalidRoom.guest!.sendText(JSON.stringify({ v: 1, t: 'ctrl', c: 'finish', winner: 'draw', reason: 'surrender', tick: 5 }));
+    await sleep(250);
+    const q6InvalidUi = await guest.cdp.eval<{ phase: string; errHidden: boolean; resultHidden: boolean }>(`({ phase: window.__quickDebug.snapshot().phase, errHidden: document.getElementById('qmError').hidden, resultHidden: document.getElementById('qmResult').hidden })`);
+    check('Q6 invalid finish semantics while racing: ignored silently, still racing, no error/result', q6InvalidUi.phase === 'racing' && q6InvalidUi.errHidden && q6InvalidUi.resultHidden, JSON.stringify(q6InvalidUi));
+    await guest.cdp.eval(`document.getElementById('qmLeave').click()`);
+    await waitFor(guest.cdp, `!document.getElementById('qmLeaveConfirm').hidden`, 3000, 'q6 finish leave confirm');
+    await guest.cdp.eval(`document.getElementById('qmConcede').click()`);
+    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden && document.getElementById('qmError').hidden`, 9000, 'q6 finish host result');
+    await waitFor(guest.cdp, `!document.getElementById('qmResult').hidden && document.getElementById('qmError').hidden`, 9000, 'q6 finish guest result');
+    const q6Dup = await guest.cdp.eval<{ title: string; detail: string; errHidden: boolean }>(`({ title: document.getElementById('qmResultTitle').textContent, detail: document.getElementById('qmResultDetail').textContent, errHidden: document.getElementById('qmError').hidden })`);
+    check('Q6 duplicate guest finish ignored: first result kept, no network error panel', q6Dup.title === 'DEFEAT' && q6Dup.detail === 'SURRENDER' && q6Dup.errHidden, JSON.stringify(q6Dup));
+    mockEarlyFinishOnReady = false;
+    mockDuplicateFinishOnFinish = false;
+
+    // Lane Q6-K (QSB-34): 200ms each-way relay delay -> RTT-measured guest countdown aligns racing start.
+    await navFresh(host.cdp, 'q6 sync host');
+    await navFresh(guest.cdp, 'q6 sync guest');
+    for (const cdp of [host.cdp, guest.cdp]) {
+      await cdp.eval(`(() => { window.__q6RaceAt = 0; const snap = () => { if (!window.__q6RaceAt && window.__quickDebug.snapshot().phase === 'racing') window.__q6RaceAt = Date.now(); }; const cd = document.getElementById('qmCountdown'); const mo = new MutationObserver(snap); mo.observe(cd, { attributes: true, attributeFilter: ['hidden'] }); const iv = setInterval(() => { snap(); if (window.__q6RaceAt) { clearInterval(iv); mo.disconnect(); } }, 10); })()`);
+    }
+    mockPeerDelayMs = 200;
+    mockCtrlOrder.length = 0;
+    await startPair();
+    await waitRacing('q6 sync');
+    const q6SyncH = await host.cdp.eval<{ at: number; rtt: number }>(`({ at: window.__q6RaceAt, rtt: window.__quickDebug.snapshot().rttMs })`);
+    const q6SyncG = await guest.cdp.eval<{ at: number; rtt: number }>(`({ at: window.__q6RaceAt, rtt: window.__quickDebug.snapshot().rttMs })`);
+    const q6Skew = Math.abs(q6SyncH.at - q6SyncG.at);
+    check('Q6 countdown sync: 200ms one-way delay, guest measures RTT, host/guest reach racing within 100ms', q6SyncH.at > 0 && q6SyncG.at > 0 && q6Skew <= 100 && q6SyncG.rtt >= 250, JSON.stringify({ q6SyncH, q6SyncG, q6Skew }));
+    const q6Ctrl = mockCtrlOrder.slice();
+    const q6ReadyIdx = q6Ctrl.findIndex((e) => e.c === 'ready');
+    const q6PingIdx = q6Ctrl.findIndex((e, i) => i < q6ReadyIdx && e.c === 'ping' && e.ws === q6Ctrl[q6ReadyIdx]!.ws);
+    const q6StartIdx = q6Ctrl.findIndex((e) => e.c === 'start');
+    const q6PongIdx = q6Ctrl.findIndex((e, i) => i < q6StartIdx && e.c === 'pong' && e.ws === q6Ctrl[q6StartIdx]!.ws);
+    check('Q6 countdown sync wire order: guest ping before ready, host pong before start (same ping id)', q6PingIdx >= 0 && q6ReadyIdx > q6PingIdx && q6PongIdx >= 0 && q6StartIdx > q6PongIdx && q6Ctrl[q6PingIdx]!.id === q6Ctrl[q6PongIdx]!.id, JSON.stringify({ ctrl: q6Ctrl.map((e) => e.c), q6PingIdx, q6ReadyIdx, q6PongIdx, q6StartIdx }));
+    mockPeerDelayMs = 0;
+
+    // Lane Q6-L (QSB-37): cancel queued while pairing is held -> stays preflight, no room opened.
+    mockHoldMatched = true;
+    mockPendingMatch = null;
+    await navFresh(host.cdp, 'q6 held host');
+    await navFresh(guest.cdp, 'q6 held guest');
+    await startPair();
+    await sleep(900);
+    const q6Pending = mockPendingMatch as { a: MockWs; b: MockWs; roomId: string; token: string } | null;
+    const q6PendingSeen = q6Pending !== null;
+    await host.cdp.eval(`document.getElementById('qmCancel').click()`);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().phase === 'preflight' && !document.getElementById('qmPreflight').hidden && document.getElementById('qmQueue').hidden && document.getElementById('qmMatched').hidden && document.getElementById('qmError').hidden && document.getElementById('qmResult').hidden`, 4000, 'q6 cancel held matched');
+    if (q6Pending) {
+      // The cancelled client's lobby socket is closed; late pairing must not create any room.
+      for (const sock of [q6Pending.a, q6Pending.b]) {
+        if (sock.closed) sock.sendText(JSON.stringify({ v: 1, t: 'matched', roomId: q6Pending.roomId, role: 'host', token: q6Pending.token, relayPath: '/ws/room', peerRegion: 'VN', seed: 12345, rulesetHash: 'quick-v1' }));
+      }
+    }
+    await sleep(300);
+    const q6HeldUi = await host.cdp.eval<{ phase: string; preflightHidden: boolean; matchedHidden: boolean }>(`({ phase: window.__quickDebug.snapshot().phase, preflightHidden: document.getElementById('qmPreflight').hidden, matchedHidden: document.getElementById('qmMatched').hidden })`);
+    check('Q6 cancel held matched: pairing cancelled, no room opened, preflight clean', q6PendingSeen && q6HeldUi.phase === 'preflight' && q6HeldUi.preflightHidden === false && q6HeldUi.matchedHidden && mockRooms.size === 0, JSON.stringify({ q6PendingSeen, q6HeldUi, rooms: mockRooms.size }));
+    mockHoldMatched = false;
+    mockPendingMatch = null;
+    await navFresh(host.cdp, 'q6 held host reset');
+    await navFresh(guest.cdp, 'q6 held guest reset');
+
+    // Lane Q6-M (QSB-39): an old deferred room-close timer must not close the next match's room.
+    await navFresh(host.cdp, 'q6 deferred close host');
+    await navFresh(guest.cdp, 'q6 deferred close guest');
+    await startPair();
+    await waitRacing('q6 deferred close');
+    await guest.cdp.eval(`(() => {
+      window.__q6DeferredClose = [];
+      window.__q6OrigSetTimeout = window.setTimeout;
+      window.setTimeout = function (fn, ms, ...args) {
+        if (ms === 60 || ms === 80) { window.__q6DeferredClose.push({ fn, args }); return 0; }
+        return window.__q6OrigSetTimeout.call(window, fn, ms, ...args);
+      };
+    })()`);
+    await guest.cdp.eval(`document.getElementById('qmLeave').click()`);
+    await waitFor(guest.cdp, `!document.getElementById('qmLeaveConfirm').hidden`, 3000, 'q6 deferred close leave confirm');
+    await guest.cdp.eval(`document.getElementById('qmConcede').click()`);
+    await waitFor(guest.cdp, `!document.getElementById('qmResult').hidden`, 9000, 'q6 deferred close guest result');
+    await waitFor(host.cdp, `!document.getElementById('qmResult').hidden`, 9000, 'q6 deferred close host result');
+    const q6DeferredCount = await guest.cdp.eval<number>(`window.__q6DeferredClose.length`);
+    await waitFor(guest.cdp, `document.getElementById('qmNewRival').disabled === false`, 8000, 'q6 deferred close guest cooldown');
+    await waitFor(host.cdp, `document.getElementById('qmNewRival').disabled === false`, 8000, 'q6 deferred close host cooldown');
+    await host.cdp.eval(`document.getElementById('qmNewRival').click()`);
+    await guest.cdp.eval(`document.getElementById('qmNewRival').click()`);
+    await waitRacing('q6 deferred close rematch');
+    const q6DeferredRoom = await q6WaitRoomRoles('deferred close rematch');
+    await guest.cdp.eval(`(() => { const ds = window.__q6DeferredClose; window.__q6DeferredClose = []; window.setTimeout = window.__q6OrigSetTimeout; for (const d of ds) d.fn(...d.args); })()`);
+    await sleep(300);
+    const q6DeferredUi = await guest.cdp.eval<{ phase: string; errHidden: boolean; resultHidden: boolean }>(`({ phase: window.__quickDebug.snapshot().phase, errHidden: document.getElementById('qmError').hidden, resultHidden: document.getElementById('qmResult').hidden })`);
+    const q6RematchLive = await host.cdp.eval<string>(`window.__quickDebug.snapshot().phase`);
+    check('Q6 deferred old close timer: cannot close rematch room; both stay racing with no error/result', q6DeferredCount >= 1 && q6DeferredUi.phase === 'racing' && q6DeferredUi.errHidden && q6DeferredUi.resultHidden && q6RematchLive === 'racing' && !q6DeferredRoom.guest!.closed && !q6DeferredRoom.host!.closed, JSON.stringify({ q6DeferredCount, q6DeferredUi, q6RematchLive, closed: [q6DeferredRoom.guest!.closed, q6DeferredRoom.host!.closed] }));
+    await navFresh(host.cdp, 'q6 deferred close host reset');
+    await navFresh(guest.cdp, 'q6 deferred close guest reset');
 
     // Lane 9b (MN1 + MN2): real menu UI writes prefs -> /quick reads read-only; gesture re-reads; no duel storage writes.
     await setViewport(guest.cdp, 844, 390, true, 'audio guest landscape');

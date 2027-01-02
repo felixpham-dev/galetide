@@ -49,7 +49,7 @@ import {
 } from '../src/net/tokens.ts';
 import { emptyLobbyState, reduceLobby, type LobbyCtx, type LobbyEvent, type LobbyState } from '../src/net/lobbyCore.ts';
 import { emptyRoomState, reduceRoom, type RoomCtx, type RoomState } from '../src/net/roomCore.ts';
-import { initialSessionState, mapCloseCode, reduceSession, toNetDebug, type SessionEvent, type SessionState } from '../src/net/sessionFsm.ts';
+import { guestCountdownMsForRtt, initialSessionState, mapCloseCode, reduceSession, toNetDebug, type SessionEvent, type SessionState } from '../src/net/sessionFsm.ts';
 import {
   GuestSession,
   HostSession,
@@ -743,7 +743,7 @@ function arm(effects: { t: string; id?: string; deadlineAt?: number }[], id: str
   ok(out.state.phase === 'result' && hasEffect(out.effects, 'notify'), 'fsm: requeue before cooldown blocked');
   out = reduceSession(s, { t: 'requeue' }, 19000, CFG);
   eq(out.state.phase, 'connecting', 'fsm: requeue at cooldown enters connecting');
-  eq(out.state.attemptId, 3, 'fsm: requeue increments attempt');
+  eq(out.state.attemptId, 4, 'fsm: requeue increments attempt after preflight exit bump');
   eq(arm(out.effects as { t: string; id?: string; deadlineAt?: number }[], 'connect'), 27000, 'fsm: requeue connect 8s');
 
   // host path + idle watchdogs
@@ -775,7 +775,7 @@ function arm(effects: { t: string; id?: string; deadlineAt?: number }[], id: str
   let pl = reduceSession(hs, { t: 'peerLeft' }, 1000, CFG);
   eq(pl.state.outcome, { result: 'victory', winner: 'host', reason: 'disconnect', tick: 0 }, 'fsm: peerLeft gives victory');
   let sc = reduceSession(hs, { t: 'socketClosed' }, 1000, CFG);
-  eq(sc.state.outcome, { result: 'defeat', winner: 'guest', reason: 'disconnect', tick: 0 }, 'fsm: socketClosed in racing concedes');
+  ok(sc.state.phase === 'preflight' && sc.state.error === 'network' && sc.state.outcome === null && hasEffect(sc.effects, 'closeRoom'), 'fsm: socketClosed racing exits neutrally without defeat');
   let qc = reduceSession(hs, { t: 'cancel' }, 1000, CFG);
   eq(qc.state.phase, 'sinking', 'fsm: cancel during racing moves sinking');
   eq(qc.state.outcome?.reason, 'surrender', 'fsm: cancel racing concedes surrender');
@@ -1185,7 +1185,7 @@ eq(lvSink.state.outcome, hostWin.state.outcome, 'fsm: leave sinking keeps outcom
   const peerLostEarly = reduceSession(guestRace, { t: 'timerFired', id: 'peerLost' }, 1900 + 15000 - 1, CFG);
   eq(peerLostEarly.state.phase, 'racing', 'fsm: guest peerLost at 15s-1 ignored');
   const peerLostTampered = reduceSession(guestRace, { t: 'timerFired', id: 'peerLost' }, 1900 + 15000, CFG);
-  ok(peerLostTampered.state.phase === 'sinking' && peerLostTampered.state.outcome?.reason === 'disconnect', 'fsm: guest peerLost at 15s concedes disconnected');
+  ok(peerLostTampered.state.phase === 'preflight' && peerLostTampered.state.error === 'disconnected' && peerLostTampered.state.outcome === null && hasEffect(peerLostTampered.effects, 'closeRoom'), 'fsm: guest peerLost at 15s exits neutrally disconnected');
   const snapAt14k = reduceSession(guestRace, { t: 'snapshotReceived' }, 1900 + 14000, CFG);
   eq(arm(snapAt14k.effects as { t: string; id?: string; deadlineAt?: number }[], 'snapshotWarn'), 1900 + 14000 + 3000, 'fsm: snapshot resets 3s warn from last snapshot');
   eq(arm(snapAt14k.effects as { t: string; id?: string; deadlineAt?: number }[], 'peerLost'), 1900 + 14000 + 15000, 'fsm: snapshot resets 15s peerLost from last snapshot');
@@ -1234,6 +1234,159 @@ function resultSnapshot(): SessionState {
   s = reduceSession(s, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 1 }, 2000, CFG).state;
   s = reduceSession(s, { t: 'sinkDone' }, 2500, CFG).state;
   return s;
+}
+
+// ---------- Q6: session lifecycle & match stability ----------
+{
+  const mkPre = (phase: 'connecting' | 'queued' | 'matched' | 'roomConnecting' | 'countdown'): SessionState => {
+    let s = initialSessionState();
+    s = reduceSession(s, { t: 'enter' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'startSearch' }, 10, CFG).state;
+    if (phase === 'connecting') return s;
+    s = reduceSession(s, { t: 'lobbyConnected' }, 20, CFG).state;
+    if (phase === 'queued') return s;
+    s = reduceSession(s, { t: 'matched', role: 'host' }, 30, CFG).state;
+    if (phase === 'matched') return s;
+    s = reduceSession(s, { t: 'openRoom' }, 40, CFG).state;
+    s = reduceSession(s, { t: 'peerJoined' }, 50, CFG).state;
+    if (phase === 'roomConnecting') return s;
+    return reduceSession(s, { t: 'guestReady', startMsg: {} }, 60, CFG).state;
+  };
+  const mkGuestRaceQ6 = (): SessionState => {
+    let s = initialSessionState();
+    s = reduceSession(s, { t: 'enter' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'startSearch' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'lobbyConnected' }, 0, CFG).state;
+    s = reduceSession(s, { t: 'matched', role: 'guest' }, 100, CFG).state;
+    s = reduceSession(s, { t: 'openRoom' }, 200, CFG).state;
+    s = reduceSession(s, { t: 'peerJoined' }, 300, CFG).state;
+    s = reduceSession(s, { t: 'startReceived' }, 400, CFG).state;
+    return reduceSession(s, { t: 'timerFired', id: 'countdown' }, 1900, CFG).state;
+  };
+
+  // QSB-34: RTT half-one-way countdown compensation + host/guest deadline alignment
+  eq(guestCountdownMsForRtt(0, 1500), 1500, 'q6 countdown: zero rtt keeps full countdown');
+  eq(guestCountdownMsForRtt(Number.NaN, 1500), 1500, 'q6 countdown: NaN rtt keeps full countdown');
+  eq(guestCountdownMsForRtt(-40, 1500), 1500, 'q6 countdown: negative rtt keeps full countdown');
+  eq(guestCountdownMsForRtt(200, 1500), 1400, 'q6 countdown: 200ms rtt removes 100ms one-way');
+  eq(guestCountdownMsForRtt(400, 1500), 1300, 'q6 countdown: 400ms rtt removes 200ms one-way');
+  eq(guestCountdownMsForRtt(5000, 1500), 0, 'q6 countdown: huge rtt clamps to zero');
+  eq(guestCountdownMsForRtt(1, 1500), 1499, 'q6 countdown: 1ms rtt rounds half to 1ms');
+  let hostCd: SessionState = initialSessionState();
+  hostCd = reduceSession(hostCd, { t: 'enter' }, 0, CFG).state;
+  hostCd = reduceSession(hostCd, { t: 'startSearch' }, 0, CFG).state;
+  hostCd = reduceSession(hostCd, { t: 'lobbyConnected' }, 0, CFG).state;
+  hostCd = reduceSession(hostCd, { t: 'matched', role: 'host' }, 0, CFG).state;
+  hostCd = reduceSession(hostCd, { t: 'openRoom' }, 0, CFG).state;
+  hostCd = reduceSession(hostCd, { t: 'peerJoined' }, 0, CFG).state;
+  const hostStart = reduceSession(hostCd, { t: 'guestReady', startMsg: {} }, 1000, CFG);
+  const hostDeadline = arm(hostStart.effects as { t: string; id?: string; deadlineAt?: number }[], 'countdown');
+  eq(hostDeadline, 2500, 'q6 countdown: host deadline now+1500');
+  let guestCd = mkPre('roomConnecting');
+  guestCd = { ...guestCd, role: 'guest' };
+  guestCd = reduceSession(guestCd, { t: 'peerJoined' }, 1000, CFG).state;
+  const guestStart = reduceSession(guestCd, { t: 'startReceived', countdownMs: guestCountdownMsForRtt(200, 1500) }, 1100, CFG);
+  const guestDeadline = arm(guestStart.effects as { t: string; id?: string; deadlineAt?: number }[], 'countdown');
+  eq(guestDeadline, hostDeadline, 'q6 countdown: guest 100ms later with 200ms rtt aligns to host deadline');
+  const guestNoRtt = reduceSession(guestCd, { t: 'startReceived' }, 1100, CFG);
+  eq(arm(guestNoRtt.effects as { t: string; id?: string; deadlineAt?: number }[], 'countdown'), 2600, 'q6 countdown: no countdownMs keeps legacy full 1500ms');
+  const guestClamp = reduceSession(guestCd, { t: 'startReceived', countdownMs: -500 }, 1100, CFG);
+  eq(arm(guestClamp.effects as { t: string; id?: string; deadlineAt?: number }[], 'countdown'), 1100, 'q6 countdown: negative countdownMs clamps to 0');
+  const guestClampHi = reduceSession(guestCd, { t: 'startReceived', countdownMs: 99999 }, 1100, CFG);
+  eq(arm(guestClampHi.effects as { t: string; id?: string; deadlineAt?: number }[], 'countdown'), 2600, 'q6 countdown: overlong countdownMs clamps to config');
+
+  // QSB-30: guest peerLost exits neutrally instead of conceding defeat
+  const gRaceQ6 = mkGuestRaceQ6();
+  const lostBefore = reduceSession(gRaceQ6, { t: 'timerFired', id: 'peerLost' }, 1900 + DEFAULT_CONFIG.peerLostMs - 1, CFG);
+  ok(lostBefore.state.phase === 'racing' && lostBefore.state.outcome === null, 'q6 peerLost: before deadline ignored');
+  const lostAt = reduceSession(gRaceQ6, { t: 'timerFired', id: 'peerLost' }, 1900 + DEFAULT_CONFIG.peerLostMs, CFG);
+  ok(lostAt.state.phase === 'preflight' && lostAt.state.error === 'disconnected' && lostAt.state.outcome === null && lostAt.state.resultAt === null, 'q6 peerLost: neutral preflight disconnected, no outcome');
+  ok(hasEffect(lostAt.effects, 'closeRoom') && lostAt.effects.some((e) => e.t === 'notify' && e.code === 'disconnected') && !lostAt.effects.some((e) => e.t === 'ui' && (e as { screen?: string }).screen === 'sinking'), 'q6 peerLost: closes room + notifies disconnected, never sinking');
+  eq(lostAt.state.attemptId, gRaceQ6.attemptId + 1, 'q6 peerLost: attempt bumped on preflight exit');
+  const lostSnap = reduceSession(gRaceQ6, { t: 'snapshotReceived' }, 1900 + 14000, CFG);
+  ok(lostSnap.state.phase === 'racing' && arm(lostSnap.effects as { t: string; id?: string; deadlineAt?: number }[], 'peerLost') === 1900 + 14000 + DEFAULT_CONFIG.peerLostMs, 'q6 peerLost: snapshot still resets watchdog');
+
+  // QSB-32/33: close/error policy matrix while racing
+  const closeMatrix: Array<[number, string]> = [
+    [1006, 'network'], [1001, 'network'], [1011, 'network'], [1000, 'network'], [4003, 'network'],
+    [4001, 'version_mismatch'], [4004, 'rate_limited'], [1009, 'oversize'], [1013, 'busy'], [4002, 'busy'],
+    [1012, 'relay_unavailable'], [503, 'relay_unavailable'],
+  ];
+  for (const [code, expected] of closeMatrix) {
+    const base = mkGuestRaceQ6();
+    const r = reduceSession(base, { t: 'socketClosed', closeCode: code }, 3000, CFG);
+    ok(r.state.phase === 'preflight' && r.state.error === expected && r.state.outcome === null && r.state.resultAt === null && hasEffect(r.effects, 'closeRoom') && !r.effects.some((e) => e.t === 'ui' && (e as { screen?: string }).screen === 'sinking'), `q6 close ${code}: neutral preflight error ${expected}, no defeat`);
+    eq(r.state.attemptId, base.attemptId + 1, `q6 close ${code}: attempt bumped`);
+    const rr = reduceSession(base, { t: 'roomError', closeCode: code }, 3000, CFG);
+    ok(rr.state.phase === 'preflight' && rr.state.error === expected && rr.state.outcome === null && hasEffect(rr.effects, 'closeRoom'), `q6 roomError close ${code}: neutral preflight ${expected}`);
+  }
+  for (const code of ['network', 'busy', 'rate_limited', 'version_mismatch', 'oversize', 'token_expired'] as const) {
+    const base = mkGuestRaceQ6();
+    const r = reduceSession(base, { t: 'roomError', code }, 3000, CFG);
+    ok(r.state.phase === 'preflight' && r.state.error === code && r.state.outcome === null && hasEffect(r.effects, 'closeRoom'), `q6 roomError ${code}: neutral preflight without defeat`);
+  }
+  const killR = reduceSession(mkGuestRaceQ6(), { t: 'roomError', code: 'relay_unavailable' }, 3000, CFG);
+  ok(killR.state.phase === 'preflight' && killR.state.error === 'relay_unavailable' && killR.state.outcome === null && hasEffect(killR.effects, 'closeRoom'), 'q6 kill-switch unavailable: terminal relay_unavailable error');
+  const noCodeClose = reduceSession(mkGuestRaceQ6(), { t: 'socketClosed' }, 3000, CFG);
+  ok(noCodeClose.state.phase === 'preflight' && noCodeClose.state.error === 'network' && noCodeClose.state.outcome === null, 'q6 socketClosed no code racing: neutral network');
+  const staleLost = reduceSession(mkGuestRaceQ6(), { t: 'socketClosed', closeCode: 1006, attemptId: 999 }, 3000, CFG);
+  ok(staleLost.state.phase === 'racing' && staleLost.state.outcome === null, 'q6 stale socketClosed ignored');
+
+  // QSB-31/35/37: interrupt + attempt bump + cancel/leave pre-race generation
+  for (const phase of ['connecting', 'queued', 'matched', 'roomConnecting', 'countdown'] as const) {
+    const base = mkPre(phase);
+    const r = reduceSession(base, { t: 'interrupt' }, 1000, CFG);
+    const closeLobby = phase === 'connecting' || phase === 'queued' || phase === 'matched';
+    const closeRoom = phase === 'matched' || phase === 'roomConnecting' || phase === 'countdown';
+    ok(r.state.phase === 'preflight' && r.state.error === 'interrupted' && r.state.outcome === null && r.state.attemptId === base.attemptId + 1 && r.state.timers && Object.keys(r.state.timers).length === 0, `q6 interrupt ${phase}: preflight interrupted attempt+1 timers cleared`);
+    eq(hasEffect(r.effects, 'closeLobby'), closeLobby, `q6 interrupt ${phase}: closeLobby policy`);
+    eq(hasEffect(r.effects, 'closeRoom'), closeRoom, `q6 interrupt ${phase}: closeRoom policy`);
+    ok(r.effects.some((e) => e.t === 'notify' && e.code === 'interrupted'), `q6 interrupt ${phase}: notify interrupted`);
+  }
+  const intRacing = reduceSession(mkGuestRaceQ6(), { t: 'interrupt' }, 3000, CFG);
+  ok(intRacing.state.phase === 'racing' && intRacing.state.attemptId === mkGuestRaceQ6().attemptId, 'q6 interrupt racing: no-op');
+  const intPre = reduceSession(initialSessionState(), { t: 'interrupt' }, 0, CFG);
+  eq(intPre.state, initialSessionState(), 'q6 interrupt idle: no-op');
+  for (const phase of ['connecting', 'queued', 'matched', 'roomConnecting', 'countdown'] as const) {
+    const base = mkPre(phase);
+    const r = reduceSession(base, { t: phase === 'matched' ? 'leave' : 'cancel' }, 1000, CFG);
+    ok(r.state.phase === 'preflight' && r.state.error === null && r.state.attemptId === base.attemptId + 1, `q6 cancel/leave ${phase}: preflight attempt+1`);
+    const stale = reduceSession(r.state, { t: 'matched', role: 'host', attemptId: base.attemptId }, 1100, CFG);
+    ok(stale.state.phase === 'preflight' && stale.effects.length === 0, `q6 late matched after ${phase} cancel: old attempt ignored`);
+  }
+  let conBump: SessionState = initialSessionState();
+  conBump = reduceSession(conBump, { t: 'enter' }, 0, CFG).state;
+  conBump = reduceSession(conBump, { t: 'startSearch' }, 10, CFG).state;
+  const conBumpErr = reduceSession(conBump, { t: 'lobbyError', closeCode: 4001 }, 100, CFG);
+  ok(conBumpErr.state.phase === 'preflight' && conBumpErr.state.error === 'version_mismatch' && conBumpErr.state.attemptId === conBump.attemptId + 1, 'q6 error pre-race: lobbyError bumps attempt');
+  const qQueued = mkPre('queued');
+  const qEnd = reduceSession(qQueued, { t: 'timerFired', id: 'queueEnd' }, 46000, CFG);
+  ok(qEnd.state.phase === 'preflight' && qEnd.state.error === 'queue_timeout' && qEnd.state.attemptId === qQueued.attemptId + 1, 'q6 error pre-race: queue timeout bumps attempt');
+  const lateLobbyErr = reduceSession(mkPre('matched'), { t: 'lobbyError', closeCode: 4001 }, 100, CFG);
+  ok(lateLobbyErr.state.phase === 'matched' && lateLobbyErr.effects.length === 0, 'q6 late lobbyError in matched ignored');
+  const lateLobbyErrRc = reduceSession(mkPre('roomConnecting'), { t: 'lobbyError', code: 'relay_unavailable' }, 100, CFG);
+  ok(lateLobbyErrRc.state.phase === 'roomConnecting' && lateLobbyErrRc.effects.length === 0, 'q6 late lobbyError in roomConnecting ignored');
+  const preCancel = mkPre('queued');
+  const cancelled = reduceSession(preCancel, { t: 'cancel' }, 100, CFG);
+  const reSearch = reduceSession(cancelled.state, { t: 'startSearch' }, 1000, CFG);
+  eq(reSearch.state.attemptId, preCancel.attemptId + 2, 'q6 restart after cancel: attempt monotonic incremented');
+  let resBase = mkGuestRaceQ6();
+  resBase = reduceSession(resBase, { t: 'finishReceived', winner: 'host', reason: 'sunk', tick: 5 }, 3000, CFG).state;
+  resBase = reduceSession(resBase, { t: 'sinkDone' }, 3500, CFG).state;
+  const resLeaveQ6 = reduceSession(resBase, { t: 'leave' }, 4000, CFG);
+  ok(resLeaveQ6.state.phase === 'preflight' && resLeaveQ6.state.attemptId === resBase.attemptId + 1, 'q6 leave result: preflight attempt+1');
+
+  // Authoritative outcomes still hold under the neutral policy.
+  const peerWin = reduceSession(mkGuestRaceQ6(), { t: 'peerLeft' }, 3000, CFG);
+  ok(peerWin.state.phase === 'sinking' && peerWin.state.outcome?.result === 'victory' && peerWin.state.outcome?.reason === 'disconnect', 'q6 peerLeft racing still awards victory');
+  const finishWin = reduceSession(mkGuestRaceQ6(), { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 10 }, 3000, CFG);
+  ok(finishWin.state.phase === 'sinking' && finishWin.state.outcome?.result === 'victory' && finishWin.state.outcome?.reason === 'sunk', 'q6 finish racing still authoritative');
+  const surrenderQ6 = reduceSession(mkGuestRaceQ6(), { t: 'surrender' }, 3000, CFG);
+  ok(surrenderQ6.state.phase === 'sinking' && surrenderQ6.state.outcome?.result === 'defeat' && surrenderQ6.state.outcome?.reason === 'surrender', 'q6 local surrender racing still defeat');
+  let hostIdle = mkPre('countdown');
+  hostIdle = reduceSession(hostIdle, { t: 'timerFired', id: 'countdown' }, 60 + DEFAULT_CONFIG.countdownMs, CFG).state;
+  const idleWin = reduceSession(hostIdle, { t: 'timerFired', id: 'idleConcede' }, 60 + DEFAULT_CONFIG.countdownMs + DEFAULT_CONFIG.idleConcedeMs, CFG);
+  ok(idleWin.state.phase === 'sinking' && idleWin.state.outcome?.result === 'victory' && idleWin.state.outcome?.reason === 'idle', 'q6 host idleConcede still victory idle');
 }
 
 // ---------- purity, isolation, determinism, fuzz ----------
@@ -2006,13 +2159,13 @@ function resultSnapshot(): SessionState {
   const stopRace1012 = reduceSession(mkRace('guest'), { t: 'roomError', closeCode: 1012 }, 3000, CFG);
   ok(stopRace1012.state.phase === 'preflight' && stopRace1012.state.error === 'relay_unavailable', 'o5 fsm: closeCode 1012 mid-race terminal error');
   const otherRaceErr = reduceSession(mkRace('host'), { t: 'roomError', code: 'network' }, 3000, CFG);
-  ok(otherRaceErr.state.phase === 'sinking' && otherRaceErr.state.outcome?.reason === 'disconnect', 'o5 fsm: non-unavailable racing roomError still concedes disconnect');
+  ok(otherRaceErr.state.phase === 'preflight' && otherRaceErr.state.error === 'network' && otherRaceErr.state.outcome === null && hasEffect(otherRaceErr.effects, 'closeRoom'), 'o5/q6 fsm: non-unavailable racing roomError exits neutrally without defeat');
   const staleSocket = reduceSession(mkRace('host'), { t: 'socketClosed', attemptId: 99 }, 3000, CFG);
   ok(staleSocket.state.phase === 'racing' && staleSocket.state.outcome === null, 'o5 fsm: stale attempt socketClosed ignored');
   const stopSocket1012 = reduceSession(mkRace('guest'), { t: 'socketClosed', closeCode: 1012 }, 3000, CFG);
   ok(stopSocket1012.state.phase === 'preflight' && stopSocket1012.state.error === 'relay_unavailable' && stopSocket1012.state.outcome === null && hasEffect(stopSocket1012.effects, 'closeRoom'), 'o5 fsm: socketClosed closeCode 1012 mid-race shows terminal error');
   const dropSocket1006 = reduceSession(mkRace('guest'), { t: 'socketClosed', closeCode: 1006 }, 3000, CFG);
-  ok(dropSocket1006.state.phase === 'sinking' && dropSocket1006.state.outcome?.reason === 'disconnect', 'o5 fsm: socketClosed 1006 mid-race still concedes disconnect');
+  ok(dropSocket1006.state.phase === 'preflight' && dropSocket1006.state.error === 'network' && dropSocket1006.state.outcome === null && hasEffect(dropSocket1006.effects, 'closeRoom'), 'o5/q6 fsm: socketClosed 1006 mid-race exits neutrally without defeat');
   const staleFinish = reduceSession(mkRace('host'), { t: 'finishReceived', winner: 'guest', reason: 'sunk', tick: 1, attemptId: 99 }, 3000, CFG);
   ok(staleFinish.state.phase === 'racing' && staleFinish.state.outcome === null, 'o5 fsm: stale attempt finishReceived ignored');
   let pre: SessionState = initialSessionState();

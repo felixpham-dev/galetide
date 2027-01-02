@@ -18,6 +18,7 @@ export const ERROR_COPY: Record<QuickErrorCode, string> = {
   busy: 'Quick Match is busy right now — try again shortly.',
   cooldown: 'Wait a moment before searching again.',
   daily_limit: 'Free daily 1v1 plays are used up. Resets 00:00 UTC.',
+  interrupted: 'Cancelled — you left before the match started.',
 };
 
 export const PEER_IDLE_TEXT = 'Rival is idle';
