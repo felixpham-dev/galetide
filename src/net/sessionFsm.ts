@@ -28,7 +28,8 @@ export type QuickErrorCode =
   | 'network'
   | 'busy'
   | 'cooldown'
-  | 'daily_limit';
+  | 'daily_limit'
+  | 'interrupted';
 
 export type TimerId =
   | 'connect'
@@ -91,7 +92,8 @@ export type SessionEvent =
   | { t: 'roomOpened'; attemptId?: number }
   | { t: 'peerJoined'; attemptId?: number }
   | { t: 'guestReady'; startMsg: unknown; attemptId?: number }
-  | { t: 'startReceived'; attemptId?: number }
+  | { t: 'startReceived'; attemptId?: number; countdownMs?: number }
+  | { t: 'interrupt'; attemptId?: number }
   | { t: 'timerFired'; id: TimerId; attemptId?: number; gen?: number }
   | { t: 'cancel'; attemptId?: number }
   | { t: 'leave'; attemptId?: number }
@@ -176,6 +178,12 @@ export function mapCloseCode(code: number): QuickErrorCode {
   }
 }
 
+export function guestCountdownMsForRtt(rttMs: number, countdownMs: number): number {
+  if (!Number.isFinite(countdownMs) || countdownMs <= 0) return 0;
+  if (!Number.isFinite(rttMs) || rttMs <= 0) return countdownMs;
+  return Math.max(0, Math.min(countdownMs, countdownMs - Math.round(rttMs / 2)));
+}
+
 function cloneState(state: SessionState): SessionState {
   return {
     ...state,
@@ -239,6 +247,7 @@ export function reduceSession(
     opts: { closeLobby?: boolean; closeRoom?: boolean; notify?: QuickErrorCode } = {},
   ): void => {
     next.phase = 'preflight';
+    next.attemptId = state.attemptId + 1;
     next.error = error;
     next.outcome = null;
     next.resultAt = null;
@@ -328,7 +337,7 @@ export function reduceSession(
         return { state: next, effects };
       }
       if (event.id === 'peerLost' && next.role === 'guest') {
-        concede('disconnect');
+        toPreflight('disconnected', { closeRoom: true, notify: 'disconnected' });
         return { state: next, effects };
       }
       if (event.id === 'idleWarn' && next.role === 'host') {
@@ -450,8 +459,21 @@ export function reduceSession(
       if (next.phase === 'roomConnecting' && next.role === 'guest') {
         next.phase = 'countdown';
         cancel('connect');
-        arm('countdown', now + cfg.countdownMs);
+        const rawMs = event.countdownMs;
+        const durMs = rawMs === undefined || !Number.isFinite(rawMs) ? cfg.countdownMs : Math.max(0, Math.min(cfg.countdownMs, rawMs));
+        arm('countdown', now + durMs);
         effects.push({ t: 'ui', screen: 'countdown' });
+      }
+      return { state: next, effects };
+    }
+    case 'interrupt': {
+      if (isPreRace(next.phase)) {
+        const phase = next.phase;
+        toPreflight('interrupted', {
+          closeLobby: phase === 'connecting' || phase === 'queued' || phase === 'matched',
+          closeRoom: phase === 'matched' || phase === 'roomConnecting' || phase === 'countdown',
+          notify: 'interrupted',
+        });
       }
       return { state: next, effects };
     }
@@ -484,12 +506,10 @@ export function reduceSession(
     }
     case 'socketClosed': {
       if (next.phase === 'racing') {
-        // 1012/503 close without a ctrl stop frame is still the operator kill switch.
-        if (event.closeCode !== undefined && mapCloseCode(event.closeCode) === 'relay_unavailable') {
-          toPreflight('relay_unavailable', { closeRoom: true, notify: 'relay_unavailable' });
-        } else {
-          concede('disconnect');
-        }
+        const closeErr = event.closeCode !== undefined ? mapCloseCode(event.closeCode) : 'network';
+        // 1012/503 close without a ctrl stop frame is still the operator kill switch; any other
+        // local socket loss has no confirmed outcome, so leave neutrally instead of conceding defeat.
+        toPreflight(closeErr, { closeRoom: true, notify: closeErr });
       } else if (isPreRace(next.phase)) {
         cancelPreRace(event.closeCode !== undefined ? mapCloseCode(event.closeCode) : 'disconnected');
       }
@@ -500,9 +520,9 @@ export function reduceSession(
       if (next.phase === 'roomConnecting' || next.phase === 'countdown') {
         toPreflight(errCode, { closeRoom: true, notify: errCode });
       } else if (next.phase === 'racing') {
-        // Operator kill switch (ctrl stop / 1012 / unavailable) ends the match with a terminal error panel.
-        if (errCode === 'relay_unavailable') toPreflight(errCode, { closeRoom: true, notify: errCode });
-        else concede('disconnect');
+        // Operator kill switch (ctrl stop / 1012 / unavailable) ends with a terminal error panel;
+        // other room errors cannot confirm a winner, so never concede a false defeat.
+        toPreflight(errCode, { closeRoom: true, notify: errCode });
       }
       return { state: next, effects };
     }
@@ -603,6 +623,7 @@ export function reduceSession(
           const until = next.cooldownUntil ?? timers.requeueCooldown ?? null;
           const keepCooldown = until !== null && now < until;
           next.phase = 'preflight';
+          next.attemptId = state.attemptId + 1;
           next.error = null;
           next.outcome = null;
           next.resultAt = null;
