@@ -3,6 +3,12 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { buildHeadersText, netOrigins } from './buildHeaders.ts';
 import {
+  sideCue as quickSideCue,
+  quickBroadsideHud,
+  quickChargeHud,
+  QUICK_DOUBLE_HOLD_MS,
+} from '../src/quick/hud.ts';
+import {
   TouchControls,
   TOUCH_DOUBLE_HOLD_MS,
   TOUCH_RESTART_CONFIRM_MS,
@@ -6439,7 +6445,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     ok(quickMainSrc.includes('setDuelEnemyKind') === false && quickViewSrc.includes("setDuelEnemyKind('duel')") && quickViewSrc.includes('setDuelGhost(null)'), 'O4 view disables ghost/daily and sets duel enemy kind');
     ok(/applyWireEvents/.test(quickViewSrc) && !/predictLocalFire|skipSelfFired|localFireCueAt/.test(quickViewSrc) && /broadsideFx/.test(quickViewSrc) && /extraRenderZones/.test(quickViewSrc), 'Q4 view maps authoritative fired events without local prediction/skip');
     ok(/44px/.test(quickCss) && /safe-area-inset/.test(quickCss) && /prefers-reduced-motion/.test(quickCss), 'O4 quick CSS mobile/a11y rules');
-    ok(/data-qc="left"/.test(quickHtml) && /id="qmTouch"/.test(quickHtml), 'O4 quick html single local touch control set');
+    ok(/id="touch-controls"/.test(quickHtml) && /data-touch-control="fire"/.test(quickHtml) && /id="touch-controls"[^>]*hidden/.test(quickHtml), 'O4 quick html single local touch control set (solo touch parity)');
     ok(!/QUICK PVP HARNESS|demoCheck|viewBtn|restartBtn/.test(quickHtml), 'O4 quick html removed harness chrome');
     ok(/<script type="module" src="\/src\/quickBoot\.ts"><\/script>/.test(quickHtml) && /<link rel="stylesheet" href="\/src\/quick\/quick\.css"/.test(quickHtml) && !/https?:\/\//.test(quickHtml), 'O4 quick html loads only local boot/css, no external URLs');
     ok(quickHtml.includes('BROADSIDE QUICK MATCH') && quickHtml.includes('No accounts, chat or match history.') && /TRY AGAIN/.test(quickHtml), 'O4 preflight/error copy present');
@@ -6513,12 +6519,12 @@ function approx(a: number, b: number, eps: number, msg: string): void {
 
   // A11y/copy/help/privacy
   ok(quickHtml.includes('aria-describedby="qmErrorText"'), 'O5 a11y: error dialog describedby');
-  ok(/class="qm-ship qm-self" role="group"/.test(quickHtml) && /class="qm-ship qm-foe" role="group"/.test(quickHtml), 'O5 a11y: ship HUD groups');
+  ok(/id="qmSelfBlock"[^>]*role="group"/.test(quickHtml) && /id="qmFoeBlock"[^>]*role="group"/.test(quickHtml) && /aria-label="Your ship"/.test(quickHtml) && /aria-label="Rival ship"/.test(quickHtml), 'O5 a11y: ship HUD groups');
   ok(/id="quickCanvas"[^>]*role="img"/.test(quickHtml), 'O5 a11y: canvas role img + label');
   ok(/id="qmToast"[^>]*role="status"[^>]*aria-live="polite"/.test(quickHtml) && !/id="qmToast"[^>]*aria-hidden/.test(quickHtml) && /id="qmSrStatus"[^>]*role="status"/.test(quickHtml), 'Q4 a11y: toast live status + sr status for non-toast announces');
   ok(quickHtml.includes('<details id="qmHelp"') && quickHtml.includes('<summary>Help &amp; controls</summary>'), 'O5 help: accessible details reference');
   ok(quickHtml.includes('Keep screen on — hiding or locking concedes the duel.'), 'O5 help: keep-screen-on warning');
-  ok(quickHtml.includes('W/S or Up/Down throttle') && quickHtml.includes('tap DOUBLE') && quickHtml.includes('hold SLOW') && quickHtml.includes('Rotate to landscape to play'), 'O5 help: desktop + touch controls reference');
+  ok(quickHtml.includes('W/S or Up/Down throttle') && quickHtml.includes('hold 0.45s, release for double-shot') && quickHtml.includes('tap FIRE, hold 0.45s and release for a double-shot') && quickHtml.includes('Rotate to landscape to play'), 'O5 help: desktop + touch controls reference (solo parity)');
   ok(quickHtml.includes('Rivals still receive your approximate region'), 'O5 region: honest local-only notice');
   ok(quickHtml.includes('No accounts, chat or match history.') && /no analytics or ads/.test(quickHtml) && /no IP, token or payload logs/i.test(quickHtml), 'O5 privacy: notice wording');
   ok(quickHtml.includes('SHOW MY REGION ON SCREEN') || quickMain.includes('SHOW MY REGION ON SCREEN'), 'O5 region: local-only toggle label');
@@ -6534,10 +6540,10 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/prefers-reduced-motion: reduce[\s\S]*transition: none/.test(quickCss), 'O5 a11y: reduced-motion CSS expanded');
 
   // Input keyboard/AT + cleanup
-  ok(/AbortController/.test(quickInput) && /buttonAbort\?\.abort\(\)/.test(quickInput), 'O5 input: rebind/destroy aborts listeners');
+  ok(/AbortController/.test(quickInput) && /touchAbort\?\.abort\(\)/.test(quickInput), 'O5 input: rebind/destroy aborts listeners');
   ok(/isTextEntryTarget/.test(quickInput) && /isControlTarget/.test(quickInput) && /activation/.test(quickInput), 'O5 input: global keys guard text entry/control activation');
-  ok(/detail !== 0/.test(quickInput) && /addEventListener\('click'/.test(quickInput), 'O5 input: fire/dbl AT click support');
-  ok(/addEventListener\('keydown'/.test(quickInput) && /ke\.key !== ' ' && ke\.key !== 'Enter'/.test(quickInput), 'O5 input: hold controls keyboard support');
+  ok(/preventCtx/.test(quickInput) && /addEventListener\('click'/.test(quickInput) && /touch\.release\(/.test(quickInput) && /queueShot\(released\.durationMs\)/.test(quickInput), 'O5 input: touch buttons prevent click/contextmenu, release queues tap/double');
+  ok(/addEventListener\('keydown'/.test(quickInput) && /const activation = e\.code === 'Space' \|\| e\.code === 'Enter' \|\| e\.key === ' ' \|\| e\.key === 'Enter'/.test(quickInput) && /startExternalFire\('key'/.test(quickInput), 'O5 input: hold controls keyboard support + activation guard');
 
   // Lifecycle
   ok(quickMain.includes('BLUR_AWAY_GRACE_MS = 3000') && quickMain.includes('armAwayGrace') && quickMain.includes("'portrait'") && quickMain.includes('awayConcede'), 'O5 lifecycle: shared away grace + portrait + concede');
@@ -6560,34 +6566,33 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/localStorage\.getItem\(key\)/.test(quickView) && !/localStorage\.(setItem|removeItem)/.test(quickView), 'O5 quality: solo prefs read-only (never written by quick)');
   ok(!/new AudioContext/.test(quickMain + quickView + transport), 'O5 audio: no second AudioContext outside GameAudio');
 
-  // MN1 Quick UI/input parity: touch gating, two clusters, SLOW, orientation, framing, read-only audio.
+  // MN1/Q5 Quick UI/input parity: solo touch layout, orientation, framing, read-only audio.
   {
     const scene = read('src/render/scene.ts');
     const readmeNow = read('README.md');
-    ok(/id="qmTouchLeft"/.test(quickHtml) && /id="qmTouchRight"/.test(quickHtml) && /data-qc="slow"/.test(quickHtml), 'MN1 html: two touch clusters + slow control');
-    ok(['left', 'right', 'thr', 'slow', 'fire', 'dbl'].every((c) => quickHtml.includes(`data-qc="${c}"`)) && /id="qmTouch"[^>]*hidden/.test(quickHtml), 'MN1 html: six controls + hidden by default');
-    ok(['LEFT', 'RIGHT', 'THROTTLE', 'SLOW', 'FIRE', 'DOUBLE'].every((t) => quickHtml.includes(t)) && /aria-label="Steer left"/.test(quickHtml) && /aria-label="Slow or cut throttle"/.test(quickHtml), 'MN1 html: clear touch labels + aria labels');
+    ok(/id="touch-controls"/.test(quickHtml) && /id="touch-throttle"/.test(quickHtml) && /class="touch-left"/.test(quickHtml) && /class="touch-right"/.test(quickHtml) && /id="touch-casual-controls"/.test(quickHtml), 'MN1/Q5 html: solo touch layout left throttle/steer + right boost/brake/fire');
+    ok(['throttle', 'steer-left', 'steer-right', 'boost', 'brake', 'fire'].every((c) => quickHtml.includes(`data-touch-control="${c}"`)) && /id="touch-controls"[^>]*aria-hidden="true"[^>]*hidden/.test(quickHtml), 'MN1/Q5 html: six solo touch controls + hidden/aria-hidden by default');
+    ok(['BOOST', 'BRAKE', 'FIRE', 'THROTTLE', '◀', '▶'].every((t) => quickHtml.includes(t)) && /aria-label="Steer left"/.test(quickHtml) && /aria-label="Steer right"/.test(quickHtml) && /aria-label="Fire"/.test(quickHtml) && !/Slow or cut throttle|Double shot/.test(quickHtml), 'MN1/Q5 html: solo touch labels + aria labels, no SLOW/DOUBLE buttons');
     ok(/id="qmHint"/.test(quickHtml) && /class="qm-help-kb"/.test(quickHtml) && /class="qm-help-touch"/.test(quickHtml) && /id="qmRotateNote"/.test(quickHtml) && /id="qmRotate"/.test(quickHtml), 'MN1 html: hint + device help split + rotate note/overlay');
-    ok((quickHtml.match(/data-qm-start/g) || []).length >= 2, 'MN1 html: preflight match-entry links gated');
-    ok(/body:not\(\.touch-input\)\s+#qmTouch/.test(quickCss) || /body:not\(\.touch-input\)\s*#qmTouch/.test(quickCss), 'MN1 css: desktop hides touch controls');
-    ok(/\.qm-touch-left/.test(quickCss) && /\.qm-touch-right/.test(quickCss) && /\.qm-touch-cluster\s*\{[^}]*gap:\s*8px/.test(quickCss) && /\.qm-touch-right\s*\{[^}]*repeat\(2,/.test(quickCss) && /\.qm-touch button\s*\{[^}]*min-height:\s*56px/.test(quickCss), 'MN1 css: two clusters + gap>=8 + 2x2 right + >=56px controls');
-    ok(/body\.touch-input\s+\.qm-hint/.test(quickCss) && /body\.touch-input\s+\.qm-help-kb/.test(quickCss) && /\.qm-rotate-note/.test(quickCss), 'MN1 css: device-aware help/hint + rotate note');
-    ok(/isTextEntryTarget/.test(quickInput) && /isControlTarget/.test(quickInput) && /held[^=]*=\s*\{[^}]*slow/.test(quickInput) && /this\.held\.slow/.test(quickInput) && /debugState\(|snapshot\(/.test(quickInput), 'MN1 input: guard helpers + slow hold + debug state');
+    ok((quickHtml.match(/data-qm-start/g) || []).length === 1, 'Q5 html: single preflight match-entry link (SAIL SOLO) gated');
+    ok(/\.touch-controls\[hidden\][\s\S]{0,80}body:not\(\.touch-input\) \.touch-controls/.test(quickCss), 'MN1/Q5 css: desktop/hidden hides touch controls');
+    ok(/\.touch-left\s*\{/.test(quickCss) && /\.touch-right\s*\{[^}]*gap:\s*8px/.test(quickCss) && /\.touch-btn\s*\{[^}]*min-height:\s*56px/.test(quickCss) && /\.touch-casual-controls\s*\{[^}]*gap:\s*8px/.test(quickCss) && /\.touch-fire-btn\s*\{[^}]*width:\s*88px[^}]*height:\s*88px/.test(quickCss), 'MN1/Q5 css: solo touch clusters + >=56px controls + 88px round fire');
+    ok(/body\.touch-input \.duel-controls\s*\{[^}]*display:\s*none/.test(quickCss) && /body\.touch-input \.qm-help-kb/.test(quickCss) && /body:not\(\.touch-input\) \.qm-help-touch/.test(quickCss) && /\.qm-rotate-note/.test(quickCss), 'MN1 css: device-aware help/hint + rotate note');
+    ok(/isTextEntryTarget/.test(quickInput) && /isControlTarget/.test(quickInput) && /new TouchControls\(\)/.test(quickInput) && /fireHoldState\(/.test(quickInput) && /debugState\(/.test(quickInput) && /cameraAxes\(/.test(quickInput), 'MN1/Q5 input: guard helpers + TouchControls state + debug/camera state');
     ok(/isTouchPortrait/.test(quickMain) && /orientationchange/.test(quickMain) && /armAwayGrace/.test(quickMain) && /rotateActive/.test(quickMain) && !/portraitTimer/.test(quickMain), 'MN1 orientation: single shared timer + portrait gate');
     ok(/maxDuelAspect/.test(scene) && /getDuelFramingInfo/.test(scene) && /clampDuelFov/.test(scene) && /QUICK_MAX_DUEL_ASPECT\s*=\s*1\.84/.test(quickView) && /maxDuelAspect:\s*QUICK_MAX_DUEL_ASPECT/.test(quickView) && /debugFraming/.test(quickView), 'MN1 framing: default-off opt-in + actual metrics');
     ok(/DUEL_SOUND_KEY/.test(quickView) && /DUEL_MUTE_KEY/.test(quickView) && /parseSoundVolume/.test(quickView) && /parseMuted/.test(quickView) && /readQuickAudioPrefs/.test(quickView), 'MN1 audio: solo sound/mute read-only helper');
     ok(/readQuickAudioPrefs/.test(quickMain) && /audio\.setVolume\(/.test(quickMain) && /audio\.setMuted\(/.test(quickMain) && /audioVolume:/.test(quickMain) && /audioMuted:/.test(quickMain) && /addEventListener\('storage'/.test(quickMain), 'MN1 audio: prefs applied + live storage + debug fields');
     ok(/input:\s*(?:input\.debugState\(\)|\{)/.test(quickMain) && /framing:/.test(quickMain) && /__quickDebug[^}]*snapshot: \(\) => debugSnapshot\(\)/.test(quickMain), 'MN1 debug: additive input/framing/audio snapshot only');
-    ok(/SLOW/.test(readmeNow) && /Rotate to landscape/.test(readmeNow) && !/hold L \/ FWD \/ R/.test(readmeNow), 'MN1 README: Quick controls updated');
-    ok(/quality, motion, sound and mute preferences read-only/i.test(readmeNow) && !/quality\/motion preferences read-only/.test(readmeNow) && /__quickDebug/.test(readmeNow), 'MN1 README: sound/mute read-only + debug hook documented');
-    ok(/isControlTarget/.test(quickInput) && /input, select, textarea/.test(quickInput) && /held\[control\]\.add|held\[control as HoldControl\]\.add/.test(quickInput) && /endKeyHold/.test(quickInput) && /closest\('#qmTouch'\)/.test(quickInput), 'MN1 input: multi-source holds + non-text controls + cluster contextmenu');
-    ok(/keydown[\s\S]{0,200}isTouchPortrait\(\)[\s\S]{0,80}preventDefault/.test(quickMain) && /coarseQuery\.addEventListener\('change', \(\) => \{\s*input\.clear\(\)/.test(quickMain) && /summary, input, select, textarea/.test(quickMain) && /wakeLockEpoch/.test(quickMain) && /clearBlurTimer\(\);\s*input\.clear\(\)/.test(quickMain), 'MN1 lifecycle: portrait link keydown, coarse clear, summary tab, wake-lock epoch, offline timer');
+    ok(/hold 0\.45 s/.test(readmeNow) && /BOOST \/ BRAKE/.test(readmeNow) && /Rotate to landscape/.test(readmeNow) && !/hold L \/ FWD \/ R/.test(readmeNow), 'MN1/Q5 README: Quick controls updated');
+    ok(/quality, motion, sound and mute preferences read-only/i.test(readmeNow) && /control-scheme \(`galetide\.duel\.casual\.v1`\) preferences without writing/.test(readmeNow) && /__quickDebug/.test(readmeNow), 'MN1/Q5 README: solo prefs read-only (incl. casual) + debug hook documented');
+    ok(/isControlTarget/.test(quickInput) && /'button, a\[href\], summary, \[role="button"\], input, select, textarea'/.test(quickInput) && /querySelector<HTMLElement>\('#touch-controls'\)/.test(quickInput) && /querySelector<HTMLElement>\('#quickCanvas'\)/.test(quickInput) && /'contextmenu'/.test(quickInput) && /pointercancel/.test(quickInput) && /lostpointercapture/.test(quickInput), 'MN1/Q5 input: non-text controls + touch cluster/canvas contextmenu + cancel/lostcapture');
+    ok(/keydown[\s\S]{0,200}isTouchPortrait\(\)[\s\S]{0,80}preventDefault/.test(quickMain) && /coarseQuery\.addEventListener\('change', onPointerMediaChange\)/.test(quickMain) && /fineQuery\.addEventListener\('change', onPointerMediaChange\)/.test(quickMain) && /summary, input, select, textarea/.test(quickMain) && /wakeLockEpoch/.test(quickMain) && /addEventListener\('focus'[\s\S]{0,600}input\.clear\(\)/.test(quickMain), 'MN1/Q5 lifecycle: portrait link keydown, coarse/fine clear, summary tab, wake-lock epoch, focus portrait clear');
     ok(/reason !== 'portrait' \|\| awayReason === 'portrait'/.test(quickMain) && /framing: fsm\.phase === 'racing'/.test(quickMain), 'MN1 orientation/debug: portrait grace takeover + framing null outside racing');
     const quickPrefCalls = Array.from(quickView.matchAll(/readSoloPref\(([^)]+)\)/g)).map((m) => m[1].trim()).filter((k) => !k.includes(':'));
     ok(quickPrefCalls.length >= 4 && quickPrefCalls.every((k) => ['DUEL_QUALITY_KEY', 'DUEL_MOTION_KEY', 'DUEL_SOUND_KEY', 'DUEL_MUTE_KEY'].includes(k)) && !/sessionStorage|localStorage\.(?:clear|removeItem|setItem)/.test(quickView), 'MN1 audio: solo prefs read-only + allowlisted keys only');
     ok(!/sessionStorage|localStorage\.(?:clear|removeItem)/.test(quickMain) && !/sessionStorage/.test(quickInput), 'MN1 storage: no remove/clear/sessionStorage in quick');
   }
-
   // Worker logging/obs config
   ok(/\[observability\]/.test(wrangler) && /\[observability\.logs\]/.test(wrangler) && /invocation_logs = false/.test(wrangler) && /head_sampling_rate = 0\.1/.test(wrangler), 'O5 worker: observability without invocation logs');
   ok(/QUICK_MATCH_MODE = "stop"/.test(wrangler), 'O5 worker: committed mode stays stop');
@@ -6732,7 +6737,7 @@ function approx(a: number, b: number, eps: number, msg: string): void {
       indexHtml.includes('data-scheme="touch"') &&
       indexHtml.includes('W/S or ↑/↓') &&
       indexHtml.includes('STEER') &&
-      indexHtml.includes('Quick Match: W/S throttle · A/D steer · F/Space fire · G double-shot · Esc/Leave concede (no pause). Touch: hold ◀/▶, THROTTLE, SLOW, FIRE, DOUBLE, LEAVE; landscape only. Leaving, hiding the tab or locking the screen concedes the duel.') &&
+      indexHtml.includes('Quick Match: W/S throttle · A/D steer · SPACE / F / click fire (hold 0.45s, release = double-shot) · C camera · Esc/Leave concede (no pause). Touch: hold ◀/▶, drag THROTTLE (Standard) or hold BOOST/BRAKE (Casual), tap FIRE, hold 0.45s, release for a double-shot, CAM/⟲, LEAVE; landscape only. Leaving, hiding the tab or locking the screen concedes the duel.') &&
       !/Quick Match controls will be listed here when it opens/.test(indexHtml),
     'Q2 settings: Controls reference keyboard/touch + Quick note',
   );
@@ -6986,14 +6991,14 @@ function approx(a: number, b: number, eps: number, msg: string): void {
     );
   }
   ok(
-    quickHtml.includes('F or Space tap fire, G double shot, Esc or Leave = concede') &&
+    quickHtml.includes('hold 0.45s, release for double-shot') &&
+      quickHtml.includes('tap FIRE, hold 0.45s and release for a double-shot') &&
       !/double-click/i.test(quickHtml) &&
       !/G or double-click/i.test(readme) &&
       /Tap Space \/ F \/ click/.test(readme) &&
       /Hold Space \/ F \/ click ≥ 0\.45 s/.test(readme) &&
-      /F or Space tap fire, G double shot/.test(readme) &&
-      quickHtml.includes('tap DOUBLE for a double shot'),
-    'MN2 copy: Quick help/README drop double-click; README solo desktop lists F',
+      !/tap DOUBLE|G double shot|hold SLOW/.test(quickHtml),
+    'MN2/Q5 copy: Quick help follows solo hold-to-double; README solo desktop lists F',
   );
   ok(
     DUEL_QUALITY_KEY === 'galetide.duel.quality.v1' &&
@@ -7204,9 +7209,10 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   );
   ok(
     /prefers-reduced-motion: reduce[\s\S]*\.qm-rival-pill/.test(quickCss) &&
-      /\.qm-ship strong\s*\{[^}]*white-space:\s*nowrap/.test(quickCss) &&
-      /\.qm-ship strong\s*\{[^}]*text-overflow:\s*ellipsis/.test(quickCss),
-    'Q1 css: reduced-motion + HUD callsign ellipsis',
+      /\.hull-head \.label > span\s*\{[^}]*overflow:\s*hidden/.test(quickCss) &&
+      /\.hull-head \.label > span\s*\{[^}]*text-overflow:\s*ellipsis/.test(quickCss) &&
+      /\.hull-head \.label > span\s*\{[^}]*white-space:\s*nowrap/.test(quickCss),
+    'Q1/Q5 css: reduced-motion + HUD callsign ellipsis on solo hull label',
   );
 
   // quickMain/QuickView wiring.
@@ -7475,11 +7481,11 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/fx:\s*Object\.freeze\(/.test(quickMain) && /firedApplied/.test(quickMain) && /muzzleCues/.test(quickMain) && /shells/.test(quickMain) && /queuedFx/.test(quickMain), 'Q4 debug: snapshot exposes frozen firedApplied/muzzleCues/shells/queuedFx');
   ok(/debugFx\(/.test(quickView) && /firedApplied/.test(quickView) && /muzzleCues/.test(quickView) && /queuedFx/.test(quickView) && /shells: this\.lastFrame\?\.shells\.length \?\? 0/.test(quickView), 'Q4 debug: view counts fired/muzzle/shells');
 
-  ok(/pointerAt/.test(quickInput) && /keyAt/.test(quickInput) && /800/.test(quickInput) && /clearFire\(\)/.test(quickInput) && /if \(!isHold\)[\s\S]{0,500}addEventListener\('keydown'/.test(quickInput) && /ke\.ctrlKey \|\| ke\.metaKey \|\| ke\.altKey/.test(quickInput) && /me\.detail !== 0 \|\| me\.ctrlKey \|\| me\.metaKey \|\| me\.altKey/.test(quickInput), 'Q4 input: fire/dbl pointer+key dedupe window + modifier guard + fire/dbl keydown + clearFire');
+  ok(/clearFire\(\)/.test(quickInput) && /if \(e\.ctrlKey \|\| e\.metaKey \|\| e\.altKey\) return;/.test(quickInput) && /if \(e\.repeat\) return;/.test(quickInput) && /isTextEntryTarget/.test(quickInput) && /isControlTarget\(target\)/.test(quickInput) && /startExternalFire\('key'/.test(quickInput) && /releaseExternalFire\('key'/.test(quickInput) && /queueShot\(/.test(quickInput), 'Q4/Q5 input: modifier/repeat/text-entry/control guards + hold-release fire + clearFire');
   ok(/input\.clearFire\(\)/.test(quickMain), 'Q4 input: pre-fire queue cleared on entering racing');
 
-  ok(/justify-content:\s*flex-start/.test(quickCss) && !/#quickHud\s*\{[^}]*justify-content:\s*space-between/.test(quickCss) && /\.qm-hud-bottom\s*\{[^}]*margin-top:\s*auto/.test(quickCss), 'Q4 CSS: HUD top flow + bottom anchored (no space-between center bar)');
-  ok(/\.qm-toast\s*\{[^}]*z-index:\s*26\b/.test(quickCss) && /\.qm-toast\s*\{[^}]*bottom:\s*max\(140px,\s*calc\(env\(safe-area-inset-bottom\) \+ 132px\)\)/.test(quickCss), 'Q4 CSS: toast above overlay + offset above touch cluster');
+  ok(/#duel-hud\s*\{[^}]*position:\s*absolute/.test(quickCss) && /\.duel-hulls\s*\{[^}]*position:\s*absolute/.test(quickCss) && /\.duel-bottom\s*\{[^}]*position:\s*absolute/.test(quickCss) && /#quickHud\s*\{[^}]*pointer-events:\s*none/.test(quickCss), 'Q4/Q5 CSS: solo HUD top hulls + bottom anchored panels, HUD layer non-blocking');
+  ok(/\.qm-toast\s*\{[^}]*z-index:\s*26\b/.test(quickCss) && /\.qm-toast\s*\{[^}]*bottom:\s*max\(176px,\s*calc\(env\(safe-area-inset-bottom\) \+ 168px\)\)/.test(quickCss) && /@media \(max-height: 380px\)[\s\S]{0,1600}\.qm-toast\s*\{[^}]*top:\s*calc\(108px/.test(quickCss), 'Q4/Q5 CSS: toast above overlay + offset above solo touch/bottom HUD, compact top on short screens');
   ok(/id="qmPill"[^>]*hidden/.test(quickHtml), 'Q4 html: relay pill hidden by default');
   ok(/const showHud = phase === 'countdown' \|\| phase === 'racing' \|\| phase === 'sinking';/.test(quickMain), 'Q4 HUD: visible countdown/racing/sinking only, hidden on result');
   ok(/pill\.hidden = !\(phase === 'racing' \|\| phase === 'sinking'\)/.test(quickMain), 'Q4 pill: relay status pill phase-gated');
@@ -7491,7 +7497,151 @@ function approx(a: number, b: number, eps: number, msg: string): void {
   ok(/back = \(1 - alpha\) \* \(span \/ 60\)/.test(timeline) && /out\.sort\(\(x, y\) => x\.a - y\.a/.test(timeline) && /0\.05 \* Math\.hypot\(b\.vx - a\.vx/.test(timeline), 'Q4 timeline: a-order matches + velocity cost + back-extrap constant');
   ok(/fsm\.phase !== 'racing' && fsm\.phase !== 'sinking'\) return;/.test(quickMain) && /if \(fxQueue\.length > 0 && \(fsm\.phase === 'racing' \|\| fsm\.phase === 'sinking'\)\)/.test(quickMain) && /takeDueFx\(fxQueue, sample\.tick, performance\.now\(\)\)/.test(quickMain), 'Q4 fxQueue: late result-phase ev ignored, queue drains only racing/sinking on consistent clock');
   ok(/toastEl\.hidden = false;\s*toastEl\.textContent = text;/.test(quickMain) && /toastEl\.hidden = true;\s*toastEl\.textContent = '';/.test(quickMain), 'Q4 toast: live region exposed before text mutation and cleared after hide');
-  ok(/authoritative `fired` event/.test(readme) && /In-match HUD & fire FX/.test(readme) && /sits along the top edge/.test(readme), 'Q4 README: guest authoritative fire/FX + HUD layout documented');
+  ok(/authoritative `fired` event/.test(readme) && /In-match HUD & fire FX/.test(readme) && /compact online strip above the hulls/.test(readme), 'Q4/Q5 README: guest authoritative fire/FX + solo HUD/online strip documented');
+}
+
+// --- Q5: Quick Match solo HUD/controls parity, touch detection, copy/help/links ---
+{
+  const read = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+  const quickMain = read('src/quickMain.ts');
+  const quickHtml = read('quick.html');
+  const quickCss = read('src/quick/quick.css');
+  const quickInput = read('src/quick/input.ts');
+  const quickView = read('src/quick/view.ts');
+  const quickHudSrc = read('src/quick/hud.ts');
+  const indexHtml = read('index.html');
+  const readme = read('README.md');
+
+  // Pure HUD helper contract (AC6) — no DOM/window/net in module.
+  ok(!/\b(document|window|localStorage|fetch|WebSocket|navigator)\b/.test(quickHudSrc.replace(/\/\/[^\n]*/g, '')), 'Q5 hud: pure module (no DOM/net/localStorage)');
+  ok(QUICK_DOUBLE_HOLD_MS === TOUCH_DOUBLE_HOLD_MS && QUICK_DOUBLE_HOLD_MS === 450 && QUICK_DOUBLE_HOLD_MS === DOUBLE_HOLD_TIME * 1000, 'Q5 hud: hold threshold matches solo TouchControls/DOUBLE_HOLD_TIME');
+  {
+    const minA = STANDARD_PLAYER_HANDLING.minAngle;
+    const maxA = STANDARD_PLAYER_HANDLING.maxAngle;
+    const port = quickSideCue(1, Math.PI / 2, minA, maxA);
+    const star = quickSideCue(-1, Math.PI / 2, minA, maxA);
+    ok(port.angleBearing && port.deg === 1 && port.turn === 'LEFT', 'Q5 hud: sideCue port bearing within 60-120 deg');
+    ok(!star.angleBearing && star.deg === 150 && star.turn === 'LEFT', 'Q5 hud: sideCue star bearing needs 150 deg left turn');
+    const ahead = quickSideCue(1, Math.PI / 6, minA, maxA);
+    ok(!ahead.angleBearing && ahead.turn === 'RIGHT' && ahead.deg === 30, 'Q5 hud: sideCue ahead-port target turns right 30 deg');
+    const behindStar = quickSideCue(-1, -Math.PI / 6, minA, maxA);
+    ok(!behindStar.angleBearing && behindStar.turn === 'LEFT' && behindStar.deg === 30, 'Q5 hud: sideCue starboard ±30 deg turns left 30 deg');
+  }
+  {
+    const base = {
+      self: { x: 0, z: 0, yaw: 0, reloadPort: 0, reloadStar: 0 },
+      foe: { x: 60, z: 0 },
+    };
+    const fire = quickBroadsideHud(base);
+    ok(fire.port.loaded && fire.port.bears && fire.port.fire && fire.port.cueText === 'FIRE', 'Q5 hud: port loaded+bearing at 90 deg = FIRE');
+    ok(fire.star.loaded && !fire.star.bears && !fire.star.fire && fire.star.cueText === 'TURN LEFT 150°', 'Q5 hud: starboard loaded but not bearing = turn cue');
+    ok(fire.ready && fire.inArc && fire.inRange && Math.abs(fire.dist - 60) < 1e-9, 'Q5 hud: ready/inArc/inRange/dist');
+    ok(fire.markerCue === 'FIRE [SPACE]' && fire.markerReady && !fire.markerInArc && !fire.markerFarRange, 'Q5 hud: marker ready cue/classes');
+    ok(fire.port.doubleReload === false && fire.star.doubleReload === false, 'Q5 hud: double-reload flags default false');
+    const dbl = quickBroadsideHud({ ...base, doublePort: true });
+    ok(dbl.port.doubleReload && !dbl.star.doubleReload, 'Q5 hud: double-reload flag carried per side');
+
+    // Range boundaries (25 / 150 inclusive).
+    const nearOk = quickBroadsideHud({ ...base, foe: { x: 25, z: 0 } });
+    const farOk = quickBroadsideHud({ ...base, foe: { x: 150, z: 0 } });
+    ok(nearOk.port.cueText === 'FIRE' && nearOk.inRange && nearOk.ready, 'Q5 hud: 25 m boundary still FIRE/ready');
+    ok(farOk.port.cueText === 'FIRE' && farOk.inRange && farOk.ready, 'Q5 hud: 150 m boundary still FIRE/ready');
+    const tooClose = quickBroadsideHud({ ...base, foe: { x: 24.99, z: 0 } });
+    ok(tooClose.port.cueText === 'TOO CLOSE' && !tooClose.port.bears && !tooClose.ready && !tooClose.inRange && tooClose.markerCue === 'TOO CLOSE' && tooClose.markerFarRange, 'Q5 hud: <25 m TOO CLOSE + far-range marker class matches solo');
+    const tooFar = quickBroadsideHud({ ...base, foe: { x: 150.01, z: 0 } });
+    ok(tooFar.port.cueText === 'TOO FAR' && !tooFar.port.bears && !tooFar.ready && !tooFar.inRange && tooFar.markerCue === 'TOO FAR', 'Q5 hud: >150 m TOO FAR');
+
+    // Turn marker picks nearest loaded side; 0/0 NaN-safe.
+    const ahead = quickBroadsideHud({ ...base, foe: { x: 25, z: 43.301270189 } });
+    ok(ahead.port.cueText === 'TURN RIGHT 30°' && ahead.star.cueText === 'TURN LEFT 90°' && !ahead.inArc && ahead.markerCue === 'TURN RIGHT 30°' && !ahead.markerInArc, 'Q5 hud: target ahead picks nearest loaded side turn cue + inarc marker class');
+    const reloading = quickBroadsideHud({ ...base, self: { ...base.self, reloadPort: 2.345, reloadStar: 0.5 } });
+    ok(reloading.port.cueText === '2.3s' && reloading.star.cueText === '0.5s' && !reloading.port.fire && !reloading.ready && reloading.markerCue === 'ENEMY · 60m' && reloading.markerInArc, 'Q5 hud: reload countdown text and enemy distance marker');
+    const nan = quickBroadsideHud({ self: { x: NaN, z: NaN, yaw: NaN, reloadPort: NaN, reloadStar: -1 }, foe: { x: NaN, z: NaN } });
+    ok(nan.port.loaded && nan.star.loaded && Number.isFinite(nan.dist) && Number.isFinite(nan.portCue.deg) && Number.isFinite(nan.starCue.deg) && nan.markerCue === 'TURN RIGHT 60°', 'Q5 hud: NaN/negative input stays finite and safe');
+  }
+  {
+    const ctx = { held: true, anyLoaded: true, ready: true, inArc: true, dist: 80 };
+    const off = quickChargeHud(100, { ...ctx, held: false });
+    ok(off.hidden && off.pct === 0 && off.label === 'HOLD FOR DOUBLE' && !off.ready, 'Q5 charge: hidden when not held');
+    ok(quickChargeHud(null, ctx).hidden, 'Q5 charge: hidden when hold start missing');
+    const t0 = quickChargeHud(0, ctx);
+    ok(!t0.hidden && t0.pct === 0 && t0.label === 'HOLD FOR DOUBLE' && !t0.ready, 'Q5 charge: 0 ms HOLD FOR DOUBLE');
+    const t449 = quickChargeHud(449, ctx);
+    ok(t449.label === 'HOLD FOR DOUBLE' && !t449.ready && t449.pct > 99 && t449.pct < 100, 'Q5 charge: 449 ms still charging');
+    const t450 = quickChargeHud(450, ctx);
+    ok(t450.pct === 100 && t450.label === 'DOUBLE READY — RELEASE' && t450.ready, 'Q5 charge: 450 ms DOUBLE READY — RELEASE');
+    const reload = quickChargeHud(450, { ...ctx, anyLoaded: false, ready: false });
+    ok(reload.label === 'RELOADING — RELEASE' && !reload.ready, 'Q5 charge: reload release label');
+    ok(quickChargeHud(100, { ...ctx, anyLoaded: false }).label === 'RELOADING — HOLD', 'Q5 charge: reloading hold label');
+    ok(quickChargeHud(450, { ...ctx, ready: false, inArc: false }).label === 'TURN TO AIM — RELEASE', 'Q5 charge: turn to aim release label');
+    ok(quickChargeHud(450, { ...ctx, ready: false, inArc: true, dist: 24 }).label === 'TOO CLOSE — RELEASE', 'Q5 charge: too close release label');
+    ok(quickChargeHud(450, { ...ctx, ready: false, inArc: true, dist: 151 }).label === 'TOO FAR — RELEASE', 'Q5 charge: too far release label');
+    const weird = quickChargeHud(Number.NaN, ctx);
+    ok(weird.pct === 0 && weird.label === 'HOLD FOR DOUBLE' && !weird.ready, 'Q5 charge: NaN elapsed safe');
+    ok(quickChargeHud(-50, ctx).pct === 0 && quickChargeHud(9999, ctx).pct === 100, 'Q5 charge: negative/overshoot pct clamped');
+    ok(quickChargeHud(449, { ...ctx, doubleHoldMs: 900 }).label === 'HOLD FOR DOUBLE' && quickChargeHud(900, { ...ctx, doubleHoldMs: 900 }).ready, 'Q5 charge: explicit hold threshold respected');
+  }
+
+  // Static HTML/CSS contract (AC1/AC2/AC5).
+  ok(/id="qmOnlineTop"[\s\S]*id="qmPill"[^>]*hidden[\s\S]*id="qmTimer"[\s\S]*id="qmCam"[\s\S]*id="qmCamReset"[\s\S]*id="qmLeave"/.test(quickHtml), 'Q5 html: online top strip keeps relay pill/timer + touch CAM/reset + LEAVE');
+  ok(/id="duel-hud"/.test(quickHtml) && /class="duel-hulls"/.test(quickHtml) && /id="qmSelfBlock"/.test(quickHtml) && /id="qmFoeBlock"/.test(quickHtml) && /id="hull-player"/.test(quickHtml) && /id="hull-enemy"/.test(quickHtml) && /id="hull-player-num"/.test(quickHtml) && /id="hull-enemy-num"/.test(quickHtml), 'Q5 html: solo hull bars + numbers + callsign blocks copied');
+  ok(/id="port-box"[\s\S]{0,220}id="port-pips"[^>]*>(?:<span><\/span>){4}[\s\S]{0,120}id="port-state"/.test(quickHtml) && /id="star-box"[\s\S]{0,220}id="star-pips"[^>]*>(?:<span><\/span>){4}[\s\S]{0,120}id="star-state"/.test(quickHtml), 'Q5 html: LEFT/RIGHT GUNS 4 pips + state nodes copied');
+  ok(/id="throttle-fill"/.test(quickHtml) && /id="throttle-val"/.test(quickHtml) && /id="duel-speed"/.test(quickHtml) && /id="duel-hdg"/.test(quickHtml) && /id="sea-vane"/.test(quickHtml) && /id="fire-charge"[^>]*hidden[\s\S]{0,200}id="fire-charge-fill"[\s\S]{0,120}id="fire-charge-label"/.test(quickHtml) && /id="enemy-marker"[^>]*hidden[\s\S]{0,200}id="enemy-marker-dist"/.test(quickHtml) && /id="enemy-arrow"[^>]*hidden/.test(quickHtml), 'Q5 html: solo ship info, vane, fire charge, enemy marker/arrow copied');
+  ok(/id="qmHint"[^>]*class="duel-controls"/.test(quickHtml) && /A\/D steer · W\/S speed · SPACE \/ F \/ click fire · HOLD = double · C camera · LEAVE concede/.test(quickHtml), 'Q5 html: solo desktop footer hint copied');
+  {
+    const help = quickHtml.match(/<details id="qmHelp"[\s\S]*?<\/details>/)?.[0] ?? '';
+    ok(help.includes('Desktop: W/S or Up/Down throttle, A/D or Left/Right steer, SPACE / F / click fire — hold 0.45s, release for double-shot, C camera (V reset, Q/E look, Z/X zoom), Esc or Leave = concede.') && help.includes('Touch: hold ◀ / ▶ to steer') && help.includes('drag THROTTLE (Standard) or hold BOOST / BRAKE (Casual)') && help.includes('tap FIRE, hold 0.45s and release for a double-shot') && help.includes('CAM cycles camera') && help.includes('⟲ resets') && help.includes('LEAVE = concede') && help.includes('No pause online. Leaving concedes the duel.') && !/G double|double-click|tap DOUBLE|DOUBLE shot|hold SLOW|Slow or cut throttle/i.test(help), 'Q5 help: desktop+touch controls include click/camera/leave/no-pause and no old G/DOUBLE/SLOW wording');
+  }
+  ok(/id="touch-controls"[^>]*aria-hidden="true"[^>]*hidden/.test(quickHtml) && /id="touch-throttle"/.test(quickHtml) && /id="touch-steer-left"/.test(quickHtml) && /id="touch-steer-right"/.test(quickHtml) && /id="touch-casual-controls"[^>]*hidden/.test(quickHtml) && /id="touch-boost"/.test(quickHtml) && /id="touch-brake"/.test(quickHtml) && /id="touch-fire"/.test(quickHtml), 'Q5 html: solo touch controls copied (casual hidden until scheme applied)');
+  ok(!/qm-hud-ships|qmSelfHull|qmFoeHull|qmSelfReload|qmFoeReload|qmTouchLeft|data-qc=|data-touch-control="slow"|data-touch-control="double"|tap DOUBLE|SLOW<\/button>|DOUBLE<\/button>/.test(quickHtml), 'Q5 html: old text HUD + binary SLOW/DOUBLE/THROTTLE touch buttons removed');
+  ok(/<symbol id="i-ship"/.test(quickHtml) && /<symbol id="i-cannon"/.test(quickHtml) && /<symbol id="i-compass"/.test(quickHtml) && /<symbol id="i-chevron"/.test(quickHtml), 'Q5 html: solo SVG sprite symbols inline');
+  for (const id of ['qmPreflight', 'qmQueue', 'qmMatched', 'qmCountdown', 'qmResult', 'qmError', 'qmRotate', 'qmLeaveConfirm']) {
+    ok(quickHtml.includes(`id="${id}"`), `Q5 html: Quick overlay ${id} kept`);
+  }
+  ok(!/id="[^"]*(pause|restart|settings)/i.test(quickHtml) && !/>\s*(PAUSE|RESTART|SETTINGS)\s*</.test(quickHtml), 'Q5 html: no online pause/restart/settings controls');
+  ok(!/PRACTICE VS AI<\/a>\s*<a[^>]*SAIL SOLO/.test(quickHtml) && (quickHtml.match(/data-qm-start/g) ?? []).length === 1 && /data-qm-start>SAIL SOLO</.test(quickHtml), 'Q5 copy: single preflight SAIL SOLO link');
+  ok(!/PLAY GHOST/.test(quickHtml) && /id="qmGhost"[^>]*>PRACTICE VS AI</.test(quickHtml) && /Practice vs AI — not a live opponent/.test(quickHtml), 'Q5 copy: ghost offer is PRACTICE VS AI + note, no duplicate PLAY GHOST');
+  ok(/location\.href = '\/duel\?practice=1'/.test(quickMain) && /function onQueueGhost\(\): void \{\s*dispatch\(\{ t: 'cancel' \}\);/.test(quickMain), 'Q5 copy: ghost offer cancels queue and navigates to solo practice');
+  ok(/id="qmResult"[\s\S]{0,700}href="\/duel">SAIL SOLO/.test(quickHtml) && /id="qmError"[\s\S]{0,700}href="\/duel">SAIL SOLO/.test(quickHtml), 'Q5 copy: result and error keep single SAIL SOLO link');
+  ok(!/G double shot|G double|tap DOUBLE|DOUBLE shot|hold SLOW|Tap DOUBLE/i.test(quickHtml) && !/PRACTICE VS AI[\s\S]{0,40}PRACTICE VS AI/.test(quickHtml), 'Q5 copy: no old G/DOUBLE/SLOW wording');
+
+  // CSS contract.
+  ok(/\.duel-hulls\s*\{/.test(quickCss) && /\.hull-fill\.low\s*\{/.test(quickCss) && /\.duel-bottom\s*\{/.test(quickCss) && /\.broadside\.fire\s*\{/.test(quickCss) && /\.broadside\.double-reload\s*\{/.test(quickCss) && /\.fire-charge\.ready\s*\{/.test(quickCss) && /#enemy-marker\s*\{/.test(quickCss) && /#enemy-arrow\s*\{/.test(quickCss), 'Q5 css: solo HUD blocks (hulls/low/bottom/fire/double-reload/charge/marker/arrow) copied');
+  ok(/\.touch-controls\s*\{/.test(quickCss) && /body:not\(\.touch-input\) \.touch-controls\s*\{[^}]*display:\s*none/.test(quickCss) && /body\.touch-input \.duel-controls\s*\{[^}]*display:\s*none/.test(quickCss) && /#quickCanvas\s*\{[^}]*touch-action:\s*none/.test(quickCss), 'Q5 css: touch/desktop mutual exclusion + canvas touch-action none');
+  ok(/\.qm-cam-btn\s*\{[^}]*display:\s*none/.test(quickCss) && /body\.touch-input \.qm-online-top \.qm-cam-btn\s*\{[^}]*display:\s*inline-flex/.test(quickCss) && /body\.touch-input \.qm-online-top \.qm-btn\s*\{[^}]*min-height:\s*44px[^}]*min-width:\s*44px/.test(quickCss), 'Q5 css: CAM/reset touch-only, online strip buttons >=44px on touch');
+  ok(/body\.touch-input \.duel-hulls\s*\{[^}]*top:\s*calc\(60px \+ env\(safe-area-inset-top\)\)/.test(quickCss) && /body\.touch-input \.duel-bottom\s*\{[^}]*left: calc\(24px \+ env\(safe-area-inset-left\) \+ min\(190px, 42vw\) \+ 20px\)/.test(quickCss) && /@media \(max-width: 720px\) and \(orientation: landscape\)[\s\S]{0,1600}\.ship-info\s*\{\s*display:\s*none/.test(quickCss) && /@media \(max-height: 300px\)/.test(quickCss), 'Q5 css: solo responsive geometry preserves touch clusters + online strip (compact 720/380/300)');
+  ok(/@media \(prefers-reduced-motion: reduce\)[\s\S]*\.hull-fill[\s\S]*\.fire-charge/.test(quickCss) && /44px/.test(quickCss) && /env\(safe-area-inset/.test(quickCss), 'Q5 css: reduced motion + 44px + safe-area');
+
+  // Input contract.
+  ok(/TouchControls/.test(quickInput) && /from '\.\.\/sim\/touchControls\.ts'/.test(quickInput) && /TOUCH_DOUBLE_HOLD_MS/.test(quickInput), 'Q5 input: reuses solo TouchControls state machine + hold threshold');
+  ok(/DUEL_CASUAL_KEY/.test(quickInput) && /parseCasualMode/.test(quickInput) && /parseCasualMode\(localStorage\.getItem\(DUEL_CASUAL_KEY\)\)/.test(quickInput) && !/localStorage\.(setItem|removeItem|clear)/.test(quickInput), 'Q5 input: reads solo casual preference read-only, never writes');
+  ok(/setScheme\(readSoloCasualPref\(\) \? 'casual' : 'standard'\)/.test(quickInput) && /document\.body\.classList\.toggle\('casual-mode'/.test(quickInput) && /touch\.setScheme\(scheme\)/.test(quickInput), 'Q5 input: default Casual + body casual-mode + TouchControls scheme');
+  ok(/goal = down \? 0 : up \? 1 : 0\.5/.test(quickInput) && /const rate = goal > this\.throttleTarget \? 4\.0 : 5\.0/.test(quickInput) && /this\.throttleTarget \+ 1\.4 \* dt/.test(quickInput) && /this\.throttleTarget - 1\.8 \* dt/.test(quickInput), 'Q5 input: solo Casual 4.0/5.0 cruise 50% + Standard 1.4/1.8 rates');
+  ok(/durationMs >= TOUCH_DOUBLE_HOLD_MS \? 'double' : 'tap'/.test(quickInput) && /queueShot\(released\.durationMs\)/.test(quickInput) && /startExternalFire\('key'/.test(quickInput) && /releaseExternalFire\('key'/.test(quickInput) && /startExternalFire\('mouse'/.test(quickInput) && /releaseExternalFire\('mouse'/.test(quickInput), 'Q5 input: tap <450ms / hold-release >=450ms double for touch, keys, mouse');
+  ok(/pointerType !== 'mouse'/.test(quickInput) && /e\.button !== 0/.test(quickInput) && /private onPointerUp = \(e: PointerEvent\): void => \{\s*if \(e\.pointerType !== 'mouse'\) return;\s*if \(e\.button !== 0\) return;/.test(quickInput) && /closest\('button, a, \.overlay, input, select, textarea, label, #touch-controls, #qmOnlineTop'\)/.test(quickInput), 'Q5 input: mouse click fires only on canvas/background; right-button release ignored');
+  ok(/if \(e\.ctrlKey \|\| e\.metaKey \|\| e\.altKey\) return;/.test(quickInput) && /if \(isTextEntryTarget\(target\)\) return;/.test(quickInput) && /if \(e\.repeat\) return;/.test(quickInput) && /if \(isControlTarget\(target\)\) \{\s*if \(activation\) return;/.test(quickInput) && !/KeyG/.test(quickInput), 'Q5 input: Q4 guards kept + G double removed');
+  ok(/MOVE_KEYS = new Set\(\['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'\]\)/.test(quickInput) && /CAMERA_KEYS = new Set\(\['KeyQ', 'KeyE', 'KeyZ', 'KeyX'\]\)/.test(quickInput) && /e\.code === 'KeyC' \|\| e\.code === 'KeyV'/.test(quickInput) && /onCameraCycle\?\.\(\)/.test(quickInput) && /onCameraReset\?\.\(\)/.test(quickInput) && /cameraAxes\(\)/.test(quickInput), 'Q5 input: solo move/camera key map (Q/E/Z/X/C/V hooks)');
+  ok(/this\.touch\.reset\(\)/.test(quickInput) && /touch\.cancelAll\('clear'\)/.test(quickInput) && /pointercancel/.test(quickInput) && /lostpointercapture/.test(quickInput) && /visibilitychange/.test(quickInput), 'Q5 input: hold cancel on reset/clear/cancel/lostcapture/visibility');
+  ok(/fireHoldState\(\)/.test(quickInput) && /debugState\(\)/.test(quickInput) && /scheme: this\.scheme/.test(quickInput) && /fireEdges: this\.fireEdges/.test(quickInput) && /lastFire: this\.lastQueuedFire/.test(quickInput), 'Q5 input: debug shape scheme/throttle/rudder/fireHeld/fireEdges/lastFire');
+
+  ok(/this\.doubleReloadPort = true;/.test(quickView) && /this\.doubleReloadStar = true;/.test(quickView) && /doubleReloadForSelf\(\)/.test(quickView) && /projectFoePoint\(/.test(quickView) && /cameraBearingTo\(/.test(quickView) && /setDuelCamera\(mode, lookYaw, zoom\)/.test(quickView), 'Q5 view: authoritative double flags + projection/camera/double-reload wrappers');
+
+  // quickMain wiring.
+  ok(/from '\.\/quick\/hud\.ts'/.test(quickMain) && /quickBroadsideHud\(/.test(quickMain) && /quickChargeHud\(/.test(quickMain) && /setPips\(portPips, hud\.port\.loaded\)/.test(quickMain) && /setPips\(starPips, hud\.star\.loaded\)/.test(quickMain), 'Q5 HUD: pure helper drives pips/cues');
+  ok(/selfHullFill\.style\.width/.test(quickMain) && /selfHullFill\.classList\.toggle\('low'/.test(quickMain) && /selfHullNum\.textContent/.test(quickMain) && /portState\.textContent = hud\.port\.cueText/.test(quickMain) && /starState\.textContent = hud\.star\.cueText/.test(quickMain) && /doubleReload = v\.doubleReloadForSelf\(\)/.test(quickMain), 'Q5 HUD: hull bars/low/numbers + side cue text + double-reload');
+  ok(/throttleFill\.style\.width/.test(quickMain) && /throttleVal\.textContent = `\$\{throttlePct\}%`/.test(quickMain) && /\* 1\.94384\)\.toFixed\(0\)\} kn/.test(quickMain) && /HDG \$\{String\(hdg\)\.padStart\(3, '0'\)\}°/.test(quickMain) && /const seaAng = Math\.atan2/.test(quickMain) && /vaneEl\.style\.transform = `rotate\(/.test(quickMain), 'Q5 HUD: throttle %, speed kn, heading, sea vane');
+  ok(/const hold = input\.fireHoldState\(\)/.test(quickMain) && /quickChargeHud\(/.test(quickMain) && /fireChargeLabel\.textContent = charge\.label/.test(quickMain) && /fireCharge\.classList\.toggle\('ready', charge\.ready\)/.test(quickMain) && /charge\.ready && !chargeReadySent/.test(quickMain) && /audio\.chargeReady\(\)/.test(quickMain), 'Q5 HUD: fire charge labels + ready pulse + one-shot audio cue');
+  ok(/projectFoePoint\(13\)/.test(quickMain) && /projectFoePoint\(8\)/.test(quickMain) && /enemyMarkerDist\.textContent = hud\.markerCue/.test(quickMain) && /cameraBearingTo\(model\.foe\.x, model\.foe\.z\)/.test(quickMain) && /const hideFoe = model\.foe\.dead \|\| phase === 'sinking' \|\| phase === 'result'/.test(quickMain), 'Q5 HUD: enemy marker projected + arrow offscreen + hidden when dead/sinking/result');
+  ok(/const showHud = phase === 'countdown' \|\| phase === 'racing' \|\| phase === 'sinking';/.test(quickMain) && /hud\.hidden = !showHud;/.test(quickMain) && /if \(before === 'racing' && fsm\.phase !== 'racing'\)[\s\S]{0,400}fireCharge\.hidden = true;[\s\S]{0,200}enemyMarker\.hidden = true;[\s\S]{0,200}enemyArrow\.hidden = true;/.test(quickMain), 'Q5 HUD: visible countdown/racing/sinking only; cues cleared leaving racing');
+  ok(/const coarse = typeof window\.matchMedia === 'function' && window\.matchMedia\('\(pointer: coarse\)'\)\.matches;/.test(quickMain) && /const fine = typeof window\.matchMedia === 'function' && window\.matchMedia\('\(any-pointer: fine\)'\)\.matches;/.test(quickMain) && /return coarse \|\| \(!fine && \(navigator\.maxTouchPoints \?\? 0\) > 0\);/.test(quickMain) && !/return coarse \|\| \(navigator\.maxTouchPoints/.test(quickMain), 'Q5 touch detection: coarse OR (no fine AND maxTouchPoints) keeps hybrid laptops desktop');
+  ok(/const fineQuery = window\.matchMedia\('\(any-pointer: fine\)'\);/.test(quickMain) && /coarseQuery\.addEventListener\('change', onPointerMediaChange\)/.test(quickMain) && /fineQuery\.addEventListener\('change', onPointerMediaChange\)/.test(quickMain) && /function syncDeviceUi\(\)[\s\S]{0,500}document\.body\.classList\.toggle\('touch-input', touchCapable\)/.test(quickMain) && /touchEl\.hidden = !touchCapable;/.test(quickMain) && /hintEl\.hidden = touchCapable;/.test(quickMain), 'Q5 touch detection: syncDeviceUi class/hint/touch + media change listeners');
+  ok(/function syncOrientation\(\): void \{\s*syncDeviceUi\(\);/.test(quickMain) && /const onPointerMediaChange = \(\): void => \{\s*input\.clear\(\);\s*syncOrientation\(\);\s*syncDeviceUi\(\);\s*\};/.test(quickMain), 'Q5 touch detection: orientation + pointer media change resync UI/input');
+  ok(/let camMode: 'chase' \| 'wide' \| 'tactical' = 'chase';/.test(quickMain) && /let camLook = 0;/.test(quickMain) && /let camZoom = 1;/.test(quickMain) && /function cycleCamera\(\): void \{[\s\S]{0,420}showToast\(`CAMERA: \$\{camMode\.toUpperCase\(\)\}`\)/.test(quickMain) && /function resetCameraChase\(\): void \{[\s\S]{0,300}showToast\('CAMERA: CHASE'\)/.test(quickMain), 'Q5 camera: local cycle/reset + CAMERA toast');
+  ok(/function applyCamera\(\): void \{\s*view\?\.setCamera\(camMode, camLook, camZoom\);\s*\}/.test(quickMain) && /onCameraCycle: \(\) => cycleCamera\(\)/.test(quickMain) && /onCameraReset: \(\) => resetCameraChase\(\)/.test(quickMain) && /const axes = input\.cameraAxes\(\)/.test(quickMain) && /v\.setCamera\(camMode, camLook, camZoom\)/.test(quickMain), 'Q5 camera: input hooks + per-frame camera axes applied locally');
+  ok(/camBtn\.addEventListener\('click', \(\) => \{\s*startAudio\(\);\s*cycleCamera\(\);/.test(quickMain) && /camResetBtn\.addEventListener\('click', \(\) => \{\s*startAudio\(\);\s*resetCameraChase\(\);/.test(quickMain) && /camBtn\.addEventListener\('pointerdown', \(e\) => \{ e\.preventDefault\(\); e\.stopPropagation\(\); \}\);/.test(quickMain), 'Q5 camera: touch CAM/reset buttons wired without firing');
+  ok(/camera: Object\.freeze\(\{ mode: camMode, lookYaw: camLook, zoom: camZoom \}\)/.test(quickMain) && /function resetCameraState\(\): void \{/.test(quickMain) && /input\.resetInputState\(\);\s*resetCameraState\(\);/.test(quickMain), 'Q5 camera: debug camera state + reset per match');
+  ok(/input\.read\(true, racing\)/.test(quickMain) && /input\.read\(false, true\)/.test(quickMain) && /input\.clearFire\(\)/.test(quickMain) && /input\.clear\(\)/.test(quickMain) && /input\.resetInputState\(\)/.test(quickMain), 'Q5 input wiring: host reads fire, guest axes-only, clear/reset lifecycle');
+  ok(/quick\.hud|hold 0\.45 s|galetide\.duel\.casual\.v1/.test(readme) && /Quick Match: W\/S throttle · A\/D steer · SPACE \/ F \/ click fire/.test(indexHtml) && indexHtml.includes('tap FIRE, hold 0.45s, release for a double-shot') && !/tap or hold FIRE/.test(indexHtml) && !/Quick Match: W\/S throttle · A\/D steer · F\/Space fire · G double-shot/.test(indexHtml) && !/SLOW|DOUBLE, LEAVE/.test(indexHtml.match(/Quick Match:[^<]*/)?.[0] ?? ''), 'Q5 copy: README + menu Settings reflect solo controls/HUD (tap single, hold release double), no G/DOUBLE/SLOW');
 }
 
 console.log(`selfcheck: ${checks} assertions passed`);

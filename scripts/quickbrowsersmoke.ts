@@ -13,6 +13,7 @@ const ROOT = resolve(import.meta.dirname, '..');
 const OUT_DIR = join(ROOT, 'docs/captures/online/o5/browser');
 const MN1_OUT_DIR = join(ROOT, 'docs/captures/menu/mn1');
 const Q1_OUT_DIR = join(ROOT, 'docs/captures/online/q1');
+const Q5_OUT_DIR = join(ROOT, 'docs/captures/quick-fix/q5/browser');
 const results: { status: string; checks: { name: string; ok: boolean; detail?: string }[]; error?: string; children?: unknown[] } = {
   status: 'running',
   checks: [],
@@ -60,6 +61,9 @@ function killChild(child: ChildProcess | null): Promise<void> {
       resolveExit();
     });
     try {
+      if (child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* not a group leader */ }
+      }
       child.kill('SIGKILL');
     } catch {
       clearTimeout(timer);
@@ -283,10 +287,10 @@ async function touchEnd(cdp: Cdp): Promise<void> {
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
 }
 
-async function capturePng(cdp: Cdp, name: string): Promise<void> {
+async function capturePng(cdp: Cdp, name: string, dir: string = MN1_OUT_DIR): Promise<void> {
   try {
     const shot = await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(join(MN1_OUT_DIR, name), Buffer.from(shot.data, 'base64'));
+    writeFileSync(join(dir, name), Buffer.from(shot.data, 'base64'));
   } catch {
     // screenshots are human evidence only
   }
@@ -301,17 +305,18 @@ async function waitStableFraming(cdp: Cdp, prevResize: number, label: string): P
 interface HudLayoutProbe {
   hidden: boolean; justify: string; vw: number; vh: number;
   topBottom: number; shipsTop: number; shipsBottom: number; shipsLeft: number; shipsRight: number; shipsCenterY: number;
-  bottomTop: number; touchTop: number | null; touchH: number; hintTop: number | null; sw: number; cw: number;
+  bottomTop: number; bottomInView: boolean; touchTop: number | null; touchH: number; hintTop: number | null; sw: number; cw: number;
 }
 async function hudLayoutProbe(cdp: Cdp): Promise<HudLayoutProbe> {
   return cdp.eval<HudLayoutProbe>(`(() => {
     const rect = (el) => el.getBoundingClientRect();
     const hud = document.getElementById('quickHud');
-    const top = rect(document.querySelector('.qm-hud-top'));
-    const ships = rect(document.querySelector('.qm-hud-ships'));
-    const bottom = rect(document.querySelector('.qm-hud-bottom'));
-    const touch = document.getElementById('qmTouch');
-    const touchRect = touch && !touch.hidden && getComputedStyle(touch).display !== 'none' ? rect(touch) : null;
+    const top = rect(document.getElementById('qmOnlineTop'));
+    const ships = rect(document.querySelector('.duel-hulls'));
+    const bottom = rect(document.querySelector('.duel-bottom'));
+    const controls = Array.from(document.querySelectorAll('#touch-controls .touch-btn, #touch-controls .touch-throttle-slider'))
+      .filter((el) => { const r = el.getBoundingClientRect(); return !el.hidden && r.width > 0 && r.height > 0; })
+      .map((el) => el.getBoundingClientRect());
     const hint = document.getElementById('qmHint');
     const hintRect = hint && !hint.hidden && getComputedStyle(hint).display !== 'none' ? rect(hint) : null;
     return {
@@ -322,8 +327,9 @@ async function hudLayoutProbe(cdp: Cdp): Promise<HudLayoutProbe> {
       shipsTop: ships.top, shipsBottom: ships.bottom, shipsLeft: ships.left, shipsRight: ships.right,
       shipsCenterY: (ships.top + ships.bottom) / 2,
       bottomTop: bottom.top,
-      touchTop: touchRect ? touchRect.top : null,
-      touchH: touchRect ? touchRect.height : 0,
+      bottomInView: bottom.left >= -0.5 && bottom.right <= innerWidth + 0.5 && bottom.top >= 0 && bottom.bottom <= innerHeight + 0.5,
+      touchTop: controls.length ? Math.min(...controls.map((r) => r.top)) : null,
+      touchH: controls.length ? Math.min(...controls.map((r) => Math.min(r.width, r.height))) : 0,
       hintTop: hintRect ? hintRect.top : null,
       sw: document.documentElement.scrollWidth,
       cw: document.documentElement.clientWidth,
@@ -337,13 +343,14 @@ function checkHudLayout(label: string, p: HudLayoutProbe, touchExpected: boolean
   const lowerTop = touchExpected ? p.touchTop : p.hintTop;
   const belowOk = lowerTop === null || lowerTop >= p.shipsBottom - 0.5;
   const touchOk = !touchExpected || (p.touchTop !== null && p.touchH >= 44);
-  check(`Q4 HUD ${label}: ships bar top-aligned under top bar, center band free, bottom anchored, no overflow`, !p.hidden && upper && gapOk && inView && belowOk && touchOk && p.sw <= p.cw && p.justify !== 'space-between', JSON.stringify(p));
+  check(`Q5 HUD ${label}: solo hulls under online strip, center band free, bottom anchored/in view, controls >=44 clear, no overflow`, !p.hidden && upper && gapOk && inView && p.bottomInView && belowOk && touchOk && p.sw <= p.cw && p.justify !== 'space-between', JSON.stringify(p));
 }
 
 async function main(): Promise<void> {
   mkdirSync(OUT_DIR, { recursive: true });
   mkdirSync(MN1_OUT_DIR, { recursive: true });
   mkdirSync(Q1_OUT_DIR, { recursive: true });
+  mkdirSync(Q5_OUT_DIR, { recursive: true });
   const tmp = mkdtempSync(join(tmpdir(), 'galetide-o5-'));
   const workerPort = await freePort();
   let wrangler: ChildProcess | null = null;
@@ -434,7 +441,7 @@ async function main(): Promise<void> {
         '--var',
         `ALLOWED_ORIGINS:${staticOrigin}`,
       ],
-      { cwd: ROOT, stdio: 'ignore' },
+      { cwd: ROOT, stdio: 'ignore', detached: true },
     ));
     let workerUp = false;
     for (let i = 0; i < 150; i++) {
@@ -515,6 +522,7 @@ async function main(): Promise<void> {
     let killBehavior = 'drain-race' as 'stop-queue' | 'drain-queue' | 'stop-race' | 'drain-race' | 'daily-limit-close';
     let dropHostSnaps = false;
     let mockGuestInputLog: Record<string, unknown>[] | null = null;
+    const mockWireFired: { slot: number; double: boolean }[] = [];
     const lobbyMockWs: MockWs[] = [];
     const mockRooms: Map<string, { sockets: MockWs[]; peers: Map<MockWs, MockWs>; guest?: MockWs; host?: MockWs; lastHostSnap?: string }> = new Map();
     const wsSendFrame = (socket: Socket, opcode: number, payload: Buffer): void => {
@@ -611,6 +619,10 @@ async function main(): Promise<void> {
             if (msg.t === 'in') {
               room.guest = ws;
               if (mockGuestInputLog) mockGuestInputLog.push({ seq: msg.seq, fire: msg.fire, fireSeq: msg.fireSeq });
+            } else if (msg.t === 'ev' && Array.isArray(msg.events)) {
+              for (const ev of msg.events as { k?: unknown; slot?: unknown; double?: unknown }[]) {
+                if (ev && ev.k === 'fired') mockWireFired.push({ slot: Number(ev.slot), double: ev.double === true });
+              }
             } else if (msg.t === 'snap') {
               room.host = ws;
               room.lastHostSnap = text;
@@ -743,11 +755,11 @@ async function main(): Promise<void> {
     check('preflight: notice copy', hostPre.notice.includes('No accounts, chat or match history.'), hostPre.notice);
     check('preflight: region qualifier', /Your region: approx\. .* \(from your connection\)/.test(hostPre.region), hostPre.region);
     check('preflight: honest rival-region privacy notice', hostPre.notes.includes('Rivals still receive your approximate region') && hostPre.notes.includes('Keep screen on — hiding or locking concedes the duel.'), hostPre.notes);
-    check('preflight: help & controls details present', hostPre.help.includes('Help & controls') && hostPre.help.includes('W/S or Up/Down throttle') && hostPre.help.includes('G double shot') && !hostPre.help.includes('double-click') && hostPre.help.includes('tap DOUBLE for a double shot') && hostPre.help.includes('No pause online'), hostPre.help.slice(0, 160));
+    check('preflight: help & controls details present (solo hold-to-double, click, camera, no G/DOUBLE)', hostPre.help.includes('Help & controls') && hostPre.help.includes('W/S or Up/Down throttle') && hostPre.help.includes('hold 0.45s, release for double-shot') && hostPre.help.includes('tap FIRE, hold 0.45s and release for a double-shot') && hostPre.help.includes('C camera') && hostPre.help.includes('CAM cycles camera') && hostPre.help.includes('No pause online') && !hostPre.help.includes('double-click') && !hostPre.help.includes('G double') && !hostPre.help.includes('tap DOUBLE') && hostPre.help.includes('Rotate to landscape to play'), hostPre.help.slice(0, 200));
     check('a11y: region toggle fixed accessible name + pressed state', hostPre.toggleLabel === 'Show my region on screen / hide my region on screen' && hostPre.pressed === 'true', JSON.stringify({ label: hostPre.toggleLabel, pressed: hostPre.pressed }));
     check('a11y: preflight focuses dialog heading', hostPre.active === 'qmPreflightTitle', String(hostPre.active));
     const hostDesktopTouch = await host.cdp.eval<{ display: string; hidden: boolean; hit: boolean; hintShown: boolean; kbShown: boolean; touchShown: boolean }>(`(() => {
-      const t = document.getElementById('qmTouch');
+      const t = document.getElementById('touch-controls');
       const cs = getComputedStyle(t);
       const r = t.getBoundingClientRect();
       const centerHit = r.width > 0 ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
@@ -763,7 +775,7 @@ async function main(): Promise<void> {
       noteHidden: document.getElementById('qmRotateNote').hidden,
       findDisabled: document.getElementById('qmFind').disabled,
       findText: document.getElementById('qmFind').textContent,
-      touchHidden: document.getElementById('qmTouch').hidden,
+      touchHidden: document.getElementById('touch-controls').hidden,
     }))()`);
     check('desktop: portrait has no touch gate (find enabled, no rotate note/touch)', !hostPortrait.touchInput && hostPortrait.noteHidden && !hostPortrait.findDisabled && hostPortrait.findText === 'FIND RIVAL' && hostPortrait.touchHidden, JSON.stringify(hostPortrait));
     await setViewport(host.cdp, 1280, 720, false, 'host desktop viewport restore');
@@ -823,7 +835,7 @@ async function main(): Promise<void> {
       return {
         touchInput: document.body.classList.contains('touch-input'),
         maxTouchPoints: navigator.maxTouchPoints || 0,
-        touchHidden: document.getElementById('qmTouch').hidden,
+        touchHidden: document.getElementById('touch-controls').hidden,
         noteShown: !note.hidden && getComputedStyle(note).display !== 'none' && note.textContent.includes('Rotate your device to landscape'),
         findDisabled: document.getElementById('qmFind').disabled,
         kbDisplay: getComputedStyle(document.querySelector('.qm-help-kb')).display,
@@ -837,7 +849,7 @@ async function main(): Promise<void> {
     })()`);
     check('touch: emulated mobile sets body.touch-input + touch controls ready', guestPortraitGate.touchInput && guestPortraitGate.maxTouchPoints > 0 && guestPortraitGate.touchHidden === false, JSON.stringify(guestPortraitGate));
     check('touch: device-aware help (touch block shown, keyboard hidden)', guestPortraitGate.kbDisplay === 'none' && guestPortraitGate.touchHelpDisplay !== 'none', JSON.stringify(guestPortraitGate));
-    check('touch portrait preflight: rotate note shown + FIND disabled + start links gated (click + Enter)', guestPortraitGate.noteShown && guestPortraitGate.findDisabled && guestPortraitGate.links.length === 2 && guestPortraitGate.links.every((l) => l.aria === 'true' && l.tab === '-1' && l.prevented && l.enterPrevented), JSON.stringify(guestPortraitGate.links));
+    check('touch portrait preflight: rotate note shown + FIND disabled + single SAIL SOLO link gated (click + Enter)', guestPortraitGate.noteShown && guestPortraitGate.findDisabled && guestPortraitGate.links.length === 1 && guestPortraitGate.links.every((l) => l.aria === 'true' && l.tab === '-1' && l.prevented && l.enterPrevented), JSON.stringify(guestPortraitGate.links));
     check('touch portrait preflight: MAIN MENU/help/region remain usable', guestPortraitGate.mainMenuOk && guestPortraitGate.helpOk && guestPortraitGate.regionOk, JSON.stringify({ mainMenuOk: guestPortraitGate.mainMenuOk, helpOk: guestPortraitGate.helpOk, regionOk: guestPortraitGate.regionOk }));
     check('debug: framing is null outside racing', guestPortraitGate.framingNull === true);
     await capturePng(guest.cdp, 'quick-preflight-portrait-390x844.png');
@@ -892,7 +904,7 @@ async function main(): Promise<void> {
       const focusable = document.activeElement === f && f.tabIndex >= 0;
       return { noteHidden: document.getElementById('qmRotateNote').hidden, findDisabled: f.disabled, links: Array.from(document.querySelectorAll('#qmPreflight [data-qm-start]')).map((a) => ({ aria: a.getAttribute('aria-disabled'), tab: a.getAttribute('tabindex') })), focusable };
     })()`);
-    check('touch landscape: rotate note hidden + FIND/start links enabled + focusable', guestUnlocked.noteHidden && !guestUnlocked.findDisabled && guestUnlocked.links.length === 2 && guestUnlocked.links.every((l) => l.aria === null && l.tab === null) && guestUnlocked.focusable, JSON.stringify(guestUnlocked));
+    check('touch landscape: rotate note hidden + FIND/single SAIL SOLO enabled + focusable', guestUnlocked.noteHidden && !guestUnlocked.findDisabled && guestUnlocked.links.length === 1 && guestUnlocked.links.every((l) => l.aria === null && l.tab === null) && guestUnlocked.focusable, JSON.stringify(guestUnlocked));
 
     // Q1: pill hidden before a match; observer captures matched label + announce copy.
     const q1PrePill = await host.cdp.eval<{ hidden: boolean; debugPill: boolean }>(`(() => { const p = document.getElementById('qmRivalPill'); return { hidden: p.hidden, debugPill: window.__quickDebug.snapshot().identity.pillVisible }; })()`);
@@ -941,8 +953,136 @@ async function main(): Promise<void> {
     const hudGuest390 = await hudLayoutProbe(guest.cdp);
     checkHudLayout('mobile 844x390', hudGuest390, true);
 
+    // Q5 HUD solo parity probe (desktop + mobile): live values, solo cues, callsigns, marker/arrow, touch-only CAM.
+    const hudParityProbe = async (cdp: Cdp): Promise<{
+      hudHidden: boolean; duelHud: boolean; hpNum: string; heNum: string; hpW: number; heW: number; low: boolean;
+      portPips: number; starPips: number; portReady: number; starReady: number; portState: string; starState: string;
+      portFire: boolean; starFire: boolean; throttleVal: string; throttleW: number; speed: string; hdg: string; vane: string;
+      chargeHidden: boolean; markerHidden: boolean; markerText: string; markerLeft: number; markerTop: number;
+      arrowHidden: boolean; selfTitle: string; foeTitle: string; selfAria: string; foeAria: string;
+      touchDisplay: string; hintHidden: boolean; hintDisplay: string; camDisplay: string; sw: number; cw: number;
+    }> => cdp.eval(`(() => {
+      const q = (id) => document.getElementById(id);
+      const pct = (el) => parseFloat(el.style.width) || 0;
+      const m = q('enemy-marker');
+      const ar = q('enemy-arrow');
+      return {
+        hudHidden: q('quickHud').hidden, duelHud: !!q('duel-hud'),
+        hpNum: q('hull-player-num').textContent, heNum: q('hull-enemy-num').textContent,
+        hpW: pct(q('hull-player')), heW: pct(q('hull-enemy')), low: q('hull-player').classList.contains('low') || q('hull-enemy').classList.contains('low'),
+        portPips: q('port-pips').children.length, starPips: q('star-pips').children.length,
+        portReady: q('port-pips').querySelectorAll('span.ready').length, starReady: q('star-pips').querySelectorAll('span.ready').length,
+        portState: q('port-state').textContent, starState: q('star-state').textContent,
+        portFire: q('port-box').classList.contains('fire'), starFire: q('star-box').classList.contains('fire'),
+        throttleVal: q('throttle-val').textContent, throttleW: pct(q('throttle-fill')),
+        speed: q('duel-speed').textContent, hdg: q('duel-hdg').textContent, vane: q('sea-vane').style.transform,
+        chargeHidden: q('fire-charge').hidden,
+        markerHidden: m.hidden, markerText: q('enemy-marker-dist').textContent, markerLeft: parseFloat(m.style.left) || 0, markerTop: parseFloat(m.style.top) || 0,
+        arrowHidden: ar.hidden,
+        selfTitle: q('qmSelfTitle').textContent || '', foeTitle: q('qmFoeTitle').textContent || '',
+        selfAria: q('qmSelfBlock').getAttribute('aria-label') || '', foeAria: q('qmFoeBlock').getAttribute('aria-label') || '',
+        touchDisplay: getComputedStyle(q('touch-controls')).display, hintHidden: q('qmHint').hidden, hintDisplay: getComputedStyle(q('qmHint')).display,
+        camDisplay: getComputedStyle(q('qmCam')).display,
+        sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth,
+      };
+    })()`);
+    const cueRe = /^(READY|FIRE|TURN (LEFT|RIGHT) \d+°|TOO CLOSE|TOO FAR|\d+\.\ds)$/;
+    const markerRe = /^(ENEMY · \d+m|FIRE \[SPACE\]|TURN (LEFT|RIGHT) \d+°|TOO CLOSE|TOO FAR)$/;
+    const hudHost = await hudParityProbe(host.cdp);
+    check('Q5 HUD parity desktop: solo hulls/pips/cues/throttle/speed/HDG/vane/charge/marker/callsigns live + hint, touch/CAM hidden',
+      !hudHost.hudHidden && hudHost.duelHud && /^\d+$/.test(hudHost.hpNum) && Number(hudHost.hpNum) >= 0 && Number(hudHost.hpNum) <= 100 && /^\d+$/.test(hudHost.heNum) && hudHost.hpW >= 0 && hudHost.hpW <= 100 && hudHost.heW >= 0 && hudHost.heW <= 100 && hudHost.low === false &&
+      hudHost.portPips === 4 && hudHost.starPips === 4 && hudHost.portReady >= 1 && cueRe.test(hudHost.portState) && cueRe.test(hudHost.starState) &&
+      /^\d+%$/.test(hudHost.throttleVal) && hudHost.throttleW >= 0 && hudHost.throttleW <= 100 && /^\d+ kn$/.test(hudHost.speed) && /^HDG \d{3}°$/.test(hudHost.hdg) && /^rotate\(-?\d+(\.\d+)?deg\)$/.test(hudHost.vane) &&
+      hudHost.chargeHidden === true && hudHost.markerHidden === false && markerRe.test(hudHost.markerText) && hudHost.markerLeft > 0 && hudHost.markerTop > 0 && hudHost.arrowHidden === true &&
+      hudHost.selfTitle.startsWith('YOU · ') && hudHost.foeTitle.startsWith('RIVAL · ') && hudHost.selfAria.startsWith('Your ship: ') && hudHost.foeAria.startsWith('Rival ship: ') && hudHost.foeAria.includes('approx.') &&
+      hudHost.touchDisplay === 'none' && hudHost.camDisplay === 'none' && hudHost.hintHidden === false && hudHost.hintDisplay !== 'none' && hudHost.sw <= hudHost.cw,
+      JSON.stringify(hudHost));
+    const hudGuest = await hudParityProbe(guest.cdp);
+    check('Q5 HUD parity mobile: solo HUD live values + callsigns + touch hint hidden + CAM visible',
+      !hudGuest.hudHidden && hudGuest.duelHud && /^\d+$/.test(hudGuest.hpNum) && /^\d+$/.test(hudGuest.heNum) && hudGuest.portPips === 4 && hudGuest.starPips === 4 && cueRe.test(hudGuest.portState) && cueRe.test(hudGuest.starState) &&
+      /^\d+%$/.test(hudGuest.throttleVal) && /^\d+ kn$/.test(hudGuest.speed) && /^HDG \d{3}°$/.test(hudGuest.hdg) && /^rotate\(/.test(hudGuest.vane) && hudGuest.chargeHidden === true &&
+      hudGuest.markerHidden === false && markerRe.test(hudGuest.markerText) && hudGuest.arrowHidden === true &&
+      hudGuest.selfTitle.startsWith('YOU · ') && hudGuest.foeTitle.startsWith('RIVAL · ') && hudGuest.selfAria.startsWith('Your ship: ') && hudGuest.foeAria.startsWith('Rival ship: ') &&
+      hudGuest.touchDisplay !== 'none' && hudGuest.hintHidden === true && hudGuest.hintDisplay === 'none' && hudGuest.camDisplay !== 'none' && hudGuest.sw <= hudGuest.cw,
+      JSON.stringify(hudGuest));
+
+    const mouseHold = async (x: number, y: number, ms: number): Promise<void> => {
+      await host.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
+      if (ms > 0) await sleep(ms);
+      await host.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
+    };
+    const canvasHit = await host.cdp.eval<string>(`(() => { const el = document.elementFromPoint(640, 360); return el ? (el.id || el.tagName) : 'none'; })()`);
+    check('Q5 mouse: canvas center hit-testable', canvasHit === 'quickCanvas', canvasHit);
+
+    // Q5 desktop camera (C/V/Q/E/Z/X) + mouse click/hold fire (canvas only, cancel/overlay guards).
+    await host.cdp.eval(`document.activeElement && document.activeElement.blur()`);
+    const camStart = await host.cdp.eval<{ mode: string; lookYaw: number; zoom: number }>(`window.__quickDebug.snapshot().camera`);
+    await keyTap(host.cdp, 'c', 'KeyC', 67);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().camera.mode === 'wide' && document.getElementById('qmToast').textContent === 'CAMERA: WIDE'`, 6000, 'camera C wide');
+    await keyTap(host.cdp, 'c', 'KeyC', 67);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().camera.mode === 'tactical' && document.getElementById('qmToast').textContent === 'CAMERA: TACTICAL'`, 6000, 'camera C tactical');
+    await keyTap(host.cdp, 'c', 'KeyC', 67);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().camera.mode === 'chase' && document.getElementById('qmToast').textContent === 'CAMERA: CHASE'`, 6000, 'camera C chase');
+    await keyEvent(host.cdp, 'keyDown', 'q', 'KeyQ', 81);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().camera.lookYaw < -0.1`, 6000, 'camera Q look left');
+    await keyEvent(host.cdp, 'keyUp', 'q', 'KeyQ', 81);
+    await waitFor(host.cdp, `Math.abs(window.__quickDebug.snapshot().camera.lookYaw) < 0.02`, 8000, 'camera Q look decays');
+    await keyEvent(host.cdp, 'keyDown', 'e', 'KeyE', 69);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().camera.lookYaw > 0.1`, 6000, 'camera E look right');
+    await keyEvent(host.cdp, 'keyUp', 'e', 'KeyE', 69);
+    await waitFor(host.cdp, `Math.abs(window.__quickDebug.snapshot().camera.lookYaw) < 0.02`, 8000, 'camera E look decays');
+    await keyEvent(host.cdp, 'keyDown', 'z', 'KeyZ', 90);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().camera.zoom <= 0.76`, 8000, 'camera Z zoom out min');
+    await keyEvent(host.cdp, 'keyUp', 'z', 'KeyZ', 90);
+    await keyEvent(host.cdp, 'keyDown', 'x', 'KeyX', 88);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().camera.zoom >= 1.34`, 8000, 'camera X zoom in max');
+    await keyEvent(host.cdp, 'keyUp', 'x', 'KeyX', 88);
+    await keyTap(host.cdp, 'v', 'KeyV', 86);
+    await waitFor(host.cdp, `(() => { const c = window.__quickDebug.snapshot().camera; return c.mode === 'chase' && c.lookYaw === 0 && c.zoom === 1 && document.getElementById('qmToast').textContent === 'CAMERA: CHASE'; })()`, 6000, 'camera V reset chase');
+    const camEnd = await host.cdp.eval<{ mode: string; lookYaw: number; zoom: number }>(`window.__quickDebug.snapshot().camera`);
+    check('Q5 desktop camera: C cycles Chase/Wide/Tactical with toast, Q/E look decays, Z/X zoom clamp, V resets', camStart.mode === 'chase' && camStart.lookYaw === 0 && camStart.zoom === 1 && camEnd.mode === 'chase' && camEnd.lookYaw === 0 && camEnd.zoom === 1, JSON.stringify({ camStart, camEnd }));
+
+    // Mouse short click = tap on release; clicking button/overlay does not fire.
+    const mouseTapBase = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
+    await mouseHold(640, 360, 0);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.lastFire === 'tap' && window.__quickDebug.snapshot().input.fireEdges === ${mouseTapBase + 1}`, 6000, 'mouse short click tap');
+    const leaveRect = await host.cdp.eval<{ x: number; y: number }>(`(() => { const r = document.getElementById('qmLeave').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    const mouseBtnBase = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
+    await mouseHold(leaveRect.x, leaveRect.y, 30);
+    await waitFor(host.cdp, `!document.getElementById('qmLeaveConfirm').hidden`, 6000, 'mouse click Leave opens confirm');
+    const mouseBtnAfter = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
+    await host.cdp.eval(`document.getElementById('qmStay').click()`);
+    await waitFor(host.cdp, `document.getElementById('qmLeaveConfirm').hidden`, 2000, 'mouse Stay closes confirm');
+    check('Q5 mouse: short click queues tap; clicking Leave button does not fire', mouseBtnAfter === mouseBtnBase);
+
+    // Synthetic mouse pointercancel/blur cancel held fire without queueing.
+    const mouseCancel = await host.cdp.eval<{ before: number; after: number; heldAfterRight: boolean; edgesAfterRight: number; heldAfterCancel: boolean; afterBlur: boolean; held: boolean }>(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const canvas = document.getElementById('quickCanvas');
+      const before = window.__quickDebug.snapshot().input.fireEdges;
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 901, pointerType: 'mouse', button: 0, buttons: 1, bubbles: true, cancelable: true }));
+      await sleep(40);
+      const held = window.__quickDebug.snapshot().input.fireHeld;
+      // Right-button release shares the mouse pointerId; it must not end the left-button hold or queue a shot.
+      window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 901, pointerType: 'mouse', button: 2, buttons: 0, bubbles: true, cancelable: true }));
+      await sleep(40);
+      const heldAfterRight = window.__quickDebug.snapshot().input.fireHeld;
+      const edgesAfterRight = window.__quickDebug.snapshot().input.fireEdges;
+      window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 901, pointerType: 'mouse', bubbles: true }));
+      await sleep(40);
+      const heldAfterCancel = window.__quickDebug.snapshot().input.fireHeld;
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 902, pointerType: 'mouse', button: 0, buttons: 1, bubbles: true, cancelable: true }));
+      await sleep(40);
+      window.dispatchEvent(new Event('blur'));
+      await sleep(40);
+      const afterCancelEdges = window.__quickDebug.snapshot().input.fireEdges;
+      window.dispatchEvent(new Event('focus'));
+      return { before, after: afterCancelEdges, heldAfterRight, edgesAfterRight, heldAfterCancel, afterBlur: window.__quickDebug.snapshot().input.fireHeld, held };
+    })()`);
+    check('Q5 mouse: right-button release ignored; pointercancel/blur cancel held fire without queueing shot', mouseCancel.before === mouseCancel.after && mouseCancel.heldAfterRight === true && mouseCancel.edgesAfterRight === mouseCancel.before && mouseCancel.heldAfterCancel === false && mouseCancel.afterBlur === false, JSON.stringify(mouseCancel));
+
     // Racing debug: audio/quality/reduced-motion/input/framing wiring visible read-only.
-    const raceDebug = await host.cdp.eval<{ audio: string; audioVolume: number; audioMuted: boolean; quality: string | null; reducedMotion: boolean; pill: string; away: boolean; visible: boolean; input: { throttle: number; rudder: number; slow: boolean }; framing: { aspect: number; fov: number; maxDuelAspect: number | null; horizontalSpanFactor: number; verticalSpanFactor: number; resizeCount: number; ships: { visible: boolean }[]; layout: { canvas: { clientWidth: number; clientHeight: number } } } | null }>(`(() => {
+    const raceDebug = await host.cdp.eval<{ audio: string; audioVolume: number; audioMuted: boolean; quality: string | null; reducedMotion: boolean; pill: string; away: boolean; visible: boolean; input: { scheme: string; throttle: number; rudder: number; fireHeld: boolean; fireEdges: number; lastFire: string | null; slow?: boolean }; framing: { aspect: number; fov: number; maxDuelAspect: number | null; horizontalSpanFactor: number; verticalSpanFactor: number; resizeCount: number; ships: { visible: boolean }[]; layout: { canvas: { clientWidth: number; clientHeight: number } } } | null }>(`(() => {
       const s = window.__quickDebug.snapshot();
       return { audio: s.audio, audioVolume: s.audioVolume, audioMuted: s.audioMuted, quality: s.quality, reducedMotion: s.reducedMotion, pill: s.pill, away: s.away, visible: s.visible, input: s.input, framing: s.framing };
     })()`);
@@ -950,7 +1090,7 @@ async function main(): Promise<void> {
     check('audio: default solo sound/mute prefs applied read-only', Math.abs(raceDebug.audioVolume - 0.55) < 1e-6 && raceDebug.audioMuted === false, JSON.stringify({ audioVolume: raceDebug.audioVolume, audioMuted: raceDebug.audioMuted }));
     check('quality: duel tier chosen from read-only solo pref', raceDebug.quality === 'high' || raceDebug.quality === 'medium' || raceDebug.quality === 'low', String(raceDebug.quality));
     check('lifecycle: racing debug shows visible + not away', raceDebug.visible === true && raceDebug.away === false, JSON.stringify(raceDebug));
-    check('input: debug snapshot exposes neutral axes + slow', !!raceDebug.input && raceDebug.input.throttle === 0 && raceDebug.input.rudder === 0 && raceDebug.input.slow === false, JSON.stringify(raceDebug.input));
+    check('Q5 input: debug snapshot exposes Casual neutral 0.5 throttle + axes + fire shape (no slow)', !!raceDebug.input && Object.keys(raceDebug.input).sort().join(',') === 'fireEdges,fireHeld,lastFire,rudder,scheme,throttle' && raceDebug.input.scheme === 'casual' && Math.abs(raceDebug.input.throttle - 0.5) < 0.01 && raceDebug.input.rudder === 0 && raceDebug.input.fireHeld === false && typeof raceDebug.input.fireEdges === 'number' && (raceDebug.input.lastFire === null || raceDebug.input.lastFire === 'tap' || raceDebug.input.lastFire === 'double') && raceDebug.input.slow === undefined, JSON.stringify(raceDebug.input));
     check('framing: quick opt-in cap exposed with actual fov/aspect/ships', !!raceDebug.framing && raceDebug.framing.maxDuelAspect === 1.84 && Math.abs(raceDebug.framing.aspect - 1280 / 720) < 0.03 && raceDebug.framing.fov > 20 && raceDebug.framing.horizontalSpanFactor > 0 && raceDebug.framing.ships.length === 2, JSON.stringify(raceDebug.framing));
     await host.cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
     await waitFor(host.cdp, `window.__quickDebug.snapshot().reducedMotion === true`, 4000, 'reduced motion applied');
@@ -980,13 +1120,14 @@ async function main(): Promise<void> {
       const cs = getComputedStyle(p);
       const rect = (el) => el.getBoundingClientRect();
       const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
-      const top = rect(document.querySelector('.qm-hud-top'));
-      const ships = rect(document.querySelector('.qm-hud-ships'));
+      const top = rect(document.getElementById('qmOnlineTop'));
+      const ships = rect(document.querySelector('.duel-hulls'));
       const leave = rect(document.getElementById('qmLeave'));
-      const touch = document.getElementById('qmTouch');
-      const touchRect = touch && !touch.hidden ? rect(touch) : null;
+      const touchRects = Array.from(document.querySelectorAll('#touch-controls .touch-btn, #touch-controls .touch-throttle-slider'))
+        .filter((el) => { const r = el.getBoundingClientRect(); return !el.hidden && r.width > 0 && r.height > 0; })
+        .map((el) => el.getBoundingClientRect());
       const hint = document.getElementById('qmHint');
-      const hintRect = hint && !hint.hidden ? rect(hint) : null;
+      const hintRect = hint && !hint.hidden && getComputedStyle(hint).display !== 'none' ? rect(hint) : null;
       const snap = window.__quickDebug.snapshot();
       const mast = snap.framing ? snap.framing.rivalMast : null;
       return {
@@ -994,7 +1135,7 @@ async function main(): Promise<void> {
         region: document.getElementById('qmRivalPillRegion').textContent, pointer: cs.pointerEvents, aria: p.getAttribute('aria-hidden'),
         inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
         overlapTop: inter(r, top), overlapShips: inter(r, ships), overlapLeave: inter(r, leave),
-        overlapTouch: !!touchRect && inter(r, touchRect), overlapHint: !!hintRect && inter(r, hintRect),
+        overlapTouch: touchRects.some((tr) => inter(r, tr)), overlapHint: !!hintRect && inter(r, hintRect),
         flagPainted: painted, flagHidden: f.hidden, flagW: f.width, flagH: f.height,
         mast, cx: (r.left + r.right) / 2, top: r.top, bottom: r.bottom, left: r.left, right: r.right,
         w: r.width, h: r.height, vw: innerWidth, vh: innerHeight, transform: cs.transform, opacity: cs.opacity,
@@ -1025,7 +1166,7 @@ async function main(): Promise<void> {
     check('Q1 debug identity: pillVisible/text + callsign/approx', idHost.pillVisible === true && idHost.pillText.includes(idHost.rivalCallsign) && idHost.pillText.includes('approx.') && idGuest.pillVisible === true, JSON.stringify({ h: idHost.pillText, g: idGuest.pillText }));
     const q1Seen = await host.cdp.eval<{ matched: string[]; sr: string[] }>(`window.__q1Seen`);
     check('Q1 copy: matched label includes callsign + approx region', q1Seen.matched.some((t) => t.includes(idHost.rivalCallsign) && t.includes('approx.')), JSON.stringify(q1Seen));
-    const hudTitles = await host.cdp.eval<{ self: string; foe: string; foeAria: string; selfAria: string }>(`(() => ({ self: document.getElementById('qmSelfTitle').textContent, foe: document.getElementById('qmFoeTitle').textContent, foeAria: document.querySelector('.qm-ship.qm-foe').getAttribute('aria-label') || '', selfAria: document.querySelector('.qm-ship.qm-self').getAttribute('aria-label') || '' }))()`);
+    const hudTitles = await host.cdp.eval<{ self: string; foe: string; foeAria: string; selfAria: string }>(`(() => ({ self: document.getElementById('qmSelfTitle').textContent, foe: document.getElementById('qmFoeTitle').textContent, foeAria: document.getElementById('qmFoeBlock').getAttribute('aria-label') || '', selfAria: document.getElementById('qmSelfBlock').getAttribute('aria-label') || '' }))()`);
     check('Q1 HUD: self/rival callsign titles + rival aria-label callsign/approx region', hudTitles.self === `YOU · ${idHost.ownCallsign}` && hudTitles.foe === `RIVAL · ${idHost.rivalCallsign}` && hudTitles.foeAria.includes(idHost.rivalCallsign) && hudTitles.foeAria.includes('approx.') && hudTitles.selfAria.includes(idHost.ownCallsign), JSON.stringify(hudTitles));
     const q1FlagNet = netResponses.filter((r) => /\/flags\//.test(r.url));
     check('Q1 atlas: lazy same-origin /flags/atlas.png+json 200 on both quick clients (no blob/cross-origin)', ['/flags/atlas.png', '/flags/atlas.json'].every((path) => ['host', 'guest'].every((tab) => q1FlagNet.some((r) => r.tab === tab && r.url === `${staticOrigin}${path}` && r.status === 200))) && q1FlagNet.every((r) => r.url.startsWith(staticOrigin) && r.status === 200 && !r.url.startsWith('blob:')), JSON.stringify(q1FlagNet));
@@ -1064,44 +1205,54 @@ async function main(): Promise<void> {
     const leaveFocused = await host.cdp.eval<boolean>(`document.getElementById('qmLeave').focus(); document.activeElement && document.activeElement.id === 'qmLeave'`);
     check('keyboard guard: precondition Leave focused', leaveFocused === true);
     await keyEvent(host.cdp, 'keyDown', 'w', 'KeyW', 87);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 2000, 'W while Leave focused');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 8000, 'W while Leave focused');
     await keyEvent(host.cdp, 'keyDown', 'a', 'KeyA', 65);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.rudder === 1`, 2000, 'A while Leave focused');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.rudder === 1`, 8000, 'A while Leave focused');
     await keyEvent(host.cdp, 'keyUp', 'w', 'KeyW', 87);
     await keyEvent(host.cdp, 'keyUp', 'a', 'KeyA', 65);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0 && window.__quickDebug.snapshot().input.rudder === 0`, 2000, 'keyboard release 1');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0.5 && window.__quickDebug.snapshot().input.rudder === 0`, 8000, 'keyboard release 1 (Casual cruise 0.5)');
     check('keyboard guard: W/A drive while Leave focused', true);
     await keyEvent(host.cdp, 'keyDown', 'w', 'KeyW', 87);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 2000, 'W down');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 8000, 'W down');
     await keyEvent(host.cdp, 'keyDown', 's', 'KeyS', 83);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 2000, 'S cuts W');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 8000, 'S cuts W');
     await keyEvent(host.cdp, 'keyUp', 's', 'KeyS', 83);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 2000, 'releasing S restores W');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 8000, 'releasing S restores W');
     await keyEvent(host.cdp, 'keyUp', 'w', 'KeyW', 87);
     await keyEvent(host.cdp, 'keyDown', 'ArrowUp', 'ArrowUp', 38);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 2000, 'ArrowUp');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 8000, 'ArrowUp');
     await keyEvent(host.cdp, 'keyDown', 'ArrowDown', 'ArrowDown', 40);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 2000, 'ArrowDown cuts ArrowUp');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 8000, 'ArrowDown cuts ArrowUp');
     await keyEvent(host.cdp, 'keyUp', 'ArrowUp', 'ArrowUp', 38);
     await keyEvent(host.cdp, 'keyUp', 'ArrowDown', 'ArrowDown', 40);
     await keyEvent(host.cdp, 'keyDown', 'ArrowLeft', 'ArrowLeft', 37);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.rudder === 1`, 2000, 'ArrowLeft');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.rudder === 1`, 8000, 'ArrowLeft');
     await keyEvent(host.cdp, 'keyUp', 'ArrowLeft', 'ArrowLeft', 37);
     await keyEvent(host.cdp, 'keyDown', 'ArrowRight', 'ArrowRight', 39);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.rudder === -1`, 2000, 'ArrowRight');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.rudder === -1`, 8000, 'ArrowRight');
     await keyEvent(host.cdp, 'keyUp', 'ArrowRight', 'ArrowRight', 39);
     await keyEvent(host.cdp, 'keyDown', 'd', 'KeyD', 68);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.rudder === -1`, 2000, 'KeyD');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.rudder === -1`, 8000, 'KeyD');
     await keyEvent(host.cdp, 'keyUp', 'd', 'KeyD', 68);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0 && window.__quickDebug.snapshot().input.rudder === 0`, 2000, 'keyboard release 2');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0.5 && window.__quickDebug.snapshot().input.rudder === 0`, 8000, 'keyboard release 2 (Casual cruise 0.5)');
     check('keyboard guard: W/S/Arrows/D cut+steer while Leave focused', true);
     const fireBefore = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
     await keyTap(host.cdp, 'f', 'KeyF', 70);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.lastFire === 'tap' && window.__quickDebug.snapshot().input.fireEdges === ${fireBefore + 1}`, 2000, 'F tap while Leave focused');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.lastFire === 'tap' && window.__quickDebug.snapshot().input.fireEdges === ${fireBefore + 1}`, 6000, 'F tap while Leave focused');
+    await keyEvent(host.cdp, 'keyDown', 'f', 'KeyF', 70);
+    await waitFor(host.cdp, `(() => { const c = document.getElementById('fire-charge'); const label = document.getElementById('fire-charge-label').textContent; return window.__quickDebug.snapshot().input.fireHeld === true && c.hidden === false && (label === 'HOLD FOR DOUBLE' || label === 'RELOADING — HOLD' || label.endsWith('— RELEASE')); })()`, 6000, 'F hold while Leave focused');
+    const keyCharge = await host.cdp.eval<{ hidden: boolean; label: string; pct: number }>(`(() => { const c = document.getElementById('fire-charge'); return { hidden: c.hidden, label: document.getElementById('fire-charge-label').textContent, pct: parseFloat(document.getElementById('fire-charge-fill').style.width) || 0 }; })()`);
+    await waitFor(host.cdp, `(() => { const c = document.getElementById('fire-charge'); const label = document.getElementById('fire-charge-label').textContent; return window.__quickDebug.snapshot().input.fireHeld === true && !c.hidden && label.endsWith('— RELEASE') && (parseFloat(document.getElementById('fire-charge-fill').style.width) || 0) >= 100; })()`, 8000, 'keyboard F hold charge reaches RELEASE');
+    const keyChargeReady = await host.cdp.eval<{ label: string; ready: boolean; pct: number }>(`(() => { const c = document.getElementById('fire-charge'); return { label: document.getElementById('fire-charge-label').textContent, ready: c.classList.contains('ready'), pct: parseFloat(document.getElementById('fire-charge-fill').style.width) || 0 }; })()`);
+    await keyEvent(host.cdp, 'keyUp', 'f', 'KeyF', 70);
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.lastFire === 'double' && window.__quickDebug.snapshot().input.fireEdges === ${fireBefore + 2}`, 6000, 'F hold >=450ms release = double while Leave focused');
+    const gBefore = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
     await keyTap(host.cdp, 'g', 'KeyG', 71);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.lastFire === 'double' && window.__quickDebug.snapshot().input.fireEdges === ${fireBefore + 2}`, 2000, 'G double while Leave focused');
+    await sleep(120);
+    const gAfter = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
     const leaveStillHidden = await host.cdp.eval<boolean>(`document.getElementById('qmLeaveConfirm').hidden && document.activeElement && document.activeElement.id === 'qmLeave'`);
-    check('keyboard guard: F tap + G double queue while Leave focused without activating Leave', leaveStillHidden === true, String(leaveStillHidden));
+    check('Q5 keyboard charge: visible while held (HOLD/RELOADING or charged RELEASE label)', keyCharge.hidden === false && (keyCharge.label === 'HOLD FOR DOUBLE' || keyCharge.label === 'RELOADING — HOLD' || keyCharge.label.endsWith('— RELEASE')), JSON.stringify(keyCharge));
+    check('Q5 keyboard guard: hold-release double queues while Leave focused, charge reaches release, G ignored, Leave not activated', leaveStillHidden === true && keyChargeReady.label.endsWith('— RELEASE') && keyChargeReady.pct === 100 && gAfter === gBefore, JSON.stringify({ keyCharge, keyChargeReady, gBefore, gAfter, leaveStillHidden }));
     // Enter on Leave activates the button (native) without firing.
     const fireBeforeEnter = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
     await keyTap(host.cdp, 'Enter', 'Enter', 13, { text: '\r', unmodifiedText: '\r' });
@@ -1121,16 +1272,17 @@ async function main(): Promise<void> {
     await keyTap(host.cdp, ' ', 'Space', 32);
     await waitFor(host.cdp, `window.__quickDebug.snapshot().input.fireEdges === ${fireBeforeSpace + 1} && window.__quickDebug.snapshot().input.lastFire === 'tap'`, 2000, 'Space on body fires');
     check('keyboard guard: Space on body fires (no Leave confirm)', (await host.cdp.eval<boolean>(`document.getElementById('qmLeaveConfirm').hidden`)) === true);
-    // Q4: F/G auto-repeat ignored (one edge per key press).
-    const rep = await host.cdp.eval<{ before: number; after: number }>(`(() => {
+    // Q4/Q5: F auto-repeat ignored (one edge per press); G removed.
+    const rep = await host.cdp.eval<{ before: number; after: number; lastFire: string | null }>(`(() => {
       const before = window.__quickDebug.snapshot().input.fireEdges;
       const kd = (code, key, repeat) => window.dispatchEvent(new KeyboardEvent('keydown', { code, key, repeat, bubbles: true, cancelable: true }));
       const ku = (code, key) => window.dispatchEvent(new KeyboardEvent('keyup', { code, key, bubbles: true }));
       kd('KeyF', 'f', false); kd('KeyF', 'f', true); ku('KeyF', 'f');
       kd('KeyG', 'g', false); kd('KeyG', 'g', true); ku('KeyG', 'g');
-      return { before, after: window.__quickDebug.snapshot().input.fireEdges };
+      const after = window.__quickDebug.snapshot().input.fireEdges;
+      return { before, after, lastFire: window.__quickDebug.snapshot().input.lastFire };
     })()`);
-    check('Q4 input: F/G auto-repeat ignored (one edge each)', rep.after === rep.before + 2, JSON.stringify(rep));
+    check('Q4/Q5 input: F auto-repeat ignored (one edge); G ignored', rep.after === rep.before + 1 && rep.lastFire === 'tap', JSON.stringify(rep));
     // Text entry guard: typing W/Space/F/G in an input must not drive/fire.
     const textGuard = await host.cdp.eval<{ fireEdges: number; ok: boolean; detail: string }>(`(() => {
       const inp = document.createElement('input');
@@ -1146,7 +1298,7 @@ async function main(): Promise<void> {
     await keyTap(host.cdp, 'g', 'KeyG', 71);
     await host.cdp.eval(`document.getElementById('qmTestTextInput').remove(); document.activeElement && document.activeElement.blur();`);
     const textAfter = await host.cdp.eval<{ throttle: number; fireEdges: number; leaveHidden: boolean }>(`(() => ({ throttle: window.__quickDebug.snapshot().input.throttle, fireEdges: window.__quickDebug.snapshot().input.fireEdges, leaveHidden: document.getElementById('qmLeaveConfirm').hidden }))()`);
-    check('keyboard guard: typing in text entry does not throttle/fire', textAfter.throttle === 0 && textAfter.fireEdges === textGuard.fireEdges && textAfter.leaveHidden, JSON.stringify(textAfter));
+    check('keyboard guard: typing in text entry does not throttle/fire', Math.abs(textAfter.throttle - 0.5) < 0.01 && textAfter.fireEdges === textGuard.fireEdges && textAfter.leaveHidden, JSON.stringify(textAfter));
     // Textarea + contenteditable guards, and non-text form controls own Space/arrows without firing/steering.
     const extraGuards = await host.cdp.eval<{ edges: number; check: string }>(`(() => {
       const ta = document.createElement('textarea'); ta.id = 'qmTestTa'; document.body.appendChild(ta);
@@ -1164,7 +1316,7 @@ async function main(): Promise<void> {
     await keyTap(host.cdp, ' ', 'Space', 32);
     await keyTap(host.cdp, 's', 'KeyS', 83);
     const taAfter = await host.cdp.eval<{ throttle: number; edges: number }>(`(() => ({ throttle: window.__quickDebug.snapshot().input.throttle, edges: window.__quickDebug.snapshot().input.fireEdges }))()`);
-    check('keyboard guard: textarea + contenteditable do not throttle/fire', taAfter.throttle === 0 && taAfter.edges === extraGuards.edges && extraGuards.check === 'qmTestTa', JSON.stringify({ extraGuards, taAfter }));
+    check('keyboard guard: textarea + contenteditable do not throttle/fire', Math.abs(taAfter.throttle - 0.5) < 0.01 && taAfter.edges === extraGuards.edges && extraGuards.check === 'qmTestTa', JSON.stringify({ extraGuards, taAfter }));
     await host.cdp.eval(`document.getElementById('qmTestCb').focus()`);
     await keyTap(host.cdp, ' ', 'Space', 32);
     const cbAfter = await host.cdp.eval<{ edges: number; checked: boolean }>(`(() => ({ edges: window.__quickDebug.snapshot().input.fireEdges, checked: document.getElementById('qmTestCb').checked }))()`);
@@ -1175,77 +1327,225 @@ async function main(): Promise<void> {
     const rgAfter = await host.cdp.eval<number>(`window.__quickDebug.snapshot().input.rudder`);
     check('keyboard guard: range ArrowRight does not steer', rgAfter === 0, String(rgAfter));
     await keyEvent(host.cdp, 'keyDown', 'w', 'KeyW', 87);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 2000, 'W while range focused');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 8000, 'W while range focused');
     await keyEvent(host.cdp, 'keyUp', 'w', 'KeyW', 87);
-    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 2000, 'W release on range');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0.5`, 8000, 'W release on range');
     check('keyboard guard: W still throttles while range input focused', true);
     await host.cdp.eval(`for (const id of ['qmTestTa','qmTestCe','qmTestCb','qmTestRg']) { const el = document.getElementById(id); if (el) el.remove(); } document.activeElement && document.activeElement.blur();`);
 
-    // drive inputs a bit on both pages
+    // Q5 touch lane (Casual default): solo layout, active state, boost/brake, tap/hold-release, multi-touch, cancel/contextmenu/blur.
     await host.cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', bubbles: true }))`);
-    await guest.cdp.eval(`document.querySelector('[data-qc="thr"]').dispatchEvent(new PointerEvent('pointerdown', { pointerId: 11, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true }))`);
+    await touchStart(guest.cdp, ['[data-touch-control="boost"]']);
+    await sleep(300);
     await waitFor(guest.cdp, `window.__quickDebug.snapshot().net.inputs > 0`, 3000, 'guest input sent');
     await waitFor(host.cdp, `window.__quickDebug.snapshot().net.inputs > 0`, 3000, 'host accepted guest input');
     const hostInputs = await host.cdp.eval<number>(`window.__quickDebug.snapshot().net.inputs`);
     const guestInputs = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().net.inputs`);
     check('input: guest sends touch input', guestInputs > 0, String(guestInputs));
     check('input: guest input accepted by host', hostInputs > 0, String(hostInputs));
+    await touchEnd(guest.cdp);
     await host.cdp.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW', bubbles: true }))`);
-    await guest.cdp.eval(`window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 11, pointerType: 'touch', isPrimary: true, buttons: 0, bubbles: true }))`);
+    await waitFor(guest.cdp, `Math.abs(window.__quickDebug.snapshot().input.throttle - 0.5) < 0.01`, 8000, 'guest boost release returns to Casual cruise 0.5');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.throttle === 0.5`, 8000, 'host W release returns to Casual cruise 0.5');
     const liveHud = await host.cdp.eval<{ text: string; hidden: boolean }>(`(() => { const p = document.getElementById('qmPill'); return { text: p.textContent, hidden: p.hidden }; })()`);
     check('racing: host pill Live via relay', liveHud.text === 'Live via relay' && liveHud.hidden === false, JSON.stringify(liveHud));
 
-    // fire via keyboard/AT click (detail 0) is queued without throwing
-    const fireClicks = await guest.cdp.eval<number>(`(() => { const b = document.querySelector('[data-qc="fire"]'); b.click(); return b.getAttribute('aria-pressed') === null ? 1 : 0; })()`);
-    check('input: AT click on fire control accepted', fireClicks === 1, String(fireClicks));
-    // Q4 input dedupe: pointerdown + detail-0 click on the same button = 1 edge; programmatic click on another button = 1.
-    const fireDedupe = await guest.cdp.eval<{ before: number; afterPointerClick: number; afterAtDbl: number }>(`(() => {
-      const fire = document.querySelector('[data-qc="fire"]');
-      const dbl = document.querySelector('[data-qc="dbl"]');
-      const before = window.__quickDebug.snapshot().input.fireEdges;
-      fire.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 301, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true, cancelable: true }));
-      window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 301, pointerType: 'touch', bubbles: true }));
-      fire.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true, cancelable: true }));
-      const afterPointerClick = window.__quickDebug.snapshot().input.fireEdges;
-      dbl.click();
-      return { before, afterPointerClick, afterAtDbl: window.__quickDebug.snapshot().input.fireEdges };
+    const casualUi = await guest.cdp.eval<{
+      bodyTouch: boolean; touchHidden: boolean; touchDisplay: string; ariaHidden: string | null; hintHidden: boolean; hintDisplay: string; kbDisplay: string; touchHelpDisplay: string;
+      throttleHidden: boolean; casualHidden: boolean; casualDisplay: string; camDisplay: string; camResetDisplay: string; camText: string; camLabel: string; camMin: number; camResetText: string; camResetLabel: string; camResetMin: number;
+      topButtonsOk: boolean; buttons: { control: string; text: string; label: string; w: number; h: number; tab: string | null; pressed: string | null; active: boolean; inView: boolean; hit: boolean; overlapTop: boolean; overlapLeave: boolean; overlapShips: boolean; overlapBottom: boolean }[];
+      pairOverlap: boolean; gapsOk: boolean; touchInView: boolean; sw: number; cw: number;
+    }>(`(() => {
+      const rect = (el) => el.getBoundingClientRect();
+      const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+      const top = rect(document.getElementById('qmOnlineTop'));
+      const leave = rect(document.getElementById('qmLeave'));
+      const ships = rect(document.querySelector('.duel-hulls'));
+      const bottom = rect(document.querySelector('.duel-bottom'));
+      const touch = document.getElementById('touch-controls');
+      const tr = rect(touch);
+      const buttons = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((b) => { const r = rect(b); return r.width > 0 && r.height > 0; });
+      const rects = buttons.map((b) => rect(b));
+      const pairOverlap = rects.some((r, i) => rects.some((q, j) => j > i && inter(r, q)));
+      const gapsOk = rects.every((r, i) => rects.every((q, j) => { if (j <= i) return true; const dx = Math.max(q.left - r.right, r.left - q.right); const dy = Math.max(q.top - r.bottom, r.top - q.bottom); return Math.max(dx, dy) >= 7.5; }));
+      const hint = document.getElementById('qmHint');
+      const kb = document.querySelector('.qm-help-kb');
+      const touchHelp = document.querySelector('.qm-help-touch');
+      const cam = document.getElementById('qmCam');
+      const camReset = document.getElementById('qmCamReset');
+      const topBtns = Array.from(document.querySelectorAll('#qmOnlineTop .qm-btn')).filter((b) => { const r = rect(b); return r.width > 0 && r.height > 0; });
+      const cr = rect(cam), rr = rect(camReset);
+      return {
+        bodyTouch: document.body.classList.contains('touch-input'),
+        touchHidden: touch.hidden,
+        touchDisplay: getComputedStyle(touch).display,
+        ariaHidden: touch.getAttribute('aria-hidden'),
+        hintHidden: hint.hidden,
+        hintDisplay: getComputedStyle(hint).display,
+        kbDisplay: getComputedStyle(kb).display,
+        touchHelpDisplay: getComputedStyle(touchHelp).display,
+        throttleHidden: document.getElementById('touch-throttle').hidden,
+        casualHidden: document.getElementById('touch-casual-controls').hidden,
+        casualDisplay: getComputedStyle(document.getElementById('touch-casual-controls')).display,
+        camDisplay: getComputedStyle(cam).display,
+        camResetDisplay: getComputedStyle(camReset).display,
+        camText: cam.textContent, camLabel: cam.getAttribute('aria-label') || '', camMin: Math.min(cr.width, cr.height),
+        camResetText: camReset.textContent, camResetLabel: camReset.getAttribute('aria-label') || '', camResetMin: Math.min(rr.width, rr.height),
+        topButtonsOk: topBtns.every((b) => { const r = rect(b); return r.width >= 44 && r.height >= 44 && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; }) && topBtns.length >= 3,
+        buttons: buttons.map((b) => {
+          const r = rect(b);
+          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          const hitEl = document.elementFromPoint(cx, cy);
+          return {
+            control: b.dataset.touchControl || '', text: (b.textContent || '').trim(), label: b.getAttribute('aria-label') || '',
+            w: r.width, h: r.height, tab: b.getAttribute('tabindex'), pressed: b.getAttribute('aria-pressed'),
+            active: b.classList.contains('active'), inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+            hit: !!hitEl && (hitEl === b || b.contains(hitEl)),
+            overlapTop: inter(r, top), overlapLeave: inter(r, leave), overlapShips: inter(r, ships), overlapBottom: inter(r, bottom),
+          };
+        }),
+        pairOverlap,
+        gapsOk,
+        touchInView: tr.left >= 0 && tr.right <= innerWidth && tr.top >= 0 && tr.bottom <= innerHeight,
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+      };
     })()`);
-    check('Q4 input: pointerdown + click(detail 0) queues one edge; AT click on fresh button queues one', fireDedupe.afterPointerClick === fireDedupe.before + 1 && fireDedupe.afterAtDbl === fireDedupe.before + 2, JSON.stringify(fireDedupe));
-    // Held Enter / Space on focused FIRE queues exactly one edge (key repeat + native click suppressed).
-    const keyFireBefore = fireDedupe.afterAtDbl;
-    await guest.cdp.eval(`document.querySelector('[data-qc="fire"]').focus()`);
-    await keyEvent(guest.cdp, 'keyDown', 'Enter', 'Enter', 13, { text: '\r', unmodifiedText: '\r' });
-    await guest.cdp.eval(`document.querySelector('[data-qc="fire"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', repeat: true, bubbles: true, cancelable: true }))`);
-    await keyEvent(guest.cdp, 'keyUp', 'Enter', 'Enter', 13, { text: '\r', unmodifiedText: '\r' });
-    await sleep(80);
-    const keyFireAfterEnter = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
-    await keyEvent(guest.cdp, 'keyDown', ' ', 'Space', 32);
-    await guest.cdp.eval(`document.querySelector('[data-qc="fire"]').dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', repeat: true, bubbles: true, cancelable: true }))`);
-    await keyEvent(guest.cdp, 'keyUp', ' ', 'Space', 32);
-    await sleep(80);
-    const keyFireAfterSpace = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
-    await guest.cdp.eval(`document.activeElement && document.activeElement.blur()`);
-    check('Q4 input: held Enter/Space on focused FIRE queue once each (repeat/native click suppressed)', keyFireAfterEnter === keyFireBefore + 1 && keyFireAfterSpace === keyFireBefore + 2, JSON.stringify({ keyFireBefore, keyFireAfterEnter, keyFireAfterSpace }));
-    const modFire = await guest.cdp.eval<{ before: number; after: number }>(`(() => {
-      const b = document.querySelector('[data-qc="fire"]');
-      const before = window.__quickDebug.snapshot().input.fireEdges;
-      b.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
-      b.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', metaKey: true, bubbles: true, cancelable: true }));
-      b.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', altKey: true, bubbles: true, cancelable: true }));
-      document.querySelector('[data-qc="dbl"]').dispatchEvent(new MouseEvent('click', { detail: 0, ctrlKey: true, bubbles: true, cancelable: true }));
-      return { before, after: window.__quickDebug.snapshot().input.fireEdges };
-    })()`);
-    check('Q4 input: Ctrl/Meta/Alt + Enter/Space on focused FIRE do not queue fire', modFire.after === modFire.before, JSON.stringify(modFire));
+    const expectedCasual: Record<string, { text: string; label: string }> = {
+      'steer-left': { text: '◀', label: 'Steer left' },
+      'steer-right': { text: '▶', label: 'Steer right' },
+      boost: { text: 'BOOST', label: 'Boost' },
+      brake: { text: 'BRAKE', label: 'Brake' },
+      fire: { text: 'FIRE', label: 'Fire' },
+    };
+    check('Q5 touch racing Casual: body.touch-input, solo controls visible, hint/keyboard help hidden, touch help shown', casualUi.bodyTouch && !casualUi.touchHidden && casualUi.touchDisplay !== 'none' && casualUi.ariaHidden === 'true' && casualUi.hintHidden && casualUi.hintDisplay === 'none' && casualUi.kbDisplay === 'none' && casualUi.touchHelpDisplay !== 'none', JSON.stringify({ bodyTouch: casualUi.bodyTouch, touchHidden: casualUi.touchHidden, touchDisplay: casualUi.touchDisplay, hintHidden: casualUi.hintHidden, hintDisplay: casualUi.hintDisplay, kb: casualUi.kbDisplay, touchHelp: casualUi.touchHelpDisplay }));
+    check('Q5 touch Casual default: THROTTLE hidden, BOOST/BRAKE shown, 5 labelled controls >=44px hit-testable, no overlaps/overflow', casualUi.throttleHidden === true && !casualUi.casualHidden && casualUi.casualDisplay !== 'none' && casualUi.buttons.length === 5 && casualUi.buttons.every((b) => { const e = expectedCasual[b.control]; return !!e && b.text === e.text && b.label === e.label && Math.min(b.w, b.h) >= 44 && b.tab === '-1' && b.pressed === null && !b.active && b.inView && b.hit && !b.overlapTop && !b.overlapLeave && !b.overlapShips && !b.overlapBottom; }) && !casualUi.pairOverlap && casualUi.gapsOk && casualUi.sw <= casualUi.cw && casualUi.touchInView, JSON.stringify({ buttons: casualUi.buttons, pairOverlap: casualUi.pairOverlap, gapsOk: casualUi.gapsOk }));
+    check('Q5 touch online strip: CAM/⟲ touch-only buttons visible >=44px + strip buttons >=44px', casualUi.camDisplay !== 'none' && casualUi.camResetDisplay !== 'none' && casualUi.camText === 'CAM' && casualUi.camLabel === 'Cycle camera' && casualUi.camMin >= 44 && casualUi.camResetText === '⟲' && casualUi.camResetLabel === 'Reset camera' && casualUi.camResetMin >= 44 && casualUi.topButtonsOk, JSON.stringify({ camDisplay: casualUi.camDisplay, camMin: casualUi.camMin, resetMin: casualUi.camResetMin, topOk: casualUi.topButtonsOk }));
+    await capturePng(guest.cdp, 'q5-touch-casual-844x390.png', Q5_OUT_DIR);
 
-    // mobile racing geometry (settled by waitFor on resize + elementFromPoint hit test)
-    await waitFor(guest.cdp, `(() => { const b = document.querySelector('[data-qc="fire"]').getBoundingClientRect(); const el = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return b.width >= 44 && el === document.querySelector('[data-qc="fire"]'); })()`, 4000, 'guest touch target visible');
+    // Touch CAM / reset cycle locally and toast.
+    const camTouchInit = await guest.cdp.eval<{ mode: string; lookYaw: number; zoom: number }>(`window.__quickDebug.snapshot().camera`);
+    await guest.cdp.eval(`document.getElementById('qmCam').click()`);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().camera.mode === 'wide' && document.getElementById('qmToast').textContent === 'CAMERA: WIDE'`, 6000, 'touch CAM cycle wide');
+    await guest.cdp.eval(`document.getElementById('qmCam').click()`);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().camera.mode === 'tactical' && document.getElementById('qmToast').textContent === 'CAMERA: TACTICAL'`, 6000, 'touch CAM cycle tactical');
+    await guest.cdp.eval(`document.getElementById('qmCam').click()`);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().camera.mode === 'chase' && document.getElementById('qmToast').textContent === 'CAMERA: CHASE'`, 6000, 'touch CAM cycle chase');
+    await guest.cdp.eval(`document.getElementById('qmCam').click(); document.getElementById('qmCamReset').click();`);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().camera.mode === 'chase' && document.getElementById('qmToast').textContent === 'CAMERA: CHASE'`, 6000, 'touch CAM reset chase');
+    check('Q5 touch camera: CAM cycles Chase/Wide/Tactical + toast; ⟲ resets Chase', camTouchInit.mode === 'chase' && camTouchInit.lookYaw === 0 && camTouchInit.zoom === 1, JSON.stringify(camTouchInit));
+
+    // Casual throttle: BOOST -> 1, BRAKE -> 0, release -> 0.5; .active (not aria-pressed).
+    const touchActive = async (): Promise<Record<string, boolean>> => guest.cdp.eval<Record<string, boolean>>(`(() => { const out = {}; for (const b of document.querySelectorAll('#touch-controls .touch-btn')) out[b.dataset.touchControl] = b.classList.contains('active'); return out; })()`);
+    await touchStart(guest.cdp, ['[data-touch-control="boost"]']);
+    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return Math.abs(s.input.throttle - 1) < 1e-6 && s.input.rudder === 0; })()`, 7000, 'Casual BOOST throttle=1');
+    const boostPressed = await touchActive();
+    check('Q5 touch Casual BOOST: throttle 1 + active class (no aria-pressed)', boostPressed.boost === true && boostPressed['steer-left'] === false && boostPressed.fire === false, JSON.stringify(boostPressed));
+    await touchEnd(guest.cdp);
+    await waitFor(guest.cdp, `Math.abs(window.__quickDebug.snapshot().input.throttle - 0.5) < 1e-6`, 7000, 'BOOST release -> 0.5');
+    const boostReleased = await touchActive();
+    check('Q5 touch Casual: BOOST release returns cruise 0.5 and clears active', Object.values(boostReleased).every((v) => v === false), JSON.stringify(boostReleased));
+    await touchStart(guest.cdp, ['[data-touch-control="brake"]']);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 7000, 'Casual BRAKE throttle=0');
+    const brakePressed = await touchActive();
+    check('Q5 touch Casual BRAKE: throttle 0 + active class', brakePressed.brake === true && brakePressed.boost === false, JSON.stringify(brakePressed));
+    await touchEnd(guest.cdp);
+    await waitFor(guest.cdp, `Math.abs(window.__quickDebug.snapshot().input.throttle - 0.5) < 1e-6`, 7000, 'BRAKE release -> 0.5');
+
+    // FIRE tap on release (<450ms) -> tap; hold >=450ms -> charge labels + double on release.
+    const tapBefore = await guest.cdp.eval<{ edges: number; last: string | null }>(`(() => { const s = window.__quickDebug.snapshot().input; return { edges: s.fireEdges, last: s.lastFire }; })()`);
+    await touchStart(guest.cdp, ['[data-touch-control="fire"]']);
+    // Release immediately: probes between down/up can stretch past 450ms on a slow frame and become a double.
+    await touchEnd(guest.cdp);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.lastFire === 'tap' && window.__quickDebug.snapshot().input.fireEdges === ${tapBefore.edges + 1} && window.__quickDebug.snapshot().input.fireHeld === false`, 6000, 'FIRE tap releases as tap');
+    check('Q5 touch FIRE tap: release queues tap + clears hold', true);
+    await sleep(80);
+    const holdBefore = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
+    await touchStart(guest.cdp, ['[data-touch-control="fire"]']);
+    await sleep(500);
+    await waitFor(guest.cdp, `(() => { const c = document.getElementById('fire-charge'); const label = document.getElementById('fire-charge-label').textContent; const s = window.__quickDebug.snapshot().input; return s.fireHeld && !c.hidden && label.endsWith('— RELEASE') && (parseFloat(document.getElementById('fire-charge-fill').style.width) || 0) >= 100; })()`, 8000, 'FIRE hold >=450ms charge release label');
+    const chargeMid = await guest.cdp.eval<{ hidden: boolean; label: string; pct: number; ready: boolean; fireHeld: boolean }>(`(() => { const c = document.getElementById('fire-charge'); const s = window.__quickDebug.snapshot().input; return { hidden: c.hidden, label: document.getElementById('fire-charge-label').textContent, pct: parseFloat(document.getElementById('fire-charge-fill').style.width) || 0, ready: c.classList.contains('ready'), fireHeld: s.fireHeld }; })()`);
+    check('Q5 touch FIRE hold >=450ms: charge pct 100 + RELEASE label (DOUBLE READY when bearing)', chargeMid.fireHeld && !chargeMid.hidden && chargeMid.pct === 100 && (chargeMid.label === 'DOUBLE READY — RELEASE' || chargeMid.label.endsWith('— RELEASE')), JSON.stringify(chargeMid));
+    await touchEnd(guest.cdp);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.lastFire === 'double' && window.__quickDebug.snapshot().input.fireEdges === ${holdBefore + 1}`, 6000, 'FIRE hold >=450ms releases as double');
+    await waitFor(guest.cdp, `document.getElementById('fire-charge').hidden === true`, 6000, 'FIRE release hides charge');
+    check('Q5 touch FIRE long hold: release queues double + hides charge', true);
+
+    // Multi-touch: steer-left + boost + synthetic FIRE pointer (tap) + partial release + no aria-pressed.
+    const mtResult = await guest.cdp.eval<{ midActive: Record<string, boolean>; midThrottle: number; midRudder: number; midFireHeld: boolean; afterFire: { last: string; edges: number; throttle: number; rudder: number; active: Record<string, boolean> }; afterAll: { throttle: number; rudder: number; active: Record<string, boolean> } }>(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const active = () => { const out = {}; for (const b of document.querySelectorAll('#touch-controls .touch-btn')) out[b.dataset.touchControl] = b.classList.contains('active'); return out; };
+      const down = (sel, id) => { const el = document.querySelector(sel); el.dispatchEvent(new PointerEvent('pointerdown', { pointerId: id, pointerType: 'touch', isPrimary: false, buttons: 1, bubbles: true, cancelable: true })); };
+      const up = (sel, id) => { const el = document.querySelector(sel); el.dispatchEvent(new PointerEvent('pointerup', { pointerId: id, pointerType: 'touch', isPrimary: false, buttons: 0, bubbles: true, cancelable: true })); };
+      const left = '[data-touch-control="steer-left"]', boost = '[data-touch-control="boost"]', fire = '[data-touch-control="fire"]';
+      down(left, 601); down(boost, 602); down(fire, 603);
+      await sleep(180);
+      const mid = window.__quickDebug.snapshot().input;
+      const midActive = active();
+      const midThrottle = mid.throttle, midRudder = mid.rudder, midFireHeld = mid.fireHeld;
+      const edges0 = mid.fireEdges;
+      await sleep(40);
+      up(fire, 603);
+      await sleep(80);
+      const afterFireInput = window.__quickDebug.snapshot().input;
+      const afterFire = { last: afterFireInput.lastFire, edges: afterFireInput.fireEdges, throttle: afterFireInput.throttle, rudder: afterFireInput.rudder, active: active() };
+      void edges0;
+      up(left, 601); up(boost, 602);
+      await sleep(280);
+      const afterAllInput = window.__quickDebug.snapshot().input;
+      return { midActive, midThrottle, midRudder, midFireHeld, afterFire, afterAll: { throttle: afterAllInput.throttle, rudder: afterAllInput.rudder, active: active() } };
+    })()`);
+    check('Q5 touch multi-touch: steer-left + BOOST + FIRE held together (active classes, axes, no aria-pressed)',
+      mtResult.midActive['steer-left'] === true && mtResult.midActive.boost === true && mtResult.midActive.fire === true && Math.abs(mtResult.midThrottle - 1) < 1e-6 && mtResult.midRudder === 1 && mtResult.midFireHeld === true,
+      JSON.stringify(mtResult));
+    check('Q5 touch multi-touch: FIRE tap on release queues tap while steer/boost stay held; releasing all returns cruise/neutral',
+      mtResult.afterFire.last === 'tap' && mtResult.afterFire.active['steer-left'] === true && mtResult.afterFire.active.boost === true && mtResult.afterFire.active.fire === false && Math.abs(mtResult.afterFire.throttle - 1) < 1e-6 && mtResult.afterFire.rudder === 1 && Math.abs(mtResult.afterAll.throttle - 0.5) < 1e-6 && mtResult.afterAll.rudder === 0 && Object.values(mtResult.afterAll.active).every((v) => v === false),
+      JSON.stringify(mtResult));
+
+    // Pointercancel / lostpointercapture: clear holds and cancel fire without queueing.
+    const cancelResult = await guest.cdp.eval<{ beforeEdges: number; afterEdges: number; fireHeld: boolean; throttle: number; rudder: number; active: Record<string, boolean> }>(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const active = () => { const out = {}; for (const b of document.querySelectorAll('#touch-controls .touch-btn')) out[b.dataset.touchControl] = b.classList.contains('active'); return out; };
+      const down = (sel, id) => { const el = document.querySelector(sel); el.dispatchEvent(new PointerEvent('pointerdown', { pointerId: id, pointerType: 'touch', isPrimary: false, buttons: 1, bubbles: true, cancelable: true })); };
+      const boost = '[data-touch-control="boost"]', left = '[data-touch-control="steer-left"]', fire = '[data-touch-control="fire"]';
+      down(boost, 611); down(left, 612); down(fire, 613);
+      await sleep(150);
+      const beforeEdges = window.__quickDebug.snapshot().input.fireEdges;
+      document.querySelector(boost).dispatchEvent(new PointerEvent('pointercancel', { pointerId: 611, pointerType: 'touch', bubbles: true }));
+      document.querySelector(left).dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 612, pointerType: 'touch', bubbles: true }));
+      document.querySelector(fire).dispatchEvent(new PointerEvent('pointercancel', { pointerId: 613, pointerType: 'touch', bubbles: true }));
+      await sleep(260);
+      const s = window.__quickDebug.snapshot().input;
+      return { beforeEdges, afterEdges: s.fireEdges, fireHeld: s.fireHeld, throttle: s.throttle, rudder: s.rudder, active: active() };
+    })()`);
+    check('Q5 touch cancel: pointercancel + lostpointercapture clear BOOST/steer/FIRE without queueing shot', cancelResult.afterEdges === cancelResult.beforeEdges && cancelResult.fireHeld === false && Math.abs(cancelResult.throttle - 0.5) < 0.01 && cancelResult.rudder === 0 && Object.values(cancelResult.active).every((v) => v === false), JSON.stringify(cancelResult));
+
+    // Contextmenu prevented on touch root/canvas/buttons.
+    const ctxPrevented = await guest.cdp.eval<boolean>(`(() => { const els = [document.querySelector('[data-touch-control="fire"]'), document.getElementById('touch-controls'), document.getElementById('quickCanvas')]; return els.every((b) => { const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true }); b.dispatchEvent(ev); return ev.defaultPrevented; }); })()`);
+    check('Q5 touch controls: contextmenu prevented on buttons/root/canvas', ctxPrevented === true);
+
+    // Window blur clears held touch state + active class; focus restores tracking without conceding.
+    await touchStart(guest.cdp, ['[data-touch-control="boost"]']);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 6000, 'blur fixture hold');
+    await guest.cdp.eval(`window.dispatchEvent(new Event('blur'))`);
+    await waitFor(guest.cdp, `Math.abs(window.__quickDebug.snapshot().input.throttle - 0.5) < 0.01`, 6000, 'blur clears touch hold + returns cruise');
+    const blurActive = await touchActive();
+    await touchEnd(guest.cdp);
+    await guest.cdp.eval(`window.dispatchEvent(new Event('focus'))`);
+    check('Q5 touch cleanup: window blur clears held + active classes', Object.values(blurActive).every((v) => v === false), JSON.stringify(blurActive));
+
+    // Q5 storage: Quick reads solo casual pref read-only, never writes galetide.duel.casual.v1.
+    const casualStorage = await guest.cdp.eval<{ value: string | null; set: string[]; rem: string[] }>(`(() => ({ value: localStorage.getItem('galetide.duel.casual.v1'), set: window.__lsSet || [], rem: window.__lsRemove || [] }))()`);
+    check('Q5 storage: Casual default kept null, Quick never writes/removes galetide.duel.casual.v1', casualStorage.value === null && casualStorage.set.every((k) => k === 'galetide.quick.showRegion.v1') && casualStorage.rem.length === 0, JSON.stringify(casualStorage));
+
+    // Q5 touch geometry (first race 844x390): no overflow, targets >=44, hit-testable, loopback only, zero CSP violations.
     const guestRace = await guest.cdp.eval<{ sw: number; cw: number; btn: number; loopback: boolean; hit: boolean }>(`(() => {
-      const b = document.querySelector('[data-qc="fire"]').getBoundingClientRect();
+      const b = document.querySelector('[data-touch-control="fire"]').getBoundingClientRect();
       const el = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
       const loopback = performance.getEntriesByType('resource').every((e) => {
         try { return new URL(e.name).hostname === '127.0.0.1'; } catch { return false; }
       });
-      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, btn: Math.min(b.width, b.height), loopback, hit: el === document.querySelector('[data-qc="fire"]') };
+      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, btn: Math.min(b.width, b.height), loopback, hit: el === document.querySelector('[data-touch-control="fire"]') };
     })()`);
     check('mobile: racing no overflow + touch target >= 44 + hit-testable', guestRace.sw <= guestRace.cw && guestRace.btn >= 44 && guestRace.hit === true, JSON.stringify(guestRace));
     check('mobile: all subresources loopback only', guestRace.loopback === true, JSON.stringify(guestRace));
@@ -1253,237 +1553,58 @@ async function main(): Promise<void> {
     const guestCspViolations = await guest.cdp.eval<string[]>(`window.__cspViolations || []`);
     check('csp: zero securitypolicyviolation on /quick pages', cspViolations.length === 0 && guestCspViolations.length === 0, JSON.stringify({ host: cspViolations, guest: guestCspViolations }));
 
-    // MN1 AC2/AC3: touch two-cluster controls, labels, targets, hit-test, multi-touch + SLOW semantics.
-    const guestTouchUi = await guest.cdp.eval<{
-      bodyTouch: boolean; touchHidden: boolean; touchDisplay: string; hintDisplay: string; kbDisplay: string; touchHelpDisplay: string;
-      clusters: { left: string[]; right: string[] };
-      buttons: { qc: string; text: string; label: string; w: number; h: number; inView: boolean; hit: boolean; overlapLeave: boolean; overlapTop: boolean; overlapShips: boolean }[];
-      pairOverlap: boolean; gapsOk: boolean; sw: number; cw: number; touchInView: boolean;
-    }>(`(() => {
-      const rect = (el) => el.getBoundingClientRect();
-      const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
-      const leave = rect(document.getElementById('qmLeave'));
-      const top = rect(document.querySelector('.qm-hud-top'));
-      const ships = rect(document.querySelector('.qm-hud-ships'));
-      const buttons = Array.from(document.querySelectorAll('#qmTouch [data-qc]'));
-      const rects = buttons.map((b) => rect(b));
-      const pairOverlap = rects.some((r, i) => rects.some((q, j) => j > i && inter(r, q)));
-      const gapsOk = ['qmTouchLeft', 'qmTouchRight'].every((id) => {
-        const bs = Array.from(document.querySelectorAll('#' + id + ' [data-qc]')).map((b) => rect(b));
-        return bs.every((r, i) => bs.every((q, j) => {
-          if (j <= i) return true;
-          const dx = Math.max(q.left - r.right, r.left - q.right);
-          const dy = Math.max(q.top - r.bottom, r.top - q.bottom);
-          return Math.max(dx, dy) >= 7.5;
-        }));
-      });
-      const t = rect(document.getElementById('qmTouch'));
-      const hint = document.getElementById('qmHint');
-      const kb = document.querySelector('.qm-help-kb');
-      const touchHelp = document.querySelector('.qm-help-touch');
-      return {
-        bodyTouch: document.body.classList.contains('touch-input'),
-        touchHidden: document.getElementById('qmTouch').hidden,
-        touchDisplay: getComputedStyle(document.getElementById('qmTouch')).display,
-        hintDisplay: getComputedStyle(hint).display,
-        kbDisplay: getComputedStyle(kb).display,
-        touchHelpDisplay: getComputedStyle(touchHelp).display,
-        clusters: {
-          left: Array.from(document.querySelectorAll('#qmTouchLeft [data-qc]')).map((b) => b.dataset.qc),
-          right: Array.from(document.querySelectorAll('#qmTouchRight [data-qc]')).map((b) => b.dataset.qc),
-        },
-        buttons: buttons.map((b) => {
-          const r = rect(b);
-          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-          const hitEl = document.elementFromPoint(cx, cy);
-          return {
-            qc: b.dataset.qc, text: b.textContent || '', label: b.getAttribute('aria-label') || '',
-            w: r.width, h: r.height,
-            inView: r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight,
-            hit: !!hitEl && (hitEl === b || b.contains(hitEl)),
-            overlapLeave: inter(r, leave), overlapTop: inter(r, top), overlapShips: inter(r, ships),
-          };
-        }),
-        pairOverlap,
-        gapsOk,
-        sw: document.documentElement.scrollWidth,
-        cw: document.documentElement.clientWidth,
-        touchInView: t.left >= 0 && t.right <= window.innerWidth && t.top >= 0 && t.bottom <= window.innerHeight,
-      };
-    })()`);
-    const expectedTouch: Record<string, { word: string; label: string }> = {
-      left: { word: 'LEFT', label: 'Steer left' },
-      right: { word: 'RIGHT', label: 'Steer right' },
-      thr: { word: 'THROTTLE', label: 'Throttle forward' },
-      slow: { word: 'SLOW', label: 'Slow or cut throttle' },
-      fire: { word: 'FIRE', label: 'Fire broadside' },
-      dbl: { word: 'DOUBLE', label: 'Double shot' },
-    };
-    check('touch racing: body.touch-input + controls visible + hint/keyboard help hidden', guestTouchUi.bodyTouch && guestTouchUi.touchHidden === false && guestTouchUi.touchDisplay !== 'none' && guestTouchUi.hintDisplay === 'none' && guestTouchUi.kbDisplay === 'none' && guestTouchUi.touchHelpDisplay !== 'none', JSON.stringify({ bodyTouch: guestTouchUi.bodyTouch, touchHidden: guestTouchUi.touchHidden, touchDisplay: guestTouchUi.touchDisplay, hintDisplay: guestTouchUi.hintDisplay, kbDisplay: guestTouchUi.kbDisplay, touchHelpDisplay: guestTouchUi.touchHelpDisplay }));
-    check('touch racing: two clusters (steer left / throttle+slow+guns right)', JSON.stringify(guestTouchUi.clusters.left) === JSON.stringify(['left', 'right']) && JSON.stringify(guestTouchUi.clusters.right) === JSON.stringify(['thr', 'slow', 'fire', 'dbl']), JSON.stringify(guestTouchUi.clusters));
-    check('touch racing: six labelled controls >=56px (844x390), in view, hit-testable, gap>=8, no overlap', guestTouchUi.buttons.length === 6 && guestTouchUi.buttons.every((b) => { const e = expectedTouch[b.qc]; return !!e && b.text.toUpperCase().includes(e.word) && b.label === e.label && Math.min(b.w, b.h) >= 56 && b.inView && b.hit && !b.overlapLeave && !b.overlapTop && !b.overlapShips; }) && !guestTouchUi.pairOverlap && guestTouchUi.gapsOk && guestTouchUi.sw <= guestTouchUi.cw && guestTouchUi.touchInView, JSON.stringify({ buttons: guestTouchUi.buttons, gapsOk: guestTouchUi.gapsOk }));
-    await capturePng(guest.cdp, 'quick-mobile-landscape-844x390.png');
-
-    // Real CDP multi-touch: throttle + steer + fire at once, then SLOW vs throttle, then double.
-    const pressedState = async (): Promise<Record<string, string | null>> => guest.cdp.eval<Record<string, string | null>>(`(() => { const out = {}; for (const b of document.querySelectorAll('#qmTouch [data-qc]')) out[b.dataset.qc] = b.getAttribute('aria-pressed'); return out; })()`);
-    await touchStart(guest.cdp, ['[data-qc="thr"]', '[data-qc="left"]', '[data-qc="fire"]']);
-    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.input.throttle === 1 && s.input.rudder === 1 && s.input.lastFire === 'tap'; })()`, 2500, 'multi-touch thr+left+fire');
-    const mtPressed = await pressedState();
-    check('touch multi-touch: hold THROTTLE + LEFT + tap FIRE (aria-pressed)', mtPressed.thr === 'true' && mtPressed.left === 'true' && mtPressed.fire === 'true', JSON.stringify(mtPressed));
-    await touchEnd(guest.cdp);
-    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.input.throttle === 0 && s.input.rudder === 0; })()`, 2500, 'multi-touch release');
-    const mtReleased = await pressedState();
-    check('touch release: touchEnd clears axes + aria-pressed', Object.values(mtReleased).every((v) => v === null), JSON.stringify(mtReleased));
-
-    await touchStart(guest.cdp, ['[data-qc="thr"]', '[data-qc="slow"]']);
-    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.input.throttle === 0 && s.input.slow === true; })()`, 2500, 'touch THROTTLE+SLOW');
-    const slowPressed = await pressedState();
-    check('touch SLOW: THROTTLE+SLOW cuts throttle to 0 (aria-pressed both)', slowPressed.thr === 'true' && slowPressed.slow === 'true', JSON.stringify(slowPressed));
-    await touchEnd(guest.cdp);
-    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.throttle === 0 && window.__quickDebug.snapshot().input.slow === false`, 2500, 'touch SLOW release');
-    await touchStart(guest.cdp, ['[data-qc="slow"]']);
-    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.input.throttle === 0 && s.input.slow === true && s.input.rudder === 0; })()`, 2500, 'touch SLOW alone');
-    const slowAlone = await guest.cdp.eval<{ throttle: number; slow: boolean; rudder: number }>(`(() => { const s = window.__quickDebug.snapshot().input; return { throttle: s.throttle, slow: s.slow, rudder: s.rudder }; })()`);
-    await touchEnd(guest.cdp);
-    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.slow === false`, 2500, 'touch SLOW-alone release');
-    check('touch SLOW alone: throttle 0, no reverse/steer (same forward-cut semantics as S/Down)', slowAlone.throttle === 0 && slowAlone.slow === true && slowAlone.rudder === 0, JSON.stringify(slowAlone));
-    // Partial release: lift SLOW while THROTTLE stays down -> throttle returns to 1; release one of two pointers on one control keeps hold.
-    const partial = await guest.cdp.eval<{ slowLift: number; twiceHold: number; afterTwice: number; pressedAfterTwice: string | null }>(`(async () => {
-      const thr = document.querySelector('[data-qc="thr"]');
-      const slow = document.querySelector('[data-qc="slow"]');
-      const down = (el, id) => el.dispatchEvent(new PointerEvent('pointerdown', { pointerId: id, pointerType: 'touch', isPrimary: id === 81, buttons: 1, bubbles: true }));
-      const up = (id) => window.dispatchEvent(new PointerEvent('pointerup', { pointerId: id, pointerType: 'touch', bubbles: true }));
-      const tick = () => new Promise((r) => setTimeout(r, 60));
-      down(thr, 81); down(slow, 82); await tick();
-      up(82); await tick();
-      const slowLift = window.__quickDebug.snapshot().input.throttle;
-      up(81); await tick();
-      down(thr, 83); down(thr, 84); await tick();
-      up(83); await tick();
-      const twiceHold = window.__quickDebug.snapshot().input.throttle;
-      const pressedAfterTwice = thr.getAttribute('aria-pressed');
-      up(84); await tick();
-      const afterTwice = window.__quickDebug.snapshot().input.throttle;
-      return { slowLift, twiceHold, afterTwice, pressedAfterTwice };
-    })()`);
-    check('touch partial release: lifting SLOW restores THROTTLE=1; lifting one of two pointers keeps hold', partial.slowLift === 1 && partial.twiceHold === 1 && partial.pressedAfterTwice === 'true' && partial.afterTwice === 0, JSON.stringify(partial));
-    // Keyboard hold + pointer on the same control: releasing pointer must not clear the keyboard hold; moving focus before keyup must still clear.
-    const mixedHold = await guest.cdp.eval<{ heldAfterPointer: number; afterFocusMove: number; pressedAfter: string | null }>(`(async () => {
-      const slow = document.querySelector('[data-qc="slow"]');
-      slow.focus();
-      slow.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
-      slow.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 85, pointerType: 'touch', buttons: 1, bubbles: true }));
-      await new Promise((r) => setTimeout(r, 50));
-      window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 85, pointerType: 'touch', bubbles: true }));
-      await new Promise((r) => setTimeout(r, 50));
-      const heldAfterPointer = window.__quickDebug.snapshot().input.slow ? 1 : 0;
-      document.activeElement && document.activeElement.blur();
-      window.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
-      await new Promise((r) => setTimeout(r, 50));
-      return { heldAfterPointer, afterFocusMove: window.__quickDebug.snapshot().input.slow ? 1 : 0, pressedAfter: slow.getAttribute('aria-pressed') };
-    })()`);
-    check('keyboard + touch hold: pointer release keeps keyboard hold; focus move + keyup clears it', mixedHold.heldAfterPointer === 1 && mixedHold.afterFocusMove === 0 && mixedHold.pressedAfter === null, JSON.stringify(mixedHold));
-
-    await touchStart(guest.cdp, ['[data-qc="thr"]', '[data-qc="right"]', '[data-qc="dbl"]']);
-    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.input.throttle === 1 && s.input.rudder === -1 && s.input.lastFire === 'double'; })()`, 2500, 'multi-touch thr+right+dbl');
-    const dblPressed = await pressedState();
-    check('touch multi-touch: hold THROTTLE + RIGHT + tap DOUBLE', dblPressed.thr === 'true' && dblPressed.right === 'true' && dblPressed.dbl === 'true', JSON.stringify(dblPressed));
-    await touchEnd(guest.cdp);
-    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.throttle === 0 && window.__quickDebug.snapshot().input.rudder === 0`, 2500, 'double touch release');
-
-    // Pointercancel / lostpointercapture / blur cleanup using synthetic pointer events.
-    await guest.cdp.eval(`(() => {
-      const thr = document.querySelector('[data-qc="thr"]');
-      const left = document.querySelector('[data-qc="left"]');
-      thr.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 71, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true }));
-      left.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 72, pointerType: 'touch', isPrimary: false, buttons: 1, bubbles: true }));
-    })()`);
-    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.input.throttle === 1 && s.input.rudder === 1; })()`, 2000, 'pointerdown hold');
-    await guest.cdp.eval(`window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 71, pointerType: 'touch' })); document.querySelector('[data-qc="left"]').dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 72, pointerType: 'touch' }));`);
-    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.input.throttle === 0 && s.input.rudder === 0; })()`, 2000, 'pointercancel/lostcapture clear');
-    const cancelPressed = await pressedState();
-    check('touch cleanup: pointercancel + lostpointercapture clear held + aria-pressed', Object.values(cancelPressed).every((v) => v === null), JSON.stringify(cancelPressed));
-    const ctxPrevented = await guest.cdp.eval<boolean>(`(() => { const els = [document.querySelector('[data-qc="fire"]'), document.getElementById('qmTouch'), document.getElementById('qmTouchLeft'), document.getElementById('qmTouchRight')]; return els.every((b) => { const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true }); b.dispatchEvent(ev); return ev.defaultPrevented; }); })()`);
-    check('touch controls: contextmenu prevented on button + clusters/gaps', ctxPrevented === true);
-    // Window blur clears held touch state + aria-pressed; focus restores tracking without conceding.
-    await guest.cdp.eval(`document.querySelector('[data-qc="thr"]').dispatchEvent(new PointerEvent('pointerdown', { pointerId: 73, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true }))`);
-    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 2000, 'blur fixture hold');
-    await guest.cdp.eval(`window.dispatchEvent(new Event('blur'))`);
-    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 2000, 'blur clears touch hold');
-    const blurPressed = await pressedState();
-    await guest.cdp.eval(`window.dispatchEvent(new Event('focus'))`);
-    check('touch cleanup: window blur clears held + aria-pressed', blurPressed.thr === null && Object.values(blurPressed).every((v) => v === null), JSON.stringify(blurPressed));
-    // Keyboard Space hold on a touch hold button still works (regression: global Space must not steal it).
-    await guest.cdp.eval(`document.querySelector('[data-qc="thr"]').focus()`);
-    await keyEvent(guest.cdp, 'keyDown', ' ', 'Space', 32);
-    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 2000, 'touch button Space hold');
-    const kbHeld = await pressedState();
-    check('touch controls: Space hold on THROTTLE sets active state', kbHeld.thr === 'true', JSON.stringify(kbHeld));
-    await keyEvent(guest.cdp, 'keyUp', ' ', 'Space', 32);
-    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 2000, 'touch button Space release');
-    const kbHeldReleased = await pressedState();
-    check('touch controls: Space release clears THROTTLE active state', kbHeldReleased.thr === null, JSON.stringify(kbHeldReleased));
-    await guest.cdp.eval(`document.activeElement && document.activeElement.blur()`);
-
-    // Compact landscape geometry: 568x320 and 640x280, targets >=44, no overlaps/overflow, hit-testable.
+    // Compact landscape geometry: 568x320 and 640x280, solo controls >=44, no overlaps/overflow, pill stable, HUD parity.
     for (const [vw, vh] of [[568, 320], [640, 280]] as const) {
       await setViewport(guest.cdp, vw, vh, true, `touch geometry ${vw}x${vh}`);
       await guest.cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
-      await waitFor(guest.cdp, `(() => { const p = document.getElementById('qmRivalPill'); if (p.hidden) return false; const r = p.getBoundingClientRect(); const s = document.querySelector('.qm-hud-ships').getBoundingClientRect(); const t = document.getElementById('qmTouch').getBoundingClientRect(); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && (r.right <= s.left || r.left >= s.right || r.bottom <= s.top || r.top >= s.bottom) && (r.right <= t.left || r.left >= t.right || r.bottom <= t.top || r.top >= t.bottom); })()`, 2500, `Q1 pill layout ${vw}x${vh}`);
-      const compact = await guest.cdp.eval<{ sw: number; cw: number; btns: { qc: string; minDim: number; inView: boolean; hit: boolean; overlapLeave: boolean; overlapTop: boolean; overlapShips: boolean }[]; pairOverlap: boolean; gapsOk: boolean; touchInView: boolean; pill: { hidden: boolean; inView: boolean; overlapLeave: boolean; overlapTop: boolean; overlapShips: boolean; overlapTouch: boolean; overlapHint: boolean; pointer: string; text: string; flagPainted: number; flagHidden: boolean; touchVisible: boolean; pillRect: { left: number; top: number; right: number; bottom: number }; touchRect: { left: number; top: number; right: number; bottom: number } } }>(`(() => {
+      await waitFor(guest.cdp, `(() => { const p = document.getElementById('qmRivalPill'); if (p.hidden) return false; const r = p.getBoundingClientRect(); const rects = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((el) => el.getBoundingClientRect().width > 0).map((el) => el.getBoundingClientRect()); const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && !rects.some((t) => inter(r, t)); })()`, 2500, `Q5 pill layout ${vw}x${vh}`);
+      const compact = await guest.cdp.eval<{ sw: number; cw: number; btns: { control: string; minDim: number; inView: boolean; hit: boolean; overlapLeave: boolean; overlapTop: boolean; overlapShips: boolean; overlapBottom: boolean }[]; pairOverlap: boolean; gapsOk: boolean; touchInView: boolean; pill: { hidden: boolean; inView: boolean; overlapLeave: boolean; overlapTop: boolean; overlapShips: boolean; overlapBottom: boolean; overlapTouch: boolean; pointer: string; text: string; flagPainted: number; flagHidden: boolean; touchVisible: boolean; pillRect: { left: number; top: number; right: number; bottom: number }; touchRect: { left: number; top: number; right: number; bottom: number } | null } }>(`(() => {
         const rect = (el) => el.getBoundingClientRect();
         const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
         const leave = rect(document.getElementById('qmLeave'));
-        const top = rect(document.querySelector('.qm-hud-top'));
-        const ships = rect(document.querySelector('.qm-hud-ships'));
-        const buttons = Array.from(document.querySelectorAll('#qmTouch [data-qc]'));
+        const top = rect(document.getElementById('qmOnlineTop'));
+        const ships = rect(document.querySelector('.duel-hulls'));
+        const bottom = rect(document.querySelector('.duel-bottom'));
+        const buttons = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((b) => { const r = rect(b); return r.width > 0 && r.height > 0; });
         const rects = buttons.map((b) => rect(b));
         const pairOverlap = rects.some((r, i) => rects.some((q, j) => j > i && inter(r, q)));
-        const gapsOk = ['qmTouchLeft', 'qmTouchRight'].every((id) => {
-          const bs = Array.from(document.querySelectorAll('#' + id + ' [data-qc]')).map((b) => rect(b));
-          return bs.every((r, i) => bs.every((q, j) => {
-            if (j <= i) return true;
-            const dx = Math.max(q.left - r.right, r.left - q.right);
-            const dy = Math.max(q.top - r.bottom, r.top - q.bottom);
-            return Math.max(dx, dy) >= 7.5;
-          }));
-        });
-        const t = rect(document.getElementById('qmTouch'));
+        const gapsOk = rects.every((r, i) => rects.every((q, j) => { if (j <= i) return true; const dx = Math.max(q.left - r.right, r.left - q.right); const dy = Math.max(q.top - r.bottom, r.top - q.bottom); return Math.max(dx, dy) >= 7.5; }));
+        const touch = document.getElementById('touch-controls');
+        const tr = rect(touch);
         const pillEl = document.getElementById('qmRivalPill');
         const pr = rect(pillEl);
         const pf = document.getElementById('qmRivalPillFlag');
         const pctx = pf.getContext('2d');
         let pillPainted = 0;
         if (pctx) { const d = pctx.getImageData(0, 0, pf.width, pf.height).data; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) pillPainted++; }
-        const hint = document.getElementById('qmHint');
-        const hintRect = hint && !hint.hidden ? rect(hint) : null;
+        const union = rects.length ? { left: Math.min(...rects.map((r) => r.left)), top: Math.min(...rects.map((r) => r.top)), right: Math.max(...rects.map((r) => r.right)), bottom: Math.max(...rects.map((r) => r.bottom)) } : null;
         return {
           sw: document.documentElement.scrollWidth,
           cw: document.documentElement.clientWidth,
           btns: buttons.map((b) => {
             const r = rect(b);
             const hitEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-            return { qc: b.dataset.qc, minDim: Math.min(r.width, r.height), inView: r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight, hit: !!hitEl && (hitEl === b || b.contains(hitEl)), overlapLeave: inter(r, leave), overlapTop: inter(r, top), overlapShips: inter(r, ships) };
+            return { control: b.dataset.touchControl || '', minDim: Math.min(r.width, r.height), inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, hit: !!hitEl && (hitEl === b || b.contains(hitEl)), overlapLeave: inter(r, leave), overlapTop: inter(r, top), overlapShips: inter(r, ships), overlapBottom: inter(r, bottom) };
           }),
           pairOverlap,
           gapsOk,
-          touchInView: t.left >= 0 && t.right <= window.innerWidth && t.top >= 0 && t.bottom <= window.innerHeight,
+          touchInView: rects.every((r) => r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight),
           pill: {
             hidden: pillEl.hidden,
-            inView: pr.left >= 0 && pr.top >= 0 && pr.right <= window.innerWidth && pr.bottom <= window.innerHeight,
-            overlapLeave: inter(pr, leave), overlapTop: inter(pr, top), overlapShips: inter(pr, ships),
-            overlapTouch: inter(pr, t), overlapHint: !!hintRect && inter(pr, hintRect),
+            inView: pr.left >= 0 && pr.top >= 0 && pr.right <= innerWidth && pr.bottom <= innerHeight,
+            overlapLeave: inter(pr, leave), overlapTop: inter(pr, top), overlapShips: inter(pr, ships), overlapBottom: inter(pr, bottom),
+            overlapTouch: rects.some((r) => inter(pr, r)),
             pointer: getComputedStyle(pillEl).pointerEvents, text: pillEl.textContent,
             flagPainted: pillPainted, flagHidden: pf.hidden,
-            touchVisible: getComputedStyle(document.getElementById('qmTouch')).display !== 'none' && t.width > 0 && t.height > 0,
+            touchVisible: getComputedStyle(touch).display !== 'none' && rects.length > 0,
             pillRect: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom },
-            touchRect: { left: t.left, top: t.top, right: t.right, bottom: t.bottom },
+            touchRect: union,
           },
         };
       })()`);
       const q1CompactIdentity = await guest.cdp.eval<{ rivalCallsign: string }>(`window.__quickDebug.snapshot().identity`);
-      check(`touch layout ${vw}x${vh}: six targets >=44, gap>=8, in view, hit-testable, no HUD overlap/overflow`, compact.btns.length === 6 && compact.btns.every((b) => b.minDim >= 44 && b.inView && b.hit && !b.overlapLeave && !b.overlapTop && !b.overlapShips) && !compact.pairOverlap && compact.gapsOk && compact.sw <= compact.cw && compact.touchInView, JSON.stringify(compact));
-      check(`Q1 pill ${vw}x${vh}: visible/in-view/no HUD/touch overlap/pointer-none + flag + callsign + touch visible`, !compact.pill.hidden && compact.pill.inView && !compact.pill.overlapLeave && !compact.pill.overlapTop && !compact.pill.overlapShips && !compact.pill.overlapTouch && !compact.pill.overlapHint && compact.pill.touchVisible && compact.pill.pointer === 'none' && !compact.pill.flagHidden && compact.pill.flagPainted > 20 && compact.pill.text.includes(q1CompactIdentity.rivalCallsign) && compact.pill.text.includes('approx.'), JSON.stringify(compact.pill));
+      check(`Q5 touch layout ${vw}x${vh}: 5 solo targets >=44, gap>=8, in view, hit-testable, no HUD/touch overlap/overflow`, compact.btns.length === 5 && compact.btns.every((b) => b.minDim >= 44 && b.inView && b.hit && !b.overlapLeave && !b.overlapTop && !b.overlapShips && !b.overlapBottom) && !compact.pairOverlap && compact.gapsOk && compact.sw <= compact.cw && compact.touchInView, JSON.stringify(compact));
+      check(`Q5 rival pill ${vw}x${vh}: visible/in-view/no HUD/touch overlap/pointer-none + flag + callsign + touch visible`, !compact.pill.hidden && compact.pill.inView && !compact.pill.overlapLeave && !compact.pill.overlapTop && !compact.pill.overlapShips && !compact.pill.overlapBottom && !compact.pill.overlapTouch && compact.pill.touchVisible && compact.pill.pointer === 'none' && !compact.pill.flagHidden && compact.pill.flagPainted > 20 && compact.pill.text.includes(q1CompactIdentity.rivalCallsign) && compact.pill.text.includes('approx.'), JSON.stringify(compact.pill));
       const hudCompact = await hudLayoutProbe(guest.cdp);
       checkHudLayout(`mobile ${vw}x${vh}`, hudCompact, true);
       const pillStable = await guest.cdp.eval<{ hidden: boolean; inView: boolean; overlap: boolean; flagW: number; h: number }[]>(`new Promise((resolve) => {
@@ -1493,14 +1614,15 @@ async function main(): Promise<void> {
         const tick = () => {
           const p = document.getElementById('qmRivalPill');
           const r = rect(p);
-          const s = rect(document.querySelector('.qm-hud-ships'));
-          const t = rect(document.getElementById('qmTouch'));
-          const top = rect(document.querySelector('.qm-hud-top'));
+          const s = rect(document.querySelector('.duel-hulls'));
+          const top = rect(document.getElementById('qmOnlineTop'));
+          const bottom = rect(document.querySelector('.duel-bottom'));
+          const rects = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((el) => el.getBoundingClientRect().width > 0).map((el) => el.getBoundingClientRect());
           const flag = document.getElementById('qmRivalPillFlag');
           out.push({
             hidden: p.hidden,
             inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
-            overlap: inter(r, s) || inter(r, t) || inter(r, top),
+            overlap: inter(r, s) || inter(r, top) || inter(r, bottom) || rects.some((t) => inter(r, t)),
             flagW: flag.offsetWidth,
             h: Math.round(r.height),
           });
@@ -1509,25 +1631,37 @@ async function main(): Promise<void> {
         };
         requestAnimationFrame(tick);
       })`);
-      check(`Q4 rival pill ${vw}x${vh}: visible/stable across 20 frames (no hide/show flicker, no overlap, size cache refreshed)`, pillStable.length === 20 && pillStable.every((x) => !x.hidden && x.inView && !x.overlap && x.flagW === 13 && x.h > 0), JSON.stringify(pillStable.slice(0, 3)));
+      check(`Q5 rival pill ${vw}x${vh}: visible/stable across 20 frames (no hide/show flicker, no HUD/touch overlap, size cache refreshed)`, pillStable.length === 20 && pillStable.every((x) => !x.hidden && x.inView && !x.overlap && x.flagW === 13 && x.h > 0), JSON.stringify(pillStable.slice(0, 3)));
       if (vw === 640 && vh === 280) {
-        await guest.cdp.eval(`(() => { const sheet = Array.from(document.styleSheets).find((s) => { try { return Array.from(s.cssRules).some((r) => r.selectorText === '#quickHud'); } catch { return false; } }); if (!sheet) return false; const idx = sheet.cssRules.length; sheet.insertRule('#quickHud{padding-bottom:21px !important}', idx); window.__q1SafeRule = { sheet, idx }; window.dispatchEvent(new Event('resize')); return true; })()`);
-        await waitFor(guest.cdp, `(() => { const p = document.getElementById('qmRivalPill'); if (p.hidden) return false; const r = p.getBoundingClientRect(); const s = document.querySelector('.qm-hud-ships').getBoundingClientRect(); const t = document.getElementById('qmTouch').getBoundingClientRect(); const top = document.querySelector('.qm-hud-top').getBoundingClientRect(); const leave = document.getElementById('qmLeave').getBoundingClientRect(); const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && !inter(r, s) && !inter(r, t) && !inter(r, top) && !inter(r, leave); })()`, 2500, 'Q1 pill safe-area 21px layout 640x280');
-        const safePill = await guest.cdp.eval<{ hidden: boolean; inView: boolean; overlapTouch: boolean; overlapShips: boolean; overlapTop: boolean; touchVisible: boolean; text: string }>(`(() => {
-          const p = document.getElementById('qmRivalPill'); const r = p.getBoundingClientRect();
-          const t = document.getElementById('qmTouch'); const tr = t.getBoundingClientRect();
-          const s = document.querySelector('.qm-hud-ships').getBoundingClientRect();
-          const top = document.querySelector('.qm-hud-top').getBoundingClientRect();
-          const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
-          return { hidden: p.hidden, inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, overlapTouch: inter(r, tr), overlapShips: inter(r, s), overlapTop: inter(r, top), touchVisible: getComputedStyle(t).display !== 'none' && tr.width > 0 && tr.height > 0, text: p.textContent };
+        const injectedRules = await guest.cdp.eval<{ ok: boolean; idxs: number[] }>(`(() => {
+          const sheet = Array.from(document.styleSheets).find((s) => { try { return Array.from(s.cssRules).some((r) => r.selectorText === '#quickHud'); } catch { return false; } });
+          if (!sheet) return { ok: false, idxs: [] };
+          const idxs = [];
+          for (const css of [
+            '#touch-controls .touch-left, #touch-controls .touch-right { bottom: calc(45px + env(safe-area-inset-bottom)) !important; }',
+            '.duel-bottom { bottom: calc(27px + env(safe-area-inset-bottom)) !important; }',
+          ]) { idxs.push(sheet.cssRules.length); sheet.insertRule(css, sheet.cssRules.length); }
+          window.__q5SafeRules = { sheet, idxs };
+          window.dispatchEvent(new Event('resize'));
+          return { ok: true, idxs };
         })()`);
-        check('Q1 pill 640x280 safe-area 21px: visible/in-view/no HUD/touch overlap + touch visible', safePill.hidden === false && safePill.inView && !safePill.overlapTouch && !safePill.overlapShips && !safePill.overlapTop && safePill.touchVisible && safePill.text.includes(q1CompactIdentity.rivalCallsign) && safePill.text.includes('approx.'), JSON.stringify(safePill));
-        await guest.cdp.eval(`(() => { const r = window.__q1SafeRule; if (r) { try { r.sheet.deleteRule(r.idx); } catch {} window.__q1SafeRule = null; } window.dispatchEvent(new Event('resize')); })()`);
+        await waitFor(guest.cdp, `(() => { const p = document.getElementById('qmRivalPill'); if (p.hidden) return false; const r = p.getBoundingClientRect(); const rects = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((el) => el.getBoundingClientRect().width > 0).map((el) => el.getBoundingClientRect()); const bottom = document.querySelector('.duel-bottom').getBoundingClientRect(); const top = document.getElementById('qmOnlineTop').getBoundingClientRect(); const ships = document.querySelector('.duel-hulls').getBoundingClientRect(); const leave = document.getElementById('qmLeave').getBoundingClientRect(); const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && !rects.some((t) => inter(r, t)) && !inter(r, bottom) && !inter(r, top) && !inter(r, ships) && !inter(r, leave); })()`, 2500, 'Q5 pill simulated safe-area 21px layout 640x280');
+        const safePill = await guest.cdp.eval<{ hidden: boolean; inView: boolean; overlapTouch: boolean; overlapBottom: boolean; overlapShips: boolean; overlapTop: boolean; touchVisible: boolean; text: string; controlsMoved: boolean }>(`(() => {
+          const p = document.getElementById('qmRivalPill'); const r = p.getBoundingClientRect();
+          const rects = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((el) => el.getBoundingClientRect().width > 0).map((el) => el.getBoundingClientRect());
+          const b = document.querySelector('.duel-bottom').getBoundingClientRect();
+          const s = document.querySelector('.duel-hulls').getBoundingClientRect();
+          const top = document.getElementById('qmOnlineTop').getBoundingClientRect();
+          const inter = (a, q) => !(a.right <= q.left || a.left >= q.right || a.bottom <= q.top || a.top >= q.bottom);
+          return { hidden: p.hidden, inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, overlapTouch: rects.some((t) => inter(r, t)), overlapBottom: inter(r, b), overlapShips: inter(r, s), overlapTop: inter(r, top), touchVisible: rects.length > 0 && rects.every((t) => t.bottom <= innerHeight && t.top >= 0), text: p.textContent, controlsMoved: rects.every((t) => t.bottom <= innerHeight - 40) };
+        })()`);
+        check('Q5 rival pill 640x280 simulated safe-area 21px: visible/in-view/no HUD/touch overlap + controls shifted', injectedRules.ok && safePill.hidden === false && safePill.inView && !safePill.overlapTouch && !safePill.overlapBottom && !safePill.overlapShips && !safePill.overlapTop && safePill.touchVisible && safePill.controlsMoved && safePill.text.includes(q1CompactIdentity.rivalCallsign) && safePill.text.includes('approx.'), JSON.stringify({ injectedRules, safePill }));
+        await guest.cdp.eval(`(() => { const r = window.__q5SafeRules; if (r) { for (let i = r.idxs.length - 1; i >= 0; i--) { try { r.sheet.deleteRule(r.idxs[i]); } catch {} } window.__q5SafeRules = null; } window.dispatchEvent(new Event('resize')); })()`);
       }
       try {
         const shot = await guest.cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(Q5_OUT_DIR, `q5-touch-casual-${vw}x${vh}.png`), Buffer.from(shot.data, 'base64'));
         writeFileSync(join(MN1_OUT_DIR, `quick-mobile-${vw}x${vh}.png`), Buffer.from(shot.data, 'base64'));
-        writeFileSync(join(Q1_OUT_DIR, `quick-flags-pill-${vw}x${vh}.png`), Buffer.from(shot.data, 'base64'));
       } catch {
         // screenshots are human evidence only
       }
@@ -1572,8 +1706,8 @@ async function main(): Promise<void> {
     check('result: rival callsign + approx region label (stored before creds clear)', rv.text.includes(idHost.rivalCallsign) && /^Rival · [A-Z][a-z]+ [A-Z][a-z]+ \d{2} · approx\. /.test(rv.text), rv.text);
     const guestPillHidden = await guest.cdp.eval<boolean>(`document.getElementById('qmRivalPill').hidden`);
     check('Q1 pill: hidden on result both clients', rv.pillHidden === true && guestPillHidden === true, JSON.stringify({ h: rv.pillHidden, g: guestPillHidden }));
-    const resultHud = await guest.cdp.eval<{ hudHidden: boolean; touchW: number; touchH: number; relayPillHidden: boolean }>(`(() => { const hud = document.getElementById('quickHud'); const tr = document.getElementById('qmTouch').getBoundingClientRect(); return { hudHidden: hud.hidden, touchW: tr.width, touchH: tr.height, relayPillHidden: document.getElementById('qmPill').hidden }; })()`);
-    check('Q4 result: HUD hidden, touch cluster not rendered under result overlay, relay pill hidden', resultHud.hudHidden === true && resultHud.touchW === 0 && resultHud.touchH === 0 && resultHud.relayPillHidden === true, JSON.stringify(resultHud));
+    const resultHud = await guest.cdp.eval<{ hudHidden: boolean; touchW: number; touchH: number; controls: number; relayPillHidden: boolean }>(`(() => { const hud = document.getElementById('quickHud'); const tr = document.getElementById('touch-controls').getBoundingClientRect(); const controls = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length; return { hudHidden: hud.hidden, touchW: tr.width, touchH: tr.height, controls, relayPillHidden: document.getElementById('qmPill').hidden }; })()`);
+    check('Q5 result: HUD hidden, solo touch controls not rendered under result overlay, relay pill hidden', resultHud.hudHidden === true && resultHud.touchW === 0 && resultHud.touchH === 0 && resultHud.controls === 0 && resultHud.relayPillHidden === true, JSON.stringify(resultHud));
     const seedTxt = await host.cdp.eval<string>(`document.getElementById('qmResultSeed').textContent`);
     const resultMenu = await host.cdp.eval<{ href: string | null; text: string; visible: boolean; hit: boolean; inView: boolean; sw: number; cw: number; focusable: boolean }>(`(() => {
       const a = Array.from(document.querySelectorAll('#qmResult a')).find((x) => x.textContent === 'MAIN MENU');
@@ -1626,11 +1760,11 @@ async function main(): Promise<void> {
     await waitFor(host.cdp, racingExpr, 30000, 'host racing match 2');
     await waitFor(guest.cdp, racingExpr, 12000, 'guest racing match 2');
     await guest.cdp.send('Emulation.setDeviceMetricsOverride', { width: 568, height: 320, deviceScaleFactor: 1, mobile: true });
-    await waitFor(guest.cdp, `window.innerWidth === 568 && (() => { const b = document.querySelector('[data-qc="fire"]').getBoundingClientRect(); return b.width > 0 && b.height >= 44 && b.bottom <= window.innerHeight && b.right <= window.innerWidth; })()`, 4000, 'guest viewport 568x320');
+    await waitFor(guest.cdp, `window.innerWidth === 568 && (() => { const b = document.querySelector('[data-touch-control="fire"]').getBoundingClientRect(); return b.width > 0 && b.height >= 44 && b.bottom <= window.innerHeight && b.right <= window.innerWidth; })()`, 4000, 'guest viewport 568x320');
     const r2Geo = await guest.cdp.eval<{ sw: number; cw: number; btn: number; hit: boolean; rectIn: boolean }>(`(() => {
-      const b = document.querySelector('[data-qc="fire"]').getBoundingClientRect();
+      const b = document.querySelector('[data-touch-control="fire"]').getBoundingClientRect();
       const el = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
-      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, btn: Math.min(b.width, b.height), hit: el === document.querySelector('[data-qc="fire"]'), rectIn: b.left >= 0 && b.top >= 0 && b.right <= window.innerWidth && b.bottom <= window.innerHeight };
+      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, btn: Math.min(b.width, b.height), hit: el === document.querySelector('[data-touch-control="fire"]'), rectIn: b.left >= 0 && b.top >= 0 && b.right <= window.innerWidth && b.bottom <= window.innerHeight };
     })()`);
     check('mobile: racing no overflow + touch target >= 44 + hit-testable (568x320)', r2Geo.sw <= r2Geo.cw && r2Geo.btn >= 44 && r2Geo.hit && r2Geo.rectIn, JSON.stringify(r2Geo));
     await guest.cdp.send('Page.navigate', { url: 'about:blank' });
@@ -1756,6 +1890,7 @@ async function main(): Promise<void> {
       mockRooms.clear();
       dropHostSnaps = false;
       mockGuestInputLog = null;
+      mockWireFired.length = 0;
       await host.cdp.eval(`document.getElementById('qmFind').click()`);
       await guest.cdp.eval(`document.getElementById('qmFind').click()`);
       await waitFor(host.cdp, `!document.getElementById('qmQueue').hidden`, 8000, 'mock host queued');
@@ -1836,26 +1971,26 @@ async function main(): Promise<void> {
     await guest.cdp.eval(`window.dispatchEvent(new Event('blur'))`);
     const warnT0 = Date.now();
     await waitFor(guest.cdp, `!document.getElementById('qmToast').hidden && document.getElementById('qmToast').textContent.includes('Focus lost')`, 2500, 'blur warning toast');
-    const toastProbe = async (): Promise<{ role: string | null; live: string | null; ariaHidden: string | null; z: number; overlapTouch: boolean; inView: boolean; visible: boolean; text: string; sr: string }> => guest.cdp.eval(`(() => {
+    const toastProbe = async (): Promise<{ role: string | null; live: string | null; ariaHidden: string | null; z: number; overlapTouch: boolean; overlapHud: boolean; inView: boolean; visible: boolean; text: string; sr: string }> => guest.cdp.eval(`(() => {
       const t = document.getElementById('qmToast');
       const r = t.getBoundingClientRect();
-      const touch = document.getElementById('qmTouch');
-      const tr = touch && !touch.hidden ? touch.getBoundingClientRect() : null;
+      const controls = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((el) => el.getBoundingClientRect().width > 0).map((el) => el.getBoundingClientRect());
+      const hudRects = [document.querySelector('.duel-hulls'), document.querySelector('.duel-bottom'), document.getElementById('qmOnlineTop'), document.getElementById('qmLeave')].map((el) => el.getBoundingClientRect());
       const inter = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
       const cs = getComputedStyle(t);
       return {
         role: t.getAttribute('role'), live: t.getAttribute('aria-live'), ariaHidden: t.getAttribute('aria-hidden'),
-        z: Number(cs.zIndex), overlapTouch: !!tr && inter(r, tr), inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+        z: Number(cs.zIndex), overlapTouch: controls.some((tr) => inter(r, tr)), overlapHud: hudRects.some((hr) => inter(r, hr)), inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
         visible: !t.hidden && r.width > 0 && r.height > 0, text: t.textContent, sr: document.getElementById('qmSrStatus').textContent,
       };
     })()`);
     const toast844 = await toastProbe();
-    check('Q4 toast 844x390: role=status aria-live=polite, z-index 26 above overlay, above touch cluster, not double announced', toast844.role === 'status' && toast844.live === 'polite' && toast844.ariaHidden === null && toast844.z === 26 && toast844.visible && toast844.inView && !toast844.overlapTouch && toast844.sr !== toast844.text, JSON.stringify(toast844));
+    check('Q4/Q5 toast 844x390: role=status aria-live=polite, z-index 26 above overlay, above controls+HUD, not double announced', toast844.role === 'status' && toast844.live === 'polite' && toast844.ariaHidden === null && toast844.z === 26 && toast844.visible && toast844.inView && !toast844.overlapTouch && !toast844.overlapHud && toast844.sr !== toast844.text, JSON.stringify(toast844));
     for (const [tvw, tvh] of [[568, 320], [640, 280]] as const) {
       await setViewport(guest.cdp, tvw, tvh, true, `q4 toast ${tvw}x${tvh}`);
       await guest.cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
       const tp = await toastProbe();
-      check(`Q4 toast ${tvw}x${tvh}: visible/in-view/no touch overlap above controls`, tp.visible && tp.inView && !tp.overlapTouch && tp.z === 26, JSON.stringify(tp));
+      check(`Q4/Q5 toast ${tvw}x${tvh}: visible/in-view/no touch/HUD overlap`, tp.visible && tp.inView && !tp.overlapTouch && !tp.overlapHud && tp.z === 26, JSON.stringify(tp));
     }
     await setViewport(guest.cdp, 844, 390, true, 'q4 toast restore 844x390');
     await sleep(600);
@@ -1916,18 +2051,18 @@ async function main(): Promise<void> {
     await startPair();
     mockGuestInputLog = [];
     await waitFor(guest.cdp, `!document.getElementById('qmCountdown').hidden && window.__quickDebug.snapshot().phase === 'countdown'`, 8000, 'q4 countdown');
-    const preFireClick = await guest.cdp.eval<number>(`(() => { const b = document.querySelector('[data-qc="fire"]'); const before = window.__quickDebug.snapshot().input.fireEdges; b.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 401, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true, cancelable: true })); window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 401, pointerType: 'touch', bubbles: true })); return window.__quickDebug.snapshot().input.fireEdges - before; })()`);
+    const preFireClick = await guest.cdp.eval<number>(`(() => { const b = document.querySelector('[data-touch-control="fire"]'); const before = window.__quickDebug.snapshot().input.fireEdges; b.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 401, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true, cancelable: true })); b.dispatchEvent(new PointerEvent('pointerup', { pointerId: 401, pointerType: 'touch', isPrimary: true, buttons: 0, bubbles: true, cancelable: true })); return window.__quickDebug.snapshot().input.fireEdges - before; })()`);
     await waitRacing('q4 fire');
     await sleep(350);
     const preFireInputs = (mockGuestInputLog || []).filter((m) => m.fire !== undefined).length;
-    check('Q4 countdown pre-fire: queued tap during countdown is cleared and never sent as a racing shot', preFireClick === 1 && preFireInputs === 0, JSON.stringify({ preFireClick, preFireInputs, log: (mockGuestInputLog || []).slice(0, 4) }));
+    check('Q5/Q4 countdown pre-fire: FIRE press during countdown ignored, no shot queued/sent', preFireClick === 0 && preFireInputs === 0, JSON.stringify({ preFireClick, preFireInputs, log: (mockGuestInputLog || []).slice(0, 4) }));
 
     const spamBase = await guest.cdp.eval<{ edges: number; fx: { firedApplied: number; muzzleCues: number; shells: number; queuedFx: number } }>(`(() => { const s = window.__quickDebug.snapshot(); return { edges: s.input.fireEdges, fx: s.fx }; })()`);
     const spam = await guest.cdp.eval<{ edges: number; fx: { firedApplied: number; muzzleCues: number; shells: number; queuedFx: number } }>(`(async () => {
-      const b = document.querySelector('[data-qc="fire"]');
+      const b = document.querySelector('[data-touch-control="fire"]');
       for (let i = 0; i < 10; i++) {
         b.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 410 + i, pointerType: 'touch', isPrimary: true, buttons: 1, bubbles: true, cancelable: true }));
-        window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 410 + i, pointerType: 'touch', bubbles: true }));
+        b.dispatchEvent(new PointerEvent('pointerup', { pointerId: 410 + i, pointerType: 'touch', isPrimary: true, buttons: 0, bubbles: true, cancelable: true }));
       }
       await new Promise((r) => setTimeout(r, 400));
       const s = window.__quickDebug.snapshot();
@@ -1963,11 +2098,252 @@ async function main(): Promise<void> {
     dropHostSnaps = false;
     mockGuestInputLog = null;
 
+    // Lane 7c (Q5): turn both ships broadside, then host tap, guest DOUBLE READY double, host mouse double + authoritative FX.
+    killBehavior = 'drain-race';
+    await setViewport(host.cdp, 1280, 720, false, 'q5 double host');
+    await setViewport(guest.cdp, 844, 390, true, 'q5 double guest');
+    await navFresh(host.cdp, 'q5 double host');
+    await navFresh(guest.cdp, 'q5 double guest');
+    await startPair();
+    await waitRacing('q5 double');
+    await host.cdp.eval(`document.activeElement && document.activeElement.blur()`);
+    // Head-on spawn: turn host left (A) and guest right (steer-right) ~90° to bring broadsides to bear, then hold parallel.
+    await keyEvent(host.cdp, 'keyDown', 'a', 'KeyA', 65);
+    await touchStart(guest.cdp, ['[data-touch-control="steer-right"]']);
+    await sleep(120);
+    const q5SteerProbe = await guest.cdp.eval<{ active: boolean; rudder: number }>(`(() => { const el = document.querySelector('[data-touch-control="steer-right"]'); const s = window.__quickDebug.snapshot(); return { active: el.classList.contains('active'), rudder: s.input.rudder }; })()`);
+    check('Q5 guest touch steer-right registers (active + rudder -1)', q5SteerProbe.active && q5SteerProbe.rudder === -1, JSON.stringify(q5SteerProbe));
+    await waitFor(host.cdp, `document.getElementById('port-state').textContent === 'FIRE' || document.getElementById('star-state').textContent === 'FIRE'`, 12000, 'Q5 host broadside cue');
+    await waitFor(guest.cdp, `document.getElementById('port-state').textContent === 'FIRE' || document.getElementById('star-state').textContent === 'FIRE'`, 12000, 'Q5 guest broadside cue');
+    await sleep(1200);
+    await keyEvent(host.cdp, 'keyUp', 'a', 'KeyA', 65);
+    await touchEnd(guest.cdp);
+    await waitFor(host.cdp, `document.getElementById('port-state').textContent === 'FIRE' || document.getElementById('star-state').textContent === 'FIRE'`, 7000, 'Q5 host FIRE after release');
+    await waitFor(guest.cdp, `document.getElementById('port-state').textContent === 'FIRE' || document.getElementById('star-state').textContent === 'FIRE'`, 7000, 'Q5 guest FIRE after release');
+    const q5HostTapBefore = await host.cdp.eval<{ firedApplied: number; muzzleCues: number; shells: number }>(`window.__quickDebug.snapshot().fx`);
+    const q5WireBefore = mockWireFired.length;
+    await keyTap(host.cdp, 'f', 'KeyF', 70);
+    await waitFor(host.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.input.lastFire === 'tap' && s.fx.firedApplied >= ${q5HostTapBefore.firedApplied + 1} && s.fx.muzzleCues >= ${q5HostTapBefore.muzzleCues + 1}; })()`, 3000, 'Q5 host tap authoritative fired');
+    const q5HostTap = await host.cdp.eval<{ firedApplied: number; muzzleCues: number; shells: number }>(`window.__quickDebug.snapshot().fx`);
+    const q5HostTapWire = mockWireFired[q5WireBefore];
+    check('Q5 host tap (broadside): real authoritative fired/muzzle +1, host ev fired single (4-shell volley)', q5HostTap.firedApplied === q5HostTapBefore.firedApplied + 1 && q5HostTap.muzzleCues === q5HostTapBefore.muzzleCues + 1 && q5HostTapWire?.slot === 0 && q5HostTapWire?.double === false, JSON.stringify({ before: q5HostTapBefore, after: q5HostTap, wire: q5HostTapWire }));
+    // Guest applies host tap fired event too (Q4 contract); wait for it before measuring the double.
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().fx.firedApplied >= 1`, 3000, 'Q5 guest applies host tap fired event');
+
+    const q5GuestBase = await guest.cdp.eval<{ edges: number; fx: { firedApplied: number; muzzleCues: number; shells: number; queuedFx: number } }>(`(() => { const s = window.__quickDebug.snapshot(); return { edges: s.input.fireEdges, fx: s.fx }; })()`);
+    await touchStart(guest.cdp, ['[data-touch-control="fire"]']);
+    await waitFor(guest.cdp, `(() => { const c = document.getElementById('fire-charge'); const label = document.getElementById('fire-charge-label').textContent; const s = window.__quickDebug.snapshot().input; return s.fireHeld && !c.hidden && (label === 'HOLD FOR DOUBLE' || label.endsWith('— RELEASE')); })()`, 5000, 'Q5 charge visible while held');
+    const q5ChargeHold = await guest.cdp.eval<{ label: string; pct: number; ready: boolean }>(`(() => { const c = document.getElementById('fire-charge'); return { label: document.getElementById('fire-charge-label').textContent, pct: parseFloat(document.getElementById('fire-charge-fill').style.width) || 0, ready: c.classList.contains('ready') }; })()`);
+    await waitFor(guest.cdp, `(() => { const c = document.getElementById('fire-charge'); return document.getElementById('fire-charge-label').textContent === 'DOUBLE READY — RELEASE' && c.classList.contains('ready') && (parseFloat(document.getElementById('fire-charge-fill').style.width) || 0) >= 100; })()`, 8000, 'Q5 charge DOUBLE READY — RELEASE');
+    const q5ChargeReady = await guest.cdp.eval<{ label: string; pct: number; ready: boolean }>(`(() => { const c = document.getElementById('fire-charge'); return { label: document.getElementById('fire-charge-label').textContent, pct: parseFloat(document.getElementById('fire-charge-fill').style.width) || 0, ready: c.classList.contains('ready') }; })()`);
+    await capturePng(guest.cdp, 'q5-double-ready-844x390.png', Q5_OUT_DIR);
+    await touchEnd(guest.cdp);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.lastFire === 'double' && window.__quickDebug.snapshot().input.fireEdges === ${q5GuestBase.edges + 1}`, 6000, 'Q5 touch release double queued');
+    await waitFor(guest.cdp, `(() => { const s = window.__quickDebug.snapshot(); return s.fx.firedApplied >= ${q5GuestBase.fx.firedApplied + 1} && s.fx.muzzleCues >= ${q5GuestBase.fx.muzzleCues + 1}; })()`, 4000, 'Q5 guest authoritative double fired FX');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().fx.firedApplied >= ${q5HostTap.firedApplied + 1}`, 7000, 'Q5 host applies guest double fired');
+    await waitFor(guest.cdp, `document.getElementById('port-box').classList.contains('double-reload') || document.getElementById('star-box').classList.contains('double-reload')`, 7000, 'Q5 guest double-reload cue');
+    await waitFor(guest.cdp, `document.getElementById('fire-charge').hidden === true`, 6000, 'Q5 guest double charge hides');
+    const q5GuestAfter = await guest.cdp.eval<{ firedApplied: number; muzzleCues: number; portDouble: boolean; starDouble: boolean; portState: string; starState: string; ready: number; chargeHidden: boolean }>(`(() => { const s = window.__quickDebug.snapshot(); return { firedApplied: s.fx.firedApplied, muzzleCues: s.fx.muzzleCues, portDouble: document.getElementById('port-box').classList.contains('double-reload'), starDouble: document.getElementById('star-box').classList.contains('double-reload'), portState: document.getElementById('port-state').textContent, starState: document.getElementById('star-state').textContent, ready: document.querySelectorAll('.pips span.ready').length, chargeHidden: document.getElementById('fire-charge').hidden }; })()`);
+    const q5HostAfter = await host.cdp.eval<{ firedApplied: number; shells: number }>(`(() => { const s = window.__quickDebug.snapshot().fx; return { firedApplied: s.firedApplied, shells: s.shells }; })()`);
+    const q5GuestDoubleWire = mockWireFired[q5WireBefore + 1];
+    check('Q5 touch double charge: visible while held (HOLD or charged) -> DOUBLE READY — RELEASE (pct 100, ready class)', (q5ChargeHold.label === 'HOLD FOR DOUBLE' || q5ChargeHold.label.endsWith('— RELEASE')) && q5ChargeReady.label === 'DOUBLE READY — RELEASE' && q5ChargeReady.pct >= 100 && q5ChargeReady.ready === true, JSON.stringify({ q5ChargeHold, q5ChargeReady }));
+    check('Q5 guest authoritative double: released double -> guest fired/muzzle +1, host fired +1, host ev fired double (8-shell volley), double-reload cue + reload text, charge hidden', q5GuestAfter.firedApplied === q5GuestBase.fx.firedApplied + 1 && q5GuestAfter.muzzleCues === q5GuestBase.fx.muzzleCues + 1 && q5HostAfter.firedApplied === q5HostTap.firedApplied + 1 && q5GuestDoubleWire?.slot === 1 && q5GuestDoubleWire?.double === true && (q5GuestAfter.portDouble || q5GuestAfter.starDouble) && /\d\.\ds/.test(q5GuestAfter.portDouble ? q5GuestAfter.portState : q5GuestAfter.starState) && q5GuestAfter.chargeHidden === true, JSON.stringify({ base: q5GuestBase, guest: q5GuestAfter, hostTap: q5HostTap, host: q5HostAfter, wire: q5GuestDoubleWire }));
+
+    // Host mouse hold-release double once the tapped side reloads (solo mouse fire parity).
+    await waitFor(host.cdp, `document.getElementById('port-state').textContent === 'FIRE' || document.getElementById('star-state').textContent === 'FIRE'`, 16000, 'Q5 host reload ready cue');
+    const q5MouseBase = await host.cdp.eval<{ edges: number; firedApplied: number; shells: number }>(`(() => { const s = window.__quickDebug.snapshot(); return { edges: s.input.fireEdges, firedApplied: s.fx.firedApplied, shells: s.fx.shells }; })()`);
+    const q5MouseWireBefore = mockWireFired.length;
+    await host.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 360, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
+    await waitFor(host.cdp, `(() => { const c = document.getElementById('fire-charge'); const label = document.getElementById('fire-charge-label').textContent; return window.__quickDebug.snapshot().input.fireHeld && !c.hidden && (label === 'HOLD FOR DOUBLE' || label.endsWith('— RELEASE')); })()`, 6000, 'Q5 host mouse charge visible while held');
+    await waitFor(host.cdp, `(() => { const c = document.getElementById('fire-charge'); return document.getElementById('fire-charge-label').textContent === 'DOUBLE READY — RELEASE' && c.classList.contains('ready'); })()`, 8000, 'Q5 host mouse DOUBLE READY — RELEASE');
+    await host.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 640, y: 360, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().input.lastFire === 'double' && window.__quickDebug.snapshot().input.fireEdges === ${q5MouseBase.edges + 1}`, 6000, 'Q5 host mouse double queued');
+    await waitFor(host.cdp, `window.__quickDebug.snapshot().fx.firedApplied >= ${q5MouseBase.firedApplied + 1}`, 7000, 'Q5 host mouse double authoritative fired');
+    await waitFor(host.cdp, `document.getElementById('port-box').classList.contains('double-reload') || document.getElementById('star-box').classList.contains('double-reload')`, 7000, 'Q5 host mouse double-reload cue');
+    const q5MouseUi = await host.cdp.eval<{ portDouble: boolean; starDouble: boolean; portState: string; starState: string; chargeHidden: boolean }>(`(() => ({ portDouble: document.getElementById('port-box').classList.contains('double-reload'), starDouble: document.getElementById('star-box').classList.contains('double-reload'), portState: document.getElementById('port-state').textContent, starState: document.getElementById('star-state').textContent, chargeHidden: document.getElementById('fire-charge').hidden }))()`);
+    const q5MouseWire = mockWireFired[q5MouseWireBefore];
+    check('Q5 host mouse hold-release: charge HOLD -> DOUBLE READY — RELEASE, host ev fired double (8-shell volley) + double-reload cue + reload text + charge hides', q5MouseWire?.slot === 0 && q5MouseWire?.double === true && (q5MouseUi.portDouble || q5MouseUi.starDouble) && /\d\.\ds/.test(q5MouseUi.portDouble ? q5MouseUi.portState : q5MouseUi.starState) && q5MouseUi.chargeHidden === true, JSON.stringify({ q5MouseBase, q5MouseUi, wire: q5MouseWire }));
+    await capturePng(host.cdp, 'q5-host-double-reload-1280x720.png', Q5_OUT_DIR);
+
+    // Lane 7d (Q5): solo Standard control scheme read from galetide.duel.casual.v1='0' read-only.
+    await guest.cdp.eval(`localStorage.setItem('galetide.duel.casual.v1', '0'); window.__lsSet.length = 0; window.__lsRemove.length = 0;`);
+    await navFresh(host.cdp, 'q5 standard host');
+    await navFresh(guest.cdp, 'q5 standard guest');
+    await startPair();
+    await waitRacing('q5 standard');
+    const stdUi = await guest.cdp.eval<{ scheme: string; throttle: number; bodyTouch: boolean; throttleHidden: boolean; throttleDisplay: string; casualHidden: boolean; casualDisplay: string; visibleBtns: string[]; boostRect: number; fireMin: number; sliderMin: number; sliderLabel: string }>(`(() => {
+      const rect = (el) => el.getBoundingClientRect();
+      const btns = Array.from(document.querySelectorAll('#touch-controls .touch-btn')).filter((b) => { const r = rect(b); return r.width > 0 && r.height > 0; });
+      const boost = rect(document.querySelector('[data-touch-control="boost"]'));
+      const fire = rect(document.querySelector('[data-touch-control="fire"]'));
+      const slider = rect(document.getElementById('touch-throttle'));
+      const s = window.__quickDebug.snapshot();
+      return {
+        scheme: s.input.scheme, throttle: s.input.throttle, bodyTouch: document.body.classList.contains('touch-input'),
+        throttleHidden: document.getElementById('touch-throttle').hidden, throttleDisplay: getComputedStyle(document.getElementById('touch-throttle')).display,
+        casualHidden: document.getElementById('touch-casual-controls').hidden, casualDisplay: getComputedStyle(document.getElementById('touch-casual-controls')).display,
+        visibleBtns: btns.map((b) => b.dataset.touchControl || ''),
+        boostRect: Math.min(boost.width, boost.height), fireMin: Math.min(fire.width, fire.height), sliderMin: Math.min(slider.width, slider.height),
+        sliderLabel: document.getElementById('touch-throttle-label').textContent,
+      };
+    })()`);
+    check('Q5 Standard pref: body.touch-input, THROTTLE slider shown, BOOST/BRAKE hidden, 3 buttons visible, target starts 0.5', stdUi.scheme === 'standard' && Math.abs(stdUi.throttle - 0.5) < 0.01 && stdUi.bodyTouch && !stdUi.throttleHidden && stdUi.throttleDisplay !== 'none' && stdUi.casualHidden && stdUi.casualDisplay === 'none' && JSON.stringify(stdUi.visibleBtns.sort()) === JSON.stringify(['fire', 'steer-left', 'steer-right'].sort()) && stdUi.boostRect === 0 && stdUi.fireMin >= 44 && stdUi.sliderMin >= 44, JSON.stringify(stdUi));
+    const stdDrag = await guest.cdp.eval<{ before: number; at80: number; label80: string; at20: number; label20: string; afterUp: number; edges: number }>(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const slider = document.getElementById('touch-throttle');
+      const r = slider.getBoundingClientRect();
+      const y = r.top + r.height / 2;
+      const ev = (type, x, id) => slider.dispatchEvent(new PointerEvent(type, { pointerId: id, pointerType: 'touch', isPrimary: true, clientX: x, clientY: y, buttons: type === 'pointerup' ? 0 : 1, bubbles: true, cancelable: true }));
+      const before = window.__quickDebug.snapshot().input.throttle;
+      ev('pointerdown', r.left + r.width * 0.8, 701);
+      await sleep(100);
+      const at80 = window.__quickDebug.snapshot().input.throttle;
+      const label80 = document.getElementById('touch-throttle-label').textContent;
+      ev('pointermove', r.left + r.width * 0.2, 701);
+      await sleep(100);
+      const at20 = window.__quickDebug.snapshot().input.throttle;
+      const label20 = document.getElementById('touch-throttle-label').textContent;
+      ev('pointerup', r.left + r.width * 0.2, 701);
+      await sleep(120);
+      return { before, at80, label80, at20, label20, afterUp: window.__quickDebug.snapshot().input.throttle, edges: window.__quickDebug.snapshot().input.fireEdges };
+    })()`);
+    check('Q5 Standard slider: drag sets throttle directly (0.8 -> 0.2), label %, release keeps target, no fire', Math.abs(stdDrag.before - 0.5) < 0.01 && Math.abs(stdDrag.at80 - 0.8) < 0.03 && stdDrag.label80 === '80%' && Math.abs(stdDrag.at20 - 0.2) < 0.03 && stdDrag.label20 === '20%' && Math.abs(stdDrag.afterUp - 0.2) < 0.03, JSON.stringify(stdDrag));
+    const stdFireBase = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
+    await touchStart(guest.cdp, ['[data-touch-control="fire"]']);
+    await waitFor(guest.cdp, `(() => { const c = document.getElementById('fire-charge'); const label = document.getElementById('fire-charge-label').textContent; return window.__quickDebug.snapshot().input.fireHeld && !c.hidden && label.endsWith('— RELEASE'); })()`, 5000, 'Q5 Standard FIRE charge RELEASE label');
+    const stdCharge = await guest.cdp.eval<string>(`document.getElementById('fire-charge-label').textContent`);
+    await touchEnd(guest.cdp);
+    await waitFor(guest.cdp, `window.__quickDebug.snapshot().input.lastFire === 'double' && window.__quickDebug.snapshot().input.fireEdges === ${stdFireBase + 1}`, 6000, 'Q5 Standard FIRE hold-release double');
+    check('Q5 Standard FIRE: hold >=450ms release double + charge release label', stdCharge.endsWith('— RELEASE'), stdCharge);
+    const stdPref = await guest.cdp.eval<{ value: string | null; set: string[]; rem: string[] }>(`(() => ({ value: localStorage.getItem('galetide.duel.casual.v1'), set: window.__lsSet || [], rem: window.__lsRemove || [] }))()`);
+    check('Q5 Standard pref: Quick never writes/removes galetide.duel.casual.v1 (stays 0)', stdPref.value === '0' && stdPref.set.length === 0 && stdPref.rem.length === 0, JSON.stringify(stdPref));
+    await guest.cdp.eval(`localStorage.removeItem('galetide.duel.casual.v1');`);
+
+    // Lane 7e (Q5): hybrid desktop (pointer fine + maxTouchPoints > 0) stays desktop; Standard keyboard ramp; mouse fire; media sync.
+    await host.cdp.send('Page.navigate', { url: 'about:blank' });
+    await guest.cdp.send('Page.navigate', { url: 'about:blank' });
+    const hybridInit = `Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { configurable: true, get: () => 10 });`;
+    // Headless Linux has no pointer device; emulate a fine-pointer touchscreen laptop.
+    const hy = await startChrome('q5-hybrid', join(tmp, 'chrome-q5-hybrid'), 1280, 720, false, ['--blink-settings=availablePointerTypes=4,primaryPointerType=4'], hybridInit);
+    const hp = await startChrome('q5-hybrid-peer', join(tmp, 'chrome-q5-hybrid-peer'), 1280, 720, false);
+    opens.push(hy.cdp, hp.cdp);
+    try {
+      await hy.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+      await waitFor(hy.cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'hybrid preflight');
+      await hy.cdp.eval(`localStorage.setItem('galetide.duel.casual.v1', '0');`);
+      await hy.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+      await hp.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+      for (const [cdp, label] of [[hy.cdp, 'hybrid'], [hp.cdp, 'hybrid peer']] as const) {
+        await waitFor(cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, label + ' preflight');
+        await waitFor(cdp, `document.getElementById('qmRelayStatus').textContent === 'Relay ready' && !document.getElementById('qmFind').disabled`, 12000, label + ' relay ready');
+      }
+      const hyPre = await hy.cdp.eval<{ touchInput: boolean; touchHidden: boolean; touchDisplay: string; hintShown: boolean; kbDisplay: string; touchHelpDisplay: string; camDisplay: string; findDisabled: boolean; fine: boolean; coarse: boolean; maxTouch: number; scheme: string; soloLinks: number }>(`(() => {
+        const t = document.getElementById('touch-controls');
+        const hint = document.getElementById('qmHint');
+        return {
+          touchInput: document.body.classList.contains('touch-input'), touchHidden: t.hidden, touchDisplay: getComputedStyle(t).display,
+          hintShown: !hint.hidden && getComputedStyle(hint).display !== 'none',
+          kbDisplay: getComputedStyle(document.querySelector('.qm-help-kb')).display, touchHelpDisplay: getComputedStyle(document.querySelector('.qm-help-touch')).display,
+          camDisplay: getComputedStyle(document.getElementById('qmCam')).display, findDisabled: document.getElementById('qmFind').disabled,
+          fine: matchMedia('(any-pointer: fine)').matches, coarse: matchMedia('(pointer: coarse)').matches, maxTouch: navigator.maxTouchPoints || 0,
+          scheme: window.__quickDebug.snapshot().input.scheme, soloLinks: document.querySelectorAll('#qmPreflight [data-qm-start]').length,
+        };
+      })()`);
+      check('Q5 hybrid detection: pointer fine + maxTouchPoints 10 -> desktop UI (no touch-input/CAM, hint+keyboard help, FIND enabled, single SAIL SOLO)', !hyPre.touchInput && hyPre.touchHidden && hyPre.touchDisplay === 'none' && hyPre.hintShown && hyPre.kbDisplay !== 'none' && hyPre.touchHelpDisplay === 'none' && hyPre.camDisplay === 'none' && !hyPre.findDisabled && hyPre.fine && !hyPre.coarse && hyPre.maxTouch === 10 && hyPre.scheme === 'standard' && hyPre.soloLinks === 1, JSON.stringify(hyPre));
+      await setViewport(hy.cdp, 390, 844, false, 'hybrid desktop portrait');
+      const hyPortrait = await hy.cdp.eval<{ touchInput: boolean; noteHidden: boolean; findDisabled: boolean; linkAria: string | null; linkTab: string | null }>(`(() => { const a = document.querySelector('#qmPreflight [data-qm-start]'); return { touchInput: document.body.classList.contains('touch-input'), noteHidden: document.getElementById('qmRotateNote').hidden, findDisabled: document.getElementById('qmFind').disabled, linkAria: a.getAttribute('aria-disabled'), linkTab: a.getAttribute('tabindex') }; })()`);
+      check('Q5 hybrid portrait 390x844: no touch gate/rotate note, FIND enabled, SAIL SOLO not blocked', !hyPortrait.touchInput && hyPortrait.noteHidden && !hyPortrait.findDisabled && hyPortrait.linkAria === null && hyPortrait.linkTab === null, JSON.stringify(hyPortrait));
+      await setViewport(hy.cdp, 1280, 720, false, 'hybrid desktop restore');
+      killBehavior = 'drain-race';
+      lobbyMockWs.length = 0;
+      mockRooms.clear();
+      dropHostSnaps = false;
+      mockGuestInputLog = null;
+      await hy.cdp.eval(`document.getElementById('qmFind').click()`);
+      await hp.cdp.eval(`document.getElementById('qmFind').click()`);
+      await waitFor(hy.cdp, `(${racingExpr}) && window.__quickDebug.snapshot().phase === 'racing'`, 15000, 'hybrid racing');
+      await waitFor(hp.cdp, `(${racingExpr}) && window.__quickDebug.snapshot().phase === 'racing'`, 15000, 'hybrid peer racing');
+      await hy.cdp.eval(`document.activeElement && document.activeElement.blur()`);
+      const hyRace = await hy.cdp.eval<{ touchInput: boolean; touchHidden: boolean; hintShown: boolean; scheme: string; throttle0: number; fine: boolean }>(`(() => { const s = window.__quickDebug.snapshot(); return { touchInput: document.body.classList.contains('touch-input'), touchHidden: document.getElementById('touch-controls').hidden, hintShown: !document.getElementById('qmHint').hidden && getComputedStyle(document.getElementById('qmHint')).display !== 'none', scheme: s.input.scheme, throttle0: s.input.throttle, fine: matchMedia('(any-pointer: fine)').matches }; })()`);
+      check('Q5 hybrid racing: desktop UI/hint, no touch controls, Standard scheme neutral 0.5', !hyRace.touchInput && hyRace.touchHidden && hyRace.hintShown && hyRace.scheme === 'standard' && Math.abs(hyRace.throttle0 - 0.5) < 0.01 && hyRace.fine, JSON.stringify(hyRace));
+      await keyEvent(hy.cdp, 'keyDown', 'w', 'KeyW', 87);
+      await waitFor(hy.cdp, `window.__quickDebug.snapshot().input.throttle === 1`, 12000, 'hybrid Standard W to 1');
+      await keyEvent(hy.cdp, 'keyUp', 'w', 'KeyW', 87);
+      await sleep(300);
+      const hyAfterW = await hy.cdp.eval<number>(`window.__quickDebug.snapshot().input.throttle`);
+      await keyEvent(hy.cdp, 'keyDown', 's', 'KeyS', 83);
+      await waitFor(hy.cdp, `window.__quickDebug.snapshot().input.throttle === 0`, 12000, 'hybrid Standard S to 0');
+      await keyEvent(hy.cdp, 'keyUp', 's', 'KeyS', 83);
+      await sleep(300);
+      const hyAfterS = await hy.cdp.eval<number>(`window.__quickDebug.snapshot().input.throttle`);
+      check('Q5 hybrid Standard keyboard: W ramps to 1 and holds after release; S ramps to 0 and holds (no Casual snapback)', hyAfterW === 1 && hyAfterS === 0, JSON.stringify({ hyAfterW, hyAfterS }));
+      const hyFireBefore = await hy.cdp.eval<number>(`window.__quickDebug.snapshot().input.fireEdges`);
+      await hy.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 360, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
+      // Release immediately: under a slow SwiftShader frame a 70ms sleep can stretch past the 450ms double threshold.
+      await hy.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 640, y: 360, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
+      await waitFor(hy.cdp, `window.__quickDebug.snapshot().input.lastFire === 'tap' && window.__quickDebug.snapshot().input.fireEdges === ${hyFireBefore + 1}`, 6000, 'hybrid mouse click fire');
+      const hyFireAfter = await hy.cdp.eval<boolean>(`document.body.classList.contains('touch-input') === false && getComputedStyle(document.getElementById('touch-controls')).display === 'none' && document.getElementById('touch-controls').hidden === true`);
+      check('Q5 hybrid mouse fire: click fires tap and touch UI stays hidden', hyFireAfter === true);
+      const hyMedia = await hy.cdp.eval<{ coarseOn: boolean; fallbackOn: boolean; off: boolean; touchHiddenAfter: boolean }>(`(async () => {
+        const orig = window.matchMedia.bind(window);
+        const fake = (coarse, fine) => (q) => {
+          if (q === '(pointer: coarse)') return { matches: coarse, media: q, addEventListener() {}, removeEventListener() {} };
+          if (q === '(any-pointer: fine)') return { matches: fine, media: q, addEventListener() {}, removeEventListener() {} };
+          return orig(q);
+        };
+        window.matchMedia = fake(true, true);
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => setTimeout(r, 100));
+        const coarseOn = document.body.classList.contains('touch-input');
+        window.matchMedia = fake(false, false);
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => setTimeout(r, 100));
+        const fallbackOn = document.body.classList.contains('touch-input');
+        window.matchMedia = orig;
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => setTimeout(r, 100));
+        return { coarseOn, fallbackOn, off: !document.body.classList.contains('touch-input'), touchHiddenAfter: document.getElementById('touch-controls').hidden };
+      })()`);
+      check('Q5 syncDeviceUi on media change: coarse -> touch; !fine && maxTouchPoints>0 -> touch; restore fine -> desktop', hyMedia.coarseOn === true && hyMedia.fallbackOn === true && hyMedia.off === true && hyMedia.touchHiddenAfter === true, JSON.stringify(hyMedia));
+    } finally {
+      await killChild(hy.chrome);
+      await killChild(hp.chrome);
+    }
+
+    // Lane 7f (Q5 copy/links): ghost offer label/note + click cancels and navigates to /duel?practice=1.
+    {
+      const cp = await startChrome('q5-copy', join(tmp, 'chrome-q5-copy'), 1280, 720, false);
+      opens.push(cp.cdp);
+      try {
+        await cp.cdp.send('Page.navigate', { url: `${downStaticOrigin}/quick?debug=1` });
+        await waitFor(cp.cdp, `document.getElementById('qmPreflight') && !document.getElementById('qmPreflight').hidden`, 15000, 'copy preflight');
+        const copyProbe = await cp.cdp.eval<{ ghostText: string; ghostNote: string; ghostHidden: boolean; preflightSolo: number; errorSolo: number; errorGhost: boolean; playGhost: boolean; preflightStartHref: string | null }>(`(() => {
+          const pre = Array.from(document.querySelectorAll('#qmPreflight a')).filter((a) => a.textContent === 'SAIL SOLO');
+          const err = Array.from(document.querySelectorAll('#qmError a')).filter((a) => a.textContent === 'SAIL SOLO');
+          const g = document.getElementById('qmGhost');
+          return {
+            ghostText: g.textContent, ghostNote: document.getElementById('qmGhostNote').textContent, ghostHidden: g.hidden,
+            preflightSolo: pre.length, errorSolo: err.length,
+            errorGhost: /PLAY GHOST/.test(document.getElementById('qmError').textContent),
+            playGhost: /PLAY GHOST/.test(document.body.textContent),
+            preflightStartHref: pre[0] ? pre[0].getAttribute('href') : null,
+          };
+        })()`);
+        check('Q5 copy/links: single SAIL SOLO /duel in preflight+error, no PLAY GHOST, PRACTICE VS AI hidden ghost offer + note', copyProbe.ghostText === 'PRACTICE VS AI' && copyProbe.ghostNote === 'Practice vs AI — not a live opponent' && copyProbe.ghostHidden === true && copyProbe.preflightSolo === 1 && copyProbe.errorSolo === 1 && copyProbe.preflightStartHref === '/duel' && copyProbe.errorGhost === false && copyProbe.playGhost === false, JSON.stringify(copyProbe));
+        await cp.cdp.eval(`document.getElementById('qmGhost').click()`);
+        await waitFor(cp.cdp, `location.pathname === '/duel' && location.search === '?practice=1'`, 5000, 'ghost offer navigates to solo practice');
+        check('Q5 copy/links: ghost offer click cancels queue and navigates to /duel?practice=1', true);
+      } finally {
+        await killChild(cp.chrome);
+      }
+    }
+
     // Lane 8 (MN1): portrait while queued cancels to gated preflight; portrait error panel stays readable/navigable.
     killBehavior = 'drain-race';
-    await setViewport(guest.cdp, 844, 390, true, 'lane8 guest landscape');
+    // Lane 7e parked host/guest on about:blank (no viewport meta); load the app before resizing mobile emulation.
     await navFresh(host.cdp, 'portrait queue host');
     await navFresh(guest.cdp, 'portrait queue guest');
+    await setViewport(guest.cdp, 844, 390, true, 'lane8 guest landscape');
     await startPair();
     await setViewport(guest.cdp, 390, 844, true, 'lane8 guest portrait queued');
     await waitFor(guest.cdp, `!document.getElementById('qmPreflight').hidden && document.getElementById('qmQueue').hidden && !document.getElementById('qmRotateNote').hidden && window.__quickDebug.snapshot().phase === 'preflight'`, 6000, 'portrait queue cancels to preflight gate');
@@ -2019,7 +2395,7 @@ async function main(): Promise<void> {
       await waitFor(guest.cdp, `document.getElementById('qmRivalPill').hidden === true`, 1500, 'Q1 pill hidden on rotate overlay');
       const cdPortrait = await guest.cdp.eval<{ phase: string; away: boolean; input: { throttle: number; rudder: number }; text: string; hudInert: boolean; pillHidden: boolean }>(`(() => { const f = window.__quickDebug.snapshot(); return { phase: f.phase, away: f.away, input: f.input, text: document.getElementById('qmRotateText').textContent, hudInert: document.getElementById('quickHud').inert === true, pillHidden: document.getElementById('qmRivalPill').hidden }; })()`);
       check('Q1 pill: hidden on rotate overlay (390x844 portrait)', cdPortrait.pillHidden === true, JSON.stringify(cdPortrait));
-      check('touch portrait countdown: rotate overlay + input cleared + no pause (phase countdown/racing, not away)', (cdPortrait.phase === 'countdown' || cdPortrait.phase === 'racing') && cdPortrait.away === false && cdPortrait.input.throttle === 0 && cdPortrait.input.rudder === 0 && cdPortrait.hudInert && cdPortrait.text.includes('3 seconds'), JSON.stringify(cdPortrait));
+      check('touch portrait countdown: rotate overlay + input cleared + no pause (phase countdown/racing, not away)', (cdPortrait.phase === 'countdown' || cdPortrait.phase === 'racing') && cdPortrait.away === false && Math.abs(cdPortrait.input.throttle - 0.5) < 0.01 && cdPortrait.input.rudder === 0 && cdPortrait.hudInert && cdPortrait.text.includes('3 seconds'), JSON.stringify(cdPortrait));
       await setViewport(guest.cdp, 844, 390, true, 'guest landscape countdown resume');
       await waitFor(guest.cdp, `document.getElementById('qmRotate').hidden && window.__quickDebug.snapshot().phase === 'racing' && document.getElementById('qmResult').hidden`, 5000, 'portrait countdown resume to racing');
       check('touch portrait countdown: landscape within grace continues to racing', true);
@@ -2058,11 +2434,11 @@ async function main(): Promise<void> {
     const guestTickBefore = await guest.cdp.eval<number>(`window.__quickDebug.snapshot().tick`);
     await setViewport(guest.cdp, 390, 844, true, 'orient guest portrait racing');
     await waitFor(guest.cdp, `!document.getElementById('qmRotate').hidden && document.getElementById('qmRotateTitle').textContent === 'ROTATE TO LANDSCAPE' && window.__quickDebug.snapshot().phase === 'racing'`, 3000, 'portrait rotate overlay');
-    const orientUi = await guest.cdp.eval<{ throttle: number; rudder: number; slow: boolean; away: boolean; hudInert: boolean; canvasInert: boolean; active: string | null; rotateText: string }>(`(() => {
+    const orientUi = await guest.cdp.eval<{ throttle: number; rudder: number; fireHeld: boolean; away: boolean; hudInert: boolean; canvasInert: boolean; active: string | null; rotateText: string }>(`(() => {
       const s = window.__quickDebug.snapshot();
-      return { throttle: s.input.throttle, rudder: s.input.rudder, slow: s.input.slow, away: s.away, hudInert: document.getElementById('quickHud').inert === true, canvasInert: document.getElementById('quickCanvas').inert === true, active: document.activeElement ? document.activeElement.id : null, rotateText: document.getElementById('qmRotateText').textContent };
+      return { throttle: s.input.throttle, rudder: s.input.rudder, fireHeld: s.input.fireHeld, away: s.away, hudInert: document.getElementById('quickHud').inert === true, canvasInert: document.getElementById('quickCanvas').inert === true, active: document.activeElement ? document.activeElement.id : null, rotateText: document.getElementById('qmRotateText').textContent };
     })()`);
-    check('touch portrait racing: rotate overlay + input cleared + no pause (not away, phase racing, HUD inert)', orientUi.throttle === 0 && orientUi.rudder === 0 && orientUi.away === false && orientUi.hudInert && orientUi.canvasInert && orientUi.active === 'qmRotateTitle' && orientUi.rotateText.includes('3 seconds'), JSON.stringify(orientUi));
+    check('touch portrait racing: rotate overlay + input cleared/neutral + no pause (not away, phase racing, HUD inert)', Math.abs(orientUi.throttle - 0.5) < 0.01 && orientUi.rudder === 0 && orientUi.fireHeld === false && orientUi.away === false && orientUi.hudInert && orientUi.canvasInert && orientUi.active === 'qmRotateTitle' && orientUi.rotateText.includes('3 seconds'), JSON.stringify(orientUi));
     await capturePng(guest.cdp, 'quick-rotate-racing-portrait-390x844.png');
     await waitFor(guest.cdp, `window.__quickDebug.snapshot().tick > ${guestTickBefore}`, 2500, 'guest match clock continues in portrait');
     check('touch portrait racing: clock/snap continues (no pause)', true);
@@ -2387,7 +2763,8 @@ async function main(): Promise<void> {
     mockStats = { ...defaultMockStats };
 
     await sleep(200);
-    const preLaneErrors = browserErrors.slice(0, errorLaneStart);
+    // The down static mirror builds only the quick entry, so the Q5 ghost-link navigation to /duel?practice=1 logs one expected 404 there.
+    const preLaneErrors = browserErrors.slice(0, errorLaneStart).filter((e) => !(e.tab === 'q5-copy' && e.msg.includes('/duel?practice=1') && e.msg.includes('404')));
     const laneErrors = browserErrors.slice(errorLaneStart);
     const nonStatsLaneErrors = laneErrors.filter((e) => !(e.msg.startsWith('log:') && e.msg.includes('/api/stats')));
     check('console: no uncaught exceptions or console errors outside expected stats fallback log', preLaneErrors.length === 0 && nonStatsLaneErrors.length === 0, [...preLaneErrors, ...nonStatsLaneErrors].slice(0, 3).map((e) => `${e.tab}:${e.msg}`).join(' | '));

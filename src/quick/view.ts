@@ -1,5 +1,5 @@
 // Browser view adapter: GameView + perspective + FX for host and guest render frames.
-import { GameView } from '../render/scene.ts';
+import { GameView, type DuelCameraMode } from '../render/scene.ts';
 import type { CountryFlagAtlas } from '../render/textures.ts';
 import {
   extraRenderZones,
@@ -103,6 +103,10 @@ export class QuickView {
   outcomeT = 0;
   private firedApplied = 0;
   private muzzleCues = 0;
+  private doubleReloadPort = false;
+  private doubleReloadStar = false;
+  private doubleReloadPortArmed = false;
+  private doubleReloadStarArmed = false;
   private lastFrame: PvpState | null = null;
   private zones: PvpLightningZone[] = [];
   private audio: QuickAudioSink | null = null;
@@ -167,6 +171,46 @@ export class QuickView {
     });
   }
 
+  doubleReloadForSelf(): { port: boolean; star: boolean } {
+    const frame = this.lastFrame;
+    if (!frame) return { port: false, star: false };
+    const self = frame.ships[this.localSlot === 0 ? 0 : 1];
+    // Guest fired events can arrive a frame before the snapshot reload value; only clear after reload was seen >0.
+    if (self.dead) {
+      this.doubleReloadPort = this.doubleReloadStar = false;
+      this.doubleReloadPortArmed = this.doubleReloadStarArmed = false;
+      return { port: false, star: false };
+    }
+    if (self.reloadPort > 0) this.doubleReloadPortArmed = this.doubleReloadPortArmed || this.doubleReloadPort;
+    else if (this.doubleReloadPortArmed) {
+      this.doubleReloadPort = false;
+      this.doubleReloadPortArmed = false;
+    }
+    if (self.reloadStar > 0) this.doubleReloadStarArmed = this.doubleReloadStarArmed || this.doubleReloadStar;
+    else if (this.doubleReloadStarArmed) {
+      this.doubleReloadStar = false;
+      this.doubleReloadStarArmed = false;
+    }
+    return { port: this.doubleReloadPort, star: this.doubleReloadStar };
+  }
+
+  projectFoePoint(yOffset = 13): { x: number; y: number; visible: boolean; infront: boolean; distance: number; dead: boolean } | null {
+    const frame = this.lastFrame;
+    if (!frame) return null;
+    const foe = frame.ships[this.localSlot === 0 ? 1 : 0];
+    if (!foe) return null;
+    const p = this.view.projectPoint(foe.x, foe.y + yOffset, foe.z);
+    return { ...p, dead: foe.dead };
+  }
+
+  cameraBearingTo(x: number, z: number): number {
+    return this.view.cameraBearingTo(x, z);
+  }
+
+  setCamera(mode: DuelCameraMode, lookYaw: number, zoom: number): void {
+    this.view.setDuelCamera(mode, lookYaw, zoom);
+  }
+
   debugIdentityFlags(): { player: string | null; enemy: string | null; atlas: boolean; ownCallsign: string; rivalCallsign: string } {
     return {
       player: this.ownFlag,
@@ -189,6 +233,10 @@ export class QuickView {
     this.outcomeT = 0;
     this.firedApplied = 0;
     this.muzzleCues = 0;
+    this.doubleReloadPort = false;
+    this.doubleReloadStar = false;
+    this.doubleReloadPortArmed = false;
+    this.doubleReloadStarArmed = false;
     this.lastFrame = state;
     this.zones = state.lightning.zones;
     this.view.resetCameraDuel(toRenderDuel(state, localSlot, 0));
@@ -310,6 +358,10 @@ export class QuickView {
       switch (e.k) {
         case 'fired': {
           const ship = e.slot === this.localSlot ? rd.player : rd.enemy;
+          if (e.slot === this.localSlot && e.double) {
+            if (e.side === 1) this.doubleReloadPort = true;
+            else this.doubleReloadStar = true;
+          }
           this.view.broadsideFx(ship, e.side, e.double);
           this.view.addShake(e.slot === this.localSlot ? 0.18 : 0.1);
           this.audio?.cannon(e.double ? 1 : 0.7, 0, e.double);

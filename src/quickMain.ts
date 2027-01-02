@@ -33,6 +33,7 @@ import { QuickView, readQuickAudioPrefs } from './quick/view.ts';
 import { matchCallsigns } from './quick/callsign.ts';
 import { drawFlagIcon, flagCode, loadFlagAtlas, type FlagAtlas } from './quick/flags.ts';
 import { LocalInput } from './quick/input.ts';
+import { quickBroadsideHud, quickChargeHud } from './quick/hud.ts';
 import { enqueueFx, takeDueFx, type QueuedFx } from './quick/fxQueue.ts';
 import { LobbySocket, RoomSocket, probeGeo, probeStats, type GeoInfo } from './quick/transport.ts';
 import { GameAudio } from './audio.ts';
@@ -52,7 +53,8 @@ const BLUR_AWAY_GRACE_MS = 3000;
 // ---------- DOM ----------
 const canvas = byId<HTMLCanvasElement>('quickCanvas');
 const hud = byId<HTMLElement>('quickHud');
-const touchEl = byId<HTMLElement>('qmTouch');
+const onlineTop = byId<HTMLElement>('qmOnlineTop');
+const touchEl = byId<HTMLElement>('touch-controls');
 const hintEl = byId<HTMLElement>('qmHint');
 const helpKb = document.querySelector<HTMLElement>('.qm-help-kb');
 const helpTouch = document.querySelector<HTMLElement>('.qm-help-touch');
@@ -63,12 +65,33 @@ const startLinks = Array.from(document.querySelectorAll<HTMLElement>('[data-qm-s
 const pill = byId<HTMLElement>('qmPill');
 const timerEl = byId<HTMLElement>('qmTimer');
 const leaveBtn = byId<HTMLButtonElement>('qmLeave');
-const selfHull = byId<HTMLElement>('qmSelfHull');
-const selfReload = byId<HTMLElement>('qmSelfReload');
-const selfSpeed = byId<HTMLElement>('qmSelfSpeed');
-const foeHull = byId<HTMLElement>('qmFoeHull');
-const foeReload = byId<HTMLElement>('qmFoeReload');
-const foeSpeed = byId<HTMLElement>('qmFoeSpeed');
+const camBtn = byId<HTMLButtonElement>('qmCam');
+const camResetBtn = byId<HTMLButtonElement>('qmCamReset');
+const selfHullFill = byId<HTMLElement>('hull-player');
+const selfHullNum = byId<HTMLElement>('hull-player-num');
+const selfBlock = byId<HTMLElement>('qmSelfBlock');
+const foeHullFill = byId<HTMLElement>('hull-enemy');
+const foeHullNum = byId<HTMLElement>('hull-enemy-num');
+const foeBlock = byId<HTMLElement>('qmFoeBlock');
+const portBox = byId<HTMLElement>('port-box');
+const starBox = byId<HTMLElement>('star-box');
+const portPips = byId<HTMLElement>('port-pips');
+const starPips = byId<HTMLElement>('star-pips');
+const portState = byId<HTMLElement>('port-state');
+const starState = byId<HTMLElement>('star-state');
+const throttleFill = byId<HTMLElement>('throttle-fill');
+const throttleVal = byId<HTMLElement>('throttle-val');
+const speedEl = byId<HTMLElement>('duel-speed');
+const hdgEl = byId<HTMLElement>('duel-hdg');
+const vaneEl = byId<HTMLElement>('sea-vane');
+const fireCharge = byId<HTMLElement>('fire-charge');
+const fireChargeFill = byId<HTMLElement>('fire-charge-fill');
+const fireChargeLabel = byId<HTMLElement>('fire-charge-label');
+const enemyMarker = byId<HTMLElement>('enemy-marker');
+const enemyMarkerDist = byId<HTMLElement>('enemy-marker-dist');
+const enemyArrow = byId<HTMLElement>('enemy-arrow');
+const duelHulls = document.querySelector<HTMLElement>('.duel-hulls');
+const duelBottom = document.querySelector<HTMLElement>('.duel-bottom');
 const overlayLayer = byId<HTMLElement>('quickOverlayLayer');
 const panels: Record<string, HTMLElement> = {
   preflight: byId('qmPreflight'),
@@ -97,8 +120,6 @@ const resultTitle = byId<HTMLElement>('qmResultTitle');
 const resultDetail = byId<HTMLElement>('qmResultDetail');
 const resultRival = byId<HTMLElement>('qmResultRival');
 const resultSeed = byId<HTMLElement>('qmResultSeed');
-const selfGroup = document.querySelector<HTMLElement>('.qm-ship.qm-self');
-const foeGroup = document.querySelector<HTMLElement>('.qm-ship.qm-foe');
 const selfTitle = byId<HTMLElement>('qmSelfTitle');
 const foeTitle = byId<HTMLElement>('qmFoeTitle');
 const rivalPill = byId<HTMLElement>('qmRivalPill');
@@ -146,6 +167,7 @@ let pillPadR = 8;
 let pillPadB = 8;
 let pillTopBarBottom = 0;
 let pillShipsBottom = 0;
+let pillBottomTop = 0;
 let pillTouchTop = 0;
 let pillHintTop = 0;
 let pillLastLeft = NaN;
@@ -169,12 +191,21 @@ let pillText = '';
 let cooldownReadyAnnounced = false;
 let relaxAnnounced = false;
 let ghostAnnounced = false;
+let camMode: 'chase' | 'wide' | 'tactical' = 'chase';
+let camLook = 0;
+let camZoom = 1;
+let chargeReadySent = false;
 
 const coarseQuery = window.matchMedia('(pointer: coarse)');
+const fineQuery = window.matchMedia('(any-pointer: fine)');
 const portraitQuery = window.matchMedia('(orientation: portrait)');
 const lobby = new LobbySocket();
 const room = new RoomSocket();
-const input = new LocalInput();
+const input = new LocalInput({
+  isRacing: () => fsm.phase === 'racing' && !away && !document.hidden,
+  onCameraCycle: () => cycleCamera(),
+  onCameraReset: () => resetCameraChase(),
+});
 input.bindButtons(document);
 const audio = new GameAudio();
 
@@ -191,7 +222,9 @@ applyQuickAudioPrefs();
 
 function computeTouchCapable(): boolean {
   const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
-  return coarse || (navigator.maxTouchPoints ?? 0) > 0;
+  const fine = typeof window.matchMedia === 'function' && window.matchMedia('(any-pointer: fine)').matches;
+  // QSB-17: a touchscreen laptop has fine pointer + maxTouchPoints > 0; keep desktop UI there.
+  return coarse || (!fine && (navigator.maxTouchPoints ?? 0) > 0);
 }
 
 function isTouchPortrait(): boolean {
@@ -209,6 +242,7 @@ function syncDeviceUi(): void {
   hintEl.hidden = touchCapable;
   if (helpKb) helpKb.hidden = touchCapable;
   if (helpTouch) helpTouch.hidden = !touchCapable;
+  input.refreshUi();
 }
 
 function setStartLinksBlocked(blocked: boolean): void {
@@ -384,8 +418,8 @@ function rivalFlagCode(): string | null {
 function syncIdentityText(): void {
   selfTitle.textContent = ownCallsign ? `YOU · ${ownCallsign}` : 'YOU';
   foeTitle.textContent = rivalCallsign ? `RIVAL · ${rivalCallsign}` : 'RIVAL';
-  selfGroup?.setAttribute('aria-label', ownCallsign ? `Your ship: ${ownCallsign}` : 'Your ship');
-  foeGroup?.setAttribute(
+  selfBlock.setAttribute('aria-label', ownCallsign ? `Your ship: ${ownCallsign}` : 'Your ship');
+  foeBlock.setAttribute(
     'aria-label',
     rivalCallsign ? `Rival ship: ${rivalCallsign}, approx. ${regionLabel(rivalRegion)}` : 'Rival ship',
   );
@@ -429,7 +463,7 @@ function observePillGeometry(): void {
   pillGeometryWatched = true;
   if (typeof ResizeObserver === 'function') {
     const ro = new ResizeObserver(invalidatePillGeometry);
-    for (const el of [hud, document.querySelector('.qm-hud-top'), document.querySelector('.qm-hud-ships'), touchEl, hintEl]) {
+    for (const el of [onlineTop, duelHulls, duelBottom, touchEl, hintEl]) {
       if (el) ro.observe(el);
     }
   }
@@ -476,18 +510,28 @@ function updateRivalPill(): void {
     pillLayoutKey = layoutKey;
     pillSizeW = rivalPill.offsetWidth;
     pillSizeH = rivalPill.offsetHeight;
-    const hudStyle = getComputedStyle(hud);
-    pillPadL = parseFloat(hudStyle.paddingLeft) || 8;
-    pillPadR = parseFloat(hudStyle.paddingRight) || 8;
-    pillPadB = parseFloat(hudStyle.paddingBottom) || 8;
-    const topBar = document.querySelector<HTMLElement>('.qm-hud-top')?.getBoundingClientRect();
-    const shipsBar = document.querySelector<HTMLElement>('.qm-hud-ships')?.getBoundingClientRect();
+    const topStyle = getComputedStyle(onlineTop);
+    pillPadL = parseFloat(topStyle.left) || 8;
+    pillPadR = parseFloat(topStyle.right) || 8;
+    pillPadB = 8;
+    const topStrip = onlineTop.getBoundingClientRect();
+    const hullsBar = duelHulls?.getBoundingClientRect();
+    const bottomBar = duelBottom?.getBoundingClientRect();
     const leaveRect = leaveBtn.getBoundingClientRect();
-    const touchRect = touchCapable && !touchEl.hidden ? touchEl.getBoundingClientRect() : null;
+    let touchTop = 0;
+    if (touchCapable && !touchEl.hidden) {
+      let minTop = Infinity;
+      for (const node of touchEl.querySelectorAll<HTMLElement>('.touch-btn, .touch-throttle-slider')) {
+        const r = node.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) minTop = Math.min(minTop, r.top);
+      }
+      if (Number.isFinite(minTop)) touchTop = minTop;
+    }
     const hintRect = !hintEl.hidden ? hintEl.getBoundingClientRect() : null;
-    pillTopBarBottom = Math.max(topBar ? topBar.bottom : 0, leaveRect.bottom);
-    pillShipsBottom = shipsBar ? shipsBar.bottom : pillTopBarBottom;
-    pillTouchTop = touchRect && touchRect.height > 0 ? touchRect.top : 0;
+    pillTopBarBottom = Math.max(topStrip ? topStrip.bottom : 0, leaveRect.bottom);
+    pillShipsBottom = hullsBar ? hullsBar.bottom : pillTopBarBottom;
+    pillBottomTop = bottomBar && bottomBar.height > 0 ? bottomBar.top : 0;
+    pillTouchTop = touchTop;
     pillHintTop = hintRect && hintRect.height > 0 ? hintRect.top : 0;
   }
   const w = pillSizeW;
@@ -500,6 +544,7 @@ function updateRivalPill(): void {
   const maxLeft = vw - pillPadR - edge - w;
   const minTop = Math.max(pillTopBarBottom, pillShipsBottom) + (tight ? 1 : 6);
   let bottomLimit = vh - pillPadB - edge;
+  if (pillBottomTop > 0) bottomLimit = Math.min(bottomLimit, pillBottomTop - gapV);
   if (pillTouchTop > 0) bottomLimit = Math.min(bottomLimit, pillTouchTop - gapV);
   if (pillHintTop > 0) bottomLimit = Math.min(bottomLimit, pillHintTop - gapV);
   const maxTop = bottomLimit - h;
@@ -639,6 +684,7 @@ function dispatch(ev: SessionEvent): void {
       awayConceded = false;
       away = false;
       input.clearFire();
+      chargeReadySent = false;
       if (isTouchPortrait()) {
         if (awayReason !== 'portrait') clearBlurTimer();
         rotateActive = true;
@@ -654,7 +700,16 @@ function dispatch(ev: SessionEvent): void {
     }
     if (fsm.phase === 'sinking') {
       sinkDoneDispatched = false;
+      input.clear();
       try { audio.sinking(2.2); } catch { /* ignore */ }
+    }
+    if (before === 'racing' && fsm.phase !== 'racing') {
+      input.clear();
+      chargeReadySent = false;
+      fireCharge.hidden = true;
+      fireCharge.classList.remove('ready');
+      enemyMarker.hidden = true;
+      enemyArrow.hidden = true;
     }
     if (fsm.phase === 'result') {
       cooldownReadyAnnounced = false;
@@ -792,7 +847,8 @@ function onNotify(code: QuickErrorCode): void {
 
 function onCountdownEnter(): void {
   countdownAnnounced = false;
-  input.clear();
+  input.resetInputState();
+  resetCameraState();
   if (!view) return;
   if (fsm.role === 'host' && host) {
     view.setLocalSlot(0);
@@ -803,6 +859,7 @@ function onCountdownEnter(): void {
     view.reset(seed, 1, makePvp(seed));
     viewResetDone = true;
   }
+  applyCamera();
 }
 
 // ---------- transport frames ----------
@@ -1113,6 +1170,33 @@ function fmtElapsed(ms: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
+function resetCameraState(): void {
+  camMode = 'chase';
+  camLook = 0;
+  camZoom = 1;
+}
+
+function applyCamera(): void {
+  view?.setCamera(camMode, camLook, camZoom);
+}
+
+function cycleCamera(): void {
+  if (fsm.phase !== 'racing' || away || document.hidden) return;
+  const order: Array<'chase' | 'wide' | 'tactical'> = ['chase', 'wide', 'tactical'];
+  camMode = order[(order.indexOf(camMode) + 1) % order.length];
+  applyCamera();
+  showToast(`CAMERA: ${camMode.toUpperCase()}`);
+}
+
+function resetCameraChase(): void {
+  if (fsm.phase !== 'racing' || away || document.hidden) return;
+  camMode = 'chase';
+  camLook = 0;
+  camZoom = 1;
+  applyCamera();
+  showToast('CAMERA: CHASE');
+}
+
 function renderUI(): void {
   setOwnRegionUI();
   syncIdentityText();
@@ -1270,17 +1354,130 @@ function updateHudDynamic(): void {
     findBtn.disabled = searching || isTouchPortrait();
     findBtn.textContent = searching ? 'CHECKING RELAY…' : health.healthy ? 'FIND RIVAL' : 'TRY AGAIN';
   }
-  const frame = view?.getFrame() ?? null;
-  const model = view?.hud(frame) ?? null;
-  if (model) {
+  const v = view;
+  const frame = v?.getFrame() ?? null;
+  const model = v?.hud(frame) ?? null;
+  if (model && v) {
     const timer = phase === 'countdown' ? `COUNTDOWN ${Math.max(1, Math.ceil(((runtimeTimers.get('countdown')?.deadline ?? now) - now) / 500))}` : `${(model.timeLeftMs / 1000).toFixed(1)}s`;
     timerEl.textContent = timer;
-    selfHull.textContent = `HULL ${Math.max(0, Math.ceil(model.self.hull))}${model.self.dead ? ' · SUNK' : ''}`;
-    selfReload.textContent = `PORT ${fmtReload(model.self.reloadPort)} · STAR ${fmtReload(model.self.reloadStar)}`;
-    selfSpeed.textContent = `SPD ${model.self.speed.toFixed(1)}`;
-    foeHull.textContent = `HULL ${Math.max(0, Math.ceil(model.foe.hull))}${model.foe.dead ? ' · SUNK' : ''}`;
-    foeReload.textContent = `PORT ${fmtReload(model.foe.reloadPort)} · STAR ${fmtReload(model.foe.reloadStar)}`;
-    foeSpeed.textContent = `SPD ${model.foe.speed.toFixed(1)}`;
+
+    const selfHullPct = Math.max(0, (model.self.hull / (model.self.hullMax || 100)) * 100);
+    const foeHullPct = Math.max(0, (model.foe.hull / (model.foe.hullMax || 100)) * 100);
+    selfHullFill.style.width = `${selfHullPct}%`;
+    foeHullFill.style.width = `${foeHullPct}%`;
+    selfHullFill.classList.toggle('low', model.self.lowHull);
+    foeHullFill.classList.toggle('low', model.foe.lowHull);
+    selfHullNum.textContent = String(Math.max(0, Math.round(model.self.hull)));
+    foeHullNum.textContent = String(Math.max(0, Math.round(model.foe.hull)));
+
+    const doubleReload = v.doubleReloadForSelf();
+    const hud = quickBroadsideHud({
+      self: {
+        x: model.self.x,
+        z: model.self.z,
+        yaw: model.self.yaw,
+        reloadPort: model.self.reloadPort,
+        reloadStar: model.self.reloadStar,
+      },
+      foe: { x: model.foe.x, z: model.foe.z, dead: model.foe.dead },
+      doublePort: doubleReload.port,
+      doubleStar: doubleReload.star,
+    });
+    setPips(portPips, hud.port.loaded);
+    setPips(starPips, hud.star.loaded);
+    portBox.classList.toggle('fire', hud.port.fire);
+    starBox.classList.toggle('fire', hud.star.fire);
+    portBox.classList.toggle('double-reload', hud.port.doubleReload);
+    starBox.classList.toggle('double-reload', hud.star.doubleReload);
+    portState.textContent = hud.port.cueText;
+    starState.textContent = hud.star.cueText;
+
+    const throttlePct = Math.round(Math.max(0, Math.min(1, input.currentThrottle())) * 100);
+    throttleFill.style.width = `${throttlePct}%`;
+    throttleVal.textContent = `${throttlePct}%`;
+    speedEl.textContent = `${(model.self.speed * 1.94384).toFixed(0)} kn`;
+    const hdg = Math.round(((model.self.yaw * 180) / Math.PI + 360) % 360);
+    hdgEl.textContent = `HDG ${String(hdg).padStart(3, '0')}°`;
+    const fx = Math.sin(model.self.yaw);
+    const fz = Math.cos(model.self.yaw);
+    const wdx = v.waves.dx[0];
+    const wdz = v.waves.dz[0];
+    const seaAng = Math.atan2(fz * wdx - fx * wdz, fx * wdx + fz * wdz);
+    vaneEl.style.transform = `rotate(${((-seaAng * 180) / Math.PI).toFixed(1)}deg)`;
+
+    const hold = input.fireHoldState();
+    const charge = quickChargeHud(
+      hold.held && hold.startedAt !== null ? now - hold.startedAt : null,
+      {
+        held: hold.held && phase === 'racing' && !away && !document.hidden,
+        anyLoaded: hud.port.loaded || hud.star.loaded,
+        ready: hud.ready,
+        inArc: hud.inArc,
+        dist: hud.dist,
+      },
+    );
+    fireCharge.hidden = charge.hidden;
+    if (charge.hidden) {
+      fireCharge.classList.remove('ready');
+      chargeReadySent = false;
+    } else {
+      fireChargeFill.style.width = `${charge.pct}%`;
+      fireChargeLabel.textContent = charge.label;
+      fireCharge.classList.toggle('ready', charge.ready);
+      if (charge.ready && !chargeReadySent) {
+        chargeReadySent = true;
+        try { audio.chargeReady(); } catch { /* ignore */ }
+      }
+    }
+
+    const hideFoe = model.foe.dead || phase === 'sinking' || phase === 'result';
+    const mk = hideFoe ? null : v.projectFoePoint(13);
+    if (mk && mk.visible && !mk.dead) {
+      enemyMarker.hidden = false;
+      enemyMarker.style.left = `${mk.x}px`;
+      enemyMarker.style.top = `${mk.y}px`;
+      enemyMarker.classList.toggle('ready', hud.markerReady);
+      enemyMarker.classList.toggle('inarc', hud.markerInArc);
+      enemyMarker.classList.toggle('farrange', hud.markerFarRange);
+      enemyMarkerDist.textContent = hud.markerCue;
+    } else {
+      enemyMarker.hidden = true;
+    }
+    const ar = hideFoe ? null : v.projectFoePoint(8);
+    if (!ar || ar.dead) {
+      enemyArrow.hidden = true;
+    } else if (ar.visible) {
+      enemyArrow.hidden = true;
+    } else {
+      enemyArrow.hidden = false;
+      enemyArrow.classList.toggle('ready', hud.markerReady);
+      enemyArrow.classList.toggle('inarc', hud.markerInArc);
+      enemyArrow.classList.toggle('farrange', hud.markerFarRange);
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      let ax: number;
+      let ay: number;
+      if (!ar.infront) {
+        const rel = v.cameraBearingTo(model.foe.x, model.foe.z);
+        ax = rel >= 0 ? 42 : w - 42;
+        ay = h * 0.55;
+      } else {
+        ax = Math.max(42, Math.min(w - 42, ar.x));
+        ay = Math.max(42, Math.min(h - 42, ar.y));
+      }
+      enemyArrow.style.left = `${ax}px`;
+      enemyArrow.style.top = `${ay}px`;
+      const dx = ax - w / 2;
+      const dy = ay - h / 2;
+      const deg = (Math.atan2(dx, -dy) * 180) / Math.PI;
+      enemyArrow.style.transform = `translate(-50%, -50%) rotate(${deg.toFixed(1)}deg)`;
+    }
+  } else {
+    fireCharge.hidden = true;
+    fireCharge.classList.remove('ready');
+    chargeReadySent = false;
+    enemyMarker.hidden = true;
+    enemyArrow.hidden = true;
   }
   if (toastUntil > 0 && now >= toastUntil) {
     toastEl.hidden = true;
@@ -1293,8 +1490,8 @@ function updateHudDynamic(): void {
   }
 }
 
-function fmtReload(v: number): string {
-  return v <= 0 ? 'READY' : `${v.toFixed(1)}s`;
+function setPips(container: HTMLElement, ready: boolean): void {
+  for (const pip of Array.from(container.children)) pip.classList.toggle('ready', ready);
 }
 
 // ---------- actions ----------
@@ -1386,7 +1583,7 @@ function concedeNow(): void {
 
 function onQueueGhost(): void {
   dispatch({ t: 'cancel' });
-  location.href = '/duel';
+  location.href = '/duel?practice=1';
 }
 
 function onErrorRetry(): void {
@@ -1459,7 +1656,10 @@ function resetMatchObjects(): void {
   pillFlagKey = '';
   pillLayoutKey = '';
   pillShipsBottom = 0;
+  pillBottomTop = 0;
   pillLastDistance = NaN;
+  input.resetInputState();
+  resetCameraState();
   hideRivalPill();
   syncIdentityText();
   hostFinishSent = false;
@@ -1512,6 +1712,16 @@ stayBtn.addEventListener('click', () => {
   leaveBtn.focus();
 });
 concedeBtn.addEventListener('click', () => concedeNow());
+camBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); });
+camResetBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); });
+camBtn.addEventListener('click', () => {
+  startAudio();
+  cycleCamera();
+});
+camResetBtn.addEventListener('click', () => {
+  startAudio();
+  resetCameraChase();
+});
 function openLeaveConfirm(): void {
   if (fsm.phase !== 'racing' && fsm.phase !== 'sinking') {
     cancelOrLeave();
@@ -1873,10 +2083,13 @@ window.addEventListener('online', () => {
   announceOnce('online', 'Connection restored');
 });
 
-coarseQuery.addEventListener('change', () => {
+const onPointerMediaChange = (): void => {
   input.clear();
   syncOrientation();
-});
+  syncDeviceUi();
+};
+coarseQuery.addEventListener('change', onPointerMediaChange);
+fineQuery.addEventListener('change', onPointerMediaChange);
 portraitQuery.addEventListener('change', syncOrientation);
 window.addEventListener('resize', syncOrientation);
 window.addEventListener('orientationchange', syncOrientation);
@@ -1891,7 +2104,7 @@ function hostTick(): void {
   if (away || document.hidden) return;
   if (fsm.phase !== 'countdown' && fsm.phase !== 'racing') return;
   const racing = fsm.phase === 'racing' && host.state.tick >= COUNTDOWN_TICKS;
-  const local: PvpInput = input.read(true);
+  const local: PvpInput = input.read(true, racing);
   const out = host.step(local, racing);
   for (const ev of out.events) {
     if (!room.send(ev)) dropped++;
@@ -1913,7 +2126,7 @@ let lastGuestSendAt = 0;
 function guestLoopTick(): void {
   if (!guest || fsm.role !== 'guest' || fsm.phase !== 'racing') return;
   guestTick++;
-  const axes = input.read(false);
+  const axes = input.read(false, true);
   const pendingFire = input.peekFire();
   const nowMs = performance.now();
   if (guestTick % 4 !== 0 && (!pendingFire || nowMs - lastGuestSendAt < 70)) return;
@@ -1954,6 +2167,20 @@ function frame(nowMs: number): void {
 
   const v = view;
   if (v) {
+    if (fsm.phase === 'racing' && !away && !document.hidden) {
+      const axes = input.cameraAxes();
+      const lookRate = 1.8;
+      // Local camera uses wall-clock frame time so look/zoom stay responsive on slow (software GL) frames.
+      if (axes.look < 0) camLook = Math.max(-Math.PI / 3, camLook - lookRate * presentDt);
+      if (axes.look > 0) camLook = Math.min(Math.PI / 3, camLook + lookRate * presentDt);
+      if (axes.look === 0) {
+        camLook *= Math.exp(-6 * presentDt);
+        if (Math.abs(camLook) < 1e-4) camLook = 0;
+      }
+      if (axes.zoom < 0) camZoom = Math.max(0.75, camZoom - 0.7 * presentDt);
+      if (axes.zoom > 0) camZoom = Math.min(1.35, camZoom + 0.7 * presentDt);
+    }
+    v.setCamera(camMode, camLook, camZoom);
     try {
       if (fsm.role === 'host' && host && viewResetDone && (fsm.phase === 'countdown' || fsm.phase === 'racing' || fsm.phase === 'sinking' || fsm.phase === 'result')) {
         v.outcomeT = outcomeT;
@@ -2018,6 +2245,7 @@ function debugSnapshot(): {
   input: ReturnType<LocalInput['debugState']>;
   framing: ReturnType<QuickView['debugFraming']> | null;
   fx: { firedApplied: number; muzzleCues: number; shells: number; queuedFx: number };
+  camera: { mode: 'chase' | 'wide' | 'tactical'; lookYaw: number; zoom: number };
   quality: string | null;
   reducedMotion: boolean;
   visible: boolean;
@@ -2052,6 +2280,7 @@ function debugSnapshot(): {
     input: input.debugState(),
     framing: fsm.phase === 'racing' && view ? view.debugFraming() : null,
     fx: Object.freeze({ ...fx }),
+    camera: Object.freeze({ mode: camMode, lookYaw: camLook, zoom: camZoom }),
     quality: view?.qualityTier ?? null,
     reducedMotion: view?.reducedMotion ?? false,
     visible: !document.hidden,

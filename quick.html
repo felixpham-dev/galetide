@@ -9,41 +9,115 @@
     <title>GALETIDE — Quick Match</title>
   </head>
   <body>
+    <svg aria-hidden="true" class="svg-sprite">
+      <symbol id="i-ship" viewBox="0 0 24 24">
+        <path d="M3 15h18l-3 5H7l-4-5zm3-1V8l6-3v9h7l-1 1H6z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-cannon" viewBox="0 0 24 24">
+        <path d="M3 10h13l3-2v4l-3 2H3v-4zm0 5h8v3H3v-3zm13-1h2v3h-2v-3z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-compass" viewBox="0 0 24 24">
+        <path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4L12 2z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24">
+        <path d="M6 15l6-7 6 7-1.8 1.6L12 11.8l-4.2 4.8L6 15z" fill="currentColor" />
+      </symbol>
+    </svg>
     <div id="quickApp">
       <canvas id="quickCanvas" role="img" aria-label="Quick Match storm arena; ship status is listed in the HUD"></canvas>
 
       <div id="quickHud" hidden>
-        <div class="qm-hud-top">
+        <div id="qmOnlineTop" class="qm-online-top">
           <span id="qmPill" class="qm-pill" aria-live="off" hidden>Live via relay</span>
           <span id="qmTimer" class="qm-timer" aria-live="off">—</span>
+          <span class="qm-online-spacer"></span>
+          <button id="qmCam" class="qm-btn qm-btn-quiet qm-cam-btn" type="button" aria-label="Cycle camera">CAM</button>
+          <button id="qmCamReset" class="qm-btn qm-btn-quiet qm-cam-btn" type="button" aria-label="Reset camera">⟲</button>
           <button id="qmLeave" class="qm-btn qm-btn-quiet" type="button">LEAVE</button>
         </div>
-        <div class="qm-hud-ships">
-          <div class="qm-ship qm-self" role="group" aria-label="Your ship">
-            <strong id="qmSelfTitle">YOU</strong>
-            <div id="qmSelfHull">HULL —</div>
-            <div id="qmSelfReload">PORT — · STAR —</div>
-            <div id="qmSelfSpeed">SPD —</div>
-          </div>
-          <div class="qm-ship qm-foe" role="group" aria-label="Rival ship">
-            <strong id="qmFoeTitle">RIVAL</strong>
-            <div id="qmFoeHull">HULL —</div>
-            <div id="qmFoeReload">PORT — · STAR —</div>
-            <div id="qmFoeSpeed">SPD —</div>
-          </div>
-        </div>
-        <div class="qm-hud-bottom">
-          <p id="qmHint" class="qm-hint" role="note">W/S throttle · A/D steer · F/Space fire · G double · Esc/Leave concede</p>
-          <div id="qmTouch" class="qm-touch" role="group" aria-label="Touch ship controls" hidden>
-            <div id="qmTouchLeft" class="qm-touch-cluster qm-touch-left" role="group" aria-label="Steering">
-              <button type="button" data-qc="left" aria-label="Steer left"><span aria-hidden="true">◀</span><span class="qm-touch-text">LEFT</span></button>
-              <button type="button" data-qc="right" aria-label="Steer right"><span aria-hidden="true">▶</span><span class="qm-touch-text">RIGHT</span></button>
+
+        <div id="duel-hud">
+          <div class="duel-hulls">
+            <div id="qmSelfBlock" class="hull-block" role="group" aria-label="Your ship">
+              <div class="hull-head">
+                <span class="label"><svg class="icon" aria-hidden="true"><use href="#i-ship" /></svg><span id="qmSelfTitle">YOU</span></span>
+                <span id="hull-player-num" class="value">100</span>
+              </div>
+              <div class="hull-bar"><div id="hull-player" class="hull-fill"></div></div>
             </div>
-            <div id="qmTouchRight" class="qm-touch-cluster qm-touch-right" role="group" aria-label="Throttle and guns">
-              <button type="button" data-qc="thr" aria-label="Throttle forward">THROTTLE</button>
-              <button type="button" data-qc="slow" aria-label="Slow or cut throttle">SLOW</button>
-              <button type="button" data-qc="fire" aria-label="Fire broadside">FIRE</button>
-              <button type="button" data-qc="dbl" aria-label="Double shot">DOUBLE</button>
+            <div id="qmFoeBlock" class="hull-block enemy" role="group" aria-label="Rival ship">
+              <div class="hull-head">
+                <span class="label"><span id="qmFoeTitle">RIVAL</span><svg class="icon" aria-hidden="true"><use href="#i-ship" /></svg></span>
+                <span id="hull-enemy-num" class="value">100</span>
+              </div>
+              <div class="hull-bar"><div id="hull-enemy" class="hull-fill enemy"></div></div>
+            </div>
+          </div>
+
+          <div class="duel-bottom">
+            <div id="port-box" class="broadside">
+              <span class="label"><span class="dir-arrow" aria-hidden="true">◀</span><svg class="icon" aria-hidden="true"><use href="#i-cannon" /></svg>LEFT GUNS</span>
+              <div id="port-pips" class="pips" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+              <span id="port-state" class="side-state">READY</span>
+            </div>
+            <div class="ship-info">
+              <div class="info-row">
+                <span class="label">THROTTLE</span>
+                <span id="throttle-val" class="value">50%</span>
+              </div>
+              <div class="bar"><div id="throttle-fill"></div></div>
+              <div class="info-row">
+                <span id="duel-speed" class="value">0 kn</span>
+                <span id="duel-hdg" class="value">HDG 000°</span>
+                <span class="vane" title="Dominant sea direction">
+                  <span id="sea-vane"><svg class="icon" aria-hidden="true"><use href="#i-compass" /></svg></span>
+                </span>
+              </div>
+            </div>
+            <div id="star-box" class="broadside">
+              <span class="label"><svg class="icon" aria-hidden="true"><use href="#i-cannon" /></svg>RIGHT GUNS<span class="dir-arrow" aria-hidden="true">▶</span></span>
+              <div id="star-pips" class="pips" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+              <span id="star-state" class="side-state">READY</span>
+            </div>
+          </div>
+
+          <div id="fire-charge" class="fire-charge" hidden aria-hidden="true">
+            <div id="fire-charge-fill" class="fire-charge-fill"></div>
+            <span id="fire-charge-label" class="fire-charge-label">HOLD FOR DOUBLE</span>
+          </div>
+
+          <div id="enemy-arrow" hidden><svg class="icon" aria-hidden="true"><use href="#i-chevron" /></svg></div>
+          <div id="enemy-marker" hidden>
+            <span class="marker-ring"></span>
+            <span id="enemy-marker-dist" class="marker-dist">80m</span>
+          </div>
+          <div id="qmHint" class="duel-controls" role="note">A/D steer · W/S speed · SPACE / F / click fire · HOLD = double · C camera · LEAVE concede</div>
+        </div>
+
+        <div id="touch-controls" class="touch-controls" aria-hidden="true" hidden>
+          <div class="touch-left">
+            <div
+              id="touch-throttle"
+              class="touch-throttle-slider"
+              data-touch-control="throttle"
+              tabindex="-1"
+              aria-label="Throttle"
+            >
+              <div id="touch-throttle-fill" class="touch-throttle-fill"></div>
+              <span id="touch-throttle-label" class="touch-throttle-label">50%</span>
+            </div>
+            <div class="touch-steer">
+              <button id="touch-steer-left" class="touch-btn touch-steer-btn" type="button" tabindex="-1" data-touch-control="steer-left" aria-label="Steer left">◀</button>
+              <button id="touch-steer-right" class="touch-btn touch-steer-btn" type="button" tabindex="-1" data-touch-control="steer-right" aria-label="Steer right">▶</button>
+            </div>
+          </div>
+          <div class="touch-right">
+            <div id="touch-casual-controls" class="touch-casual-controls" hidden>
+              <button id="touch-boost" class="touch-btn touch-casual-btn" type="button" tabindex="-1" data-touch-control="boost" aria-label="Boost">BOOST</button>
+              <button id="touch-brake" class="touch-btn touch-casual-btn" type="button" tabindex="-1" data-touch-control="brake" aria-label="Brake">BRAKE</button>
+            </div>
+            <div class="touch-fire-wrap">
+              <button id="touch-fire" class="touch-btn touch-fire-btn" type="button" tabindex="-1" data-touch-control="fire" aria-label="Fire">FIRE</button>
             </div>
           </div>
         </div>
@@ -69,15 +143,14 @@
             <p class="qm-note">Keep screen on — hiding or locking concedes the duel.</p>
             <details id="qmHelp" class="qm-help">
               <summary>Help &amp; controls</summary>
-              <p class="qm-help-kb">Desktop: W/S or Up/Down throttle, A/D or Left/Right rudder, F or Space tap fire, G double shot, Esc or Leave = concede.</p>
-              <p class="qm-help-touch" hidden>Touch: hold ◀ LEFT / ▶ RIGHT to steer, hold THROTTLE to sail, hold SLOW to cut throttle, tap FIRE, tap DOUBLE for a double shot, LEAVE = concede. Rotate to landscape to play.</p>
+              <p class="qm-help-kb">Desktop: W/S or Up/Down throttle, A/D or Left/Right steer, SPACE / F / click fire — hold 0.45s, release for double-shot, C camera (V reset, Q/E look, Z/X zoom), Esc or Leave = concede. Uses your solo Casual/Standard control scheme.</p>
+              <p class="qm-help-touch" hidden>Touch: hold ◀ / ▶ to steer · drag THROTTLE (Standard) or hold BOOST / BRAKE (Casual) · tap FIRE, hold 0.45s and release for a double-shot · CAM cycles camera · ⟲ resets · LEAVE = concede. Rotate to landscape to play.</p>
               <p>No pause online. Leaving concedes the duel. Keep screen on — hiding or locking concedes the duel.</p>
               <p>Privacy: no accounts, chat or match history; no analytics or ads; no IP, token or payload logs. Anonymous ops logs are kept 7 days.</p>
             </details>
             <p id="qmRelayStatus" class="qm-status">Checking relay…</p>
             <div class="qm-actions">
               <button id="qmFind" class="qm-btn qm-btn-primary" type="button" disabled aria-describedby="qmRelayStatus">FIND RIVAL</button>
-              <a class="qm-btn" href="/duel" data-qm-start>PRACTICE VS AI</a>
               <a class="qm-btn" href="/duel" data-qm-start>SAIL SOLO</a>
               <a class="qm-btn" href="/">MAIN MENU</a>
             </div>
@@ -89,7 +162,7 @@
             <h2 id="qmQueueTitle">FINDING RIVAL</h2>
             <p id="qmQueueStatus" class="qm-status">Looking for a stranger in another region…</p>
             <p id="qmQueueTimer" class="qm-timer" aria-live="off">0:00</p>
-            <button id="qmGhost" class="qm-btn" type="button" hidden aria-describedby="qmGhostNote">PLAY THE STORM GHOST</button>
+            <button id="qmGhost" class="qm-btn" type="button" hidden aria-describedby="qmGhostNote">PRACTICE VS AI</button>
             <p id="qmGhostNote" class="qm-note" hidden>Practice vs AI — not a live opponent</p>
             <div class="qm-actions">
               <button id="qmCancel" class="qm-btn qm-btn-quiet" type="button">CANCEL</button>
@@ -136,7 +209,6 @@
             <p id="qmErrorText" class="qm-status">Quick Match is unavailable right now</p>
             <div class="qm-actions">
               <button id="qmErrorRetry" class="qm-btn qm-btn-primary" type="button">TRY AGAIN</button>
-              <a class="qm-btn" href="/duel">PLAY GHOST</a>
               <a class="qm-btn" href="/duel">SAIL SOLO</a>
               <a class="qm-btn" href="/">MAIN MENU</a>
             </div>
